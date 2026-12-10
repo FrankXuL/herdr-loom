@@ -341,11 +341,42 @@ test("history panel renders full-color provider SVGs as image elements", () => {
     providerIcon(id, 15, "#888");
   }
   providerIcon("pi", 15, "#888");
+  providerIcon("myflicker", 15, "#888");
 
   assert.deepEqual(calls, [
     { kind: "image", path: "mods/chat/icons/providers/claude.svg" },
     { kind: "image", path: "mods/chat/icons/providers/codex.svg" },
     { kind: "image", path: "mods/chat/icons/providers/agy.svg" },
     { kind: "svg", path: "mods/chat/icons/providers/pi.svg" },
+    { kind: "image", path: "mods/chat/icons/providers/myflicker.svg" },
   ]);
+});
+
+test("history filter row renders all provider buttons and applies provider filter on click", async () => {
+  const h = makeHarness();
+  h.view.init({}, h.cx);
+  const firstLoad = h.tasks.shift();
+  assert.ok(firstLoad);
+  h.tasks.length = 0;
+  await firstLoad(h.cx);
+  h.view.providers = [
+    { id: "pi", label: "Pi" },
+    { id: "claude", label: "Claude Code" },
+    { id: "codex", label: "Codex" },
+    { id: "agy", label: "Antigravity" },
+    { id: "myflicker", label: "MyFlicker" },
+  ];
+  h.events.clear();
+  h.view.render();
+
+  const expected = ["all", "pi", "claude", "codex", "agy", "myflicker"];
+  for (const id of expected) {
+    assert.ok(h.events.has(`history-provider-${id}`), `filter button history-provider-${id} exists`);
+  }
+
+  assert.equal(h.view.filteredSessions().length, h.view.sessions.length);
+  h.events.get("history-provider-codex")(null, h.cx);
+  await h.runNextTask();
+  const listCall = h.execCalls.filter((call) => call.args[0].endsWith("history-cli.mjs") && call.args[1] === "list").at(-1);
+  assert.equal(listCall.args[listCall.args.indexOf("--provider") + 1], "codex");
 });

@@ -355,7 +355,7 @@ const myflickerSession = {
 
 const providerChoices = [
   { id: "pi", label: "Pi", icon: "pi", tint: true },
-  { id: "myflicker", label: "MyFlicker", icon: "myflicker", tint: true },
+  { id: "myflicker", label: "MyFlicker", icon: "myflicker", tint: false },
   { id: "future-provider", label: "Future Provider", icon: null, tint: false },
 ];
 

@@ -7,7 +7,7 @@ import { appHome, exec, nextCommand, notify, readTextFile, run, shared, spaces, 
 
 const ROOTS = "ide.roots";
 const PAGE_SIZE = 100;
-const LEGACY_FULL_COLOR_PROVIDERS = new Set(["claude", "codex", "agy"]);
+const LEGACY_FULL_COLOR_PROVIDERS = new Set(["claude", "codex", "agy", "myflicker"]);
 const CHAT_CONFIG_FIELDS = new Set(["host", "node", "hc", "version", "build", "installedAt", "env"]);
 
 function providerIcon(provider, size, fallbackColor, providers = null) {
@@ -439,7 +439,7 @@ export default class History extends View {
           .child(Input.new(this.search).flex_1().h_full().text_size(11.5).text_color(t.foreground)))
         .child(h_flex().id("history-refresh").size(24).flex_none().items_center().justify_center().rounded_full().cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("刷新历史").on_click((_e, cx) => this.requestLoad(cx)).child(svg("mods/wb-explorer/icons/refresh.svg").size(12))))
-      .child(h_flex().id("history-filter-row").h(22).flex_none().gap(4).items_center()
+      .child(h_flex().id("history-filter-row").flex_none().flex_wrap().gap(4).items_center()
         .children(filters.map((item) => button(`history-provider-${item.id}`, item.label, this.provider === item.id, t, (_e, cx) => {
           if (this.provider === item.id) return;
           this.provider = item.id;
@@ -447,7 +447,6 @@ export default class History extends View {
           this.scopeKey = JSON.stringify([activeSpace()?.id ?? null, workspaceFolder(activeSpace()), this.provider]);
           this.requestLoad(cx);
         })))
-        .child(div().flex_1())
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${filtered.length} 个会话`)))
       .child(v_flex().id("history-list").flex_1().min_h(0).gap(3).overflow_y_scrollbar().track_scroll(this.listScroll)
         .children(filtered.map(row))

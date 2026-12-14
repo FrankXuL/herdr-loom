@@ -6,12 +6,13 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 ## Domain language & ADRs
 
 - Read `GLOSSARY.md` and relevant `docs/adr/` files before changing Chat or delegation behavior.
-- Use exact glossary terms: **Chat**, **Primary Agent**, **Delegated Session**, **Delegation Run**, **Quote Chip** (avoid synonyms explicitly listed under `_Avoid_`).
-- Surface and confirm any change that contradicts an accepted ADR (`docs/adr/0001-*`, `docs/adr/0002-*`) rather than silently bypassing it.
+- Use exact glossary terms: **Chat**, **Primary Agent**, **Delegated Session**, **Delegation Run**, **Quote Chip**, **Provider Runtime** (avoid synonyms explicitly listed under `_Avoid_`).
+- Surface and confirm any change that contradicts an accepted ADR (`docs/adr/*`) rather than silently bypassing it.
 
 ## Architecture & hard boundaries
 
 - **Never edit `runtime/herdr-chat/host/main.js`**: it is a ~170k-line bundled upstream `herdr-chat` artifact (ADR-0001). Implement host/provider extensions in `runtime/herdr-chat/host/acp-adapter.js`, `runtime/herdr-chat/host/providers-loader.js`, `runtime/providers/`, or `mods/chat/`.
+- **Chat runtime gotchas**: read `docs/agents/chat-runtime.md` before changing `mods/chat/` runtime paths, async GPUI event handlers, host env injection, or outgoing prompt composition.
 - **Keep bundled `mods/ide-*` minimal**: `ide-*` mods come from `herdr-ide` and are installed only when missing; put workbench features in `mods/wb-*`, `mods/chat*`, and `mods/usage-meter`.
 - **GPUI-kit UI invariants**:
   - Never allocate a `ScrollHandle` inside `render()`.
@@ -30,6 +31,8 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 
 ## Verification & git hygiene
 
+- Full repo check (static guards + Node + Python + `herdr-app check`): `node scripts/check.mjs` (`--static` for fast local guards).
+- Code review judgement standards: read `CODING_STANDARDS.md` during `/code-review`.
 - Node unit tests: `node --test tests/*.test.mjs` (or `node --test tests/<file>.test.mjs` while iterating).
 - Python script tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
 - Herdr mod validation (when `herdr-app` is installed): `herdr-app check mods/<mod>`.

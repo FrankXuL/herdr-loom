@@ -1,0 +1,27 @@
+# Chat Runtime Reference
+
+Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtime install scripts.
+
+## Two-Root Directory Split
+
+- **User/app state root (`stateDir()` in `mods/chat/connection.js`)**: `<appHome>/data/herdr-chat/` (defaults to `~/.config/herdr-app/data/herdr-chat/`). Holds `settings.json`, `chats/<chatId>.json`, `delegations/` sidecars, `delegation-ipc/<chatId>/` mailboxes, and managed `skills/`.
+- **Bundled runtime install root (`scripts/quartz_runtime.py`)**: `$XDG_DATA_HOME/herdr-chat/quartz/bin/` (for example `~/.local/share/herdr-chat/quartz/bin/`). Holds `herdr-chat-host` and `herdr-delegate` (`.mjs` on Windows).
+- `scripts/quartz_runtime.py` writes the installed paths into `<appHome>/mods/chat/config.json` (`host`, `delegate`, `node`, `hc`). Always read executable paths via `readConfig()` — never construct them under `stateDir()`.
+
+## QuickJS (`gpui-shell`) Boundaries
+
+- **Client-only networking**: `net` and `websocket` in `gpui-shell` expose `connect()` only (no listening TCP/WS/HTTP server). Use `fs/promises`, atomic CAS `writeTextFile`, and `herdr.watchFolder()` for local host-to-client IPC.
+- **`watchFolder()` quota**: Shared across all mods with an app-wide cap of 64 watched folders. Start watches only when actively needed and call `watch.cancel()` immediately when disabled or on `View.close()`.
+- **Synchronous `Context` vs `AsyncContext`**: The `cx` passed to click handlers, `control()`, `clientCommand()`, and `nextCommand()` expires at the first `await`. Wrap every async UI action in `cx.spawn(async (cx) => ...)` and use only that callback's `AsyncContext` after awaiting.
+- **`writeTextFile` CAS**: Expects the exact previous file content (or `null` for create) and rejects on stale snapshots; serialize per-file writes or retry reads before rewriting instead of using bare `catch {}`.
+
+## Bundled Host & Provider Contracts
+
+- **Environment inheritance**: All five built-in providers (`PiAdapter`, `ClaudeAdapter`, `CodexAdapter`, `AgyAdapter`, and `AcpAdapter`) inherit `process.env` from `herdr-chat-host`.
+- **Primary vs delegated host boundary**: `Connection.ensureHost()` launches top-level primary hosts; `delegationAdapter.startHost()` launches Delegated Session hosts. Inject primary-only environment variables exclusively through `Connection`'s `hostEnv` option.
+- **Leading slash & skill parsing**: In `runtime/herdr-chat/host/main.js`, `parseBuiltin` and `skillLead` inspect index `0` of outgoing `text`. Keep client-injected blocks (Quote Chips, one-shot directive envelopes) after the user's body text.
+
+## Navigating Large Files
+
+- **`runtime/herdr-chat/host/main.js`** (~170k lines): Bundled syntax-highlighting grammars fill the top ~158k lines; actual host source sections start at `// host/` markers (`grep -n '^// host/' runtime/herdr-chat/host/main.js`).
+- **`mods/chat/gpui-kit.d.ts`** (~23k lines): `Context` and `AsyncContext` declarations sit around lines 290–415; Node/shell shims and the `herdr` module declarations sit at the bottom starting at `declare module "herdr"`.

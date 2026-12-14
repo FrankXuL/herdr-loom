@@ -21,6 +21,7 @@ import {
   safeJsonParse,
   formatRelativeAge,
   formatReset,
+  mergeWarmGroup,
 } from "./providers/utils.js";
 
 const GROUPS_CACHE_KEY = "usage.groups.v2";
@@ -684,18 +685,11 @@ export class UsagePopover {
         if (group && group.available) {
           const prev = this.groups.get(id);
           // Preserve previous warm cards if a transient/offline error returned 0 cards.
-          if (
-            !group.setupRequired &&
-            !group.setupExpired &&
-            group.error &&
-            group.cards.length === 0 &&
-            prev?.cards?.length > 0 &&
-            (!force || id === "antigravity")
-          ) {
-            this.groups.set(id, { ...prev, error: group.error });
-          } else {
-            this.groups.set(id, group);
-          }
+          // A forced built-in refresh reflects reality, except the flaky CLI checks.
+          this.groups.set(
+            id,
+            !force || id === "antigravity" ? mergeWarmGroup(prev, group) : group,
+          );
           this.persistCache();
 
           if (group.viaMagpie) {
@@ -804,7 +798,8 @@ export class UsagePopover {
         if (this.disposed) return;
 
         if (group && group.available) {
-          this.groups.set(id, group);
+          // A command that fails transiently keeps its last warm card (see mergeWarmGroup).
+          this.groups.set(id, mergeWarmGroup(this.groups.get(id), group));
           this.persistCache();
         } else {
           this.groups.delete(id);
@@ -1485,9 +1480,14 @@ export class UsagePopover {
     const hasCards = cards.length > 0;
     const loading = this.isProviderLoading(group.id);
     const hasActions = Array.isArray(group.actions) && group.actions.length > 0;
+    const setupPills = Array.isArray(group.setupPills) ? group.setupPills : [];
     const isExpanded = this.expandedActionGroup.has(group.id);
+    // Setup states own their drawer: the onboarding message and recovery buttons
+    // must show even when the provider returned no cards (fresh or expired auth).
+    const hasOnboarding =
+      hasActions || Boolean(group.setupMessage) || setupPills.length > 0;
     const showActionDrawer =
-      hasActions && (group.setupRequired || isExpanded || (hasCards && group.setupExpired));
+      hasOnboarding && (group.setupRequired || group.setupExpired || isExpanded);
 
     const ageLabel = formatRelativeAge(sectionTimestamp(cards, group.fetchedAt));
     const baseSub = String(group.subtitle || "").trim();

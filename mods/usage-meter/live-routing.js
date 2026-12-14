@@ -98,6 +98,7 @@ const AGENT_COLOR_MAP = {
   amp: "#d97757",
   kimi: "#5e95d7",
   kiro: "#a47fca",
+  myflicker: "#14b8a6",
   crush: "#bb77b1",
   omp: "#bb77b1",
   "oh-my-pi": "#bb77b1",
@@ -134,6 +135,7 @@ const AGENT_LABELS = {
   "command-code": "CmdCode",
   kimi: "Kimi",
   kiro: "Kiro",
+  myflicker: "MyFlicker",
 };
 
 const BACKGROUND_NOISE_KINDS = new Set([
@@ -272,6 +274,7 @@ export function canonicalAgentFamily(raw) {
   if (k === "commandcode" || k === "command-code") return "commandcode";
   if (k === "dsh" || k === "dsh-tui") return "dsh";
   if (k === "omp" || k === "oh-my-pi") return "omp";
+  if (k === "myflicker" || k === "my-flicker" || k === "myflicker cli") return "myflicker";
   return k;
 }
 
@@ -564,6 +567,11 @@ function resolveIconSpec(providerOrAgent, modelHint = "", explicitIcon = null) {
   }
   if (p === "kiro") {
     return { bucket: "kiro", kind: "image", path: "icons/kiro.svg" };
+  }
+  // MyFlicker ships its multi-color glyph inside the bundled Chat mod, not in
+  // the app-level `icons/` folder, so keep the explicit `mods/` path.
+  if (p === "myflicker" || p === "my-flicker" || p === "myflicker cli") {
+    return { bucket: "myflicker", kind: "image", path: "mods/chat/icons/providers/myflicker.svg" };
   }
   if (p === "amp") return { bucket: "amp", kind: "image", path: "icons/amp.svg" };
   if (p === "crush") return { bucket: "crush", kind: "image", path: "icons/crush.svg" };

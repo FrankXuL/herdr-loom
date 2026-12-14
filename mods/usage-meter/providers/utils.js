@@ -164,7 +164,39 @@ export async function fetchJsonWithTimeout(url, options = {}, sleepFn = null, ti
   return doFetch();
 }
 
-export function resolveIconDescriptor(iconInput, defaultPath = "mods/usage-meter/providers/relay.svg") {
+// Bundled multi-color glyphs. Names other than `myflicker` ship in the app-level
+// `icons/` folder; MyFlicker's glyph lives inside the bundled Chat mod instead.
+const MULTICOLOR_SVG_NAMES = [
+  "antigravity",
+  "claude",
+  "codex",
+  "kimi",
+  "kiro",
+  "amp",
+  "crush",
+  "pig",
+  "myflicker",
+];
+const DEFAULT_PROVIDER_ICON = "mods/usage-meter/providers/relay.svg";
+
+export function isMultiColorIconPath(p) {
+  const path = String(p ?? "").trim();
+  if (!path) return false;
+  const name = MULTICOLOR_SVG_NAMES.find((brand) => new RegExp(`/${brand}\\.svg$`, "i").test(path));
+  return Boolean(name) || /\.(png|jpg|jpeg|webp)$/i.test(path);
+}
+
+// A custom provider named after a known brand gets its glyph without extra config.
+export function defaultIconForProvider(providerId = "") {
+  const key = String(providerId ?? "")
+    .trim()
+    .toLowerCase();
+  if (key === "myflicker") return "mods/chat/icons/providers/myflicker.svg";
+  if (MULTICOLOR_SVG_NAMES.includes(key)) return `icons/${key}.svg`;
+  return DEFAULT_PROVIDER_ICON;
+}
+
+export function resolveIconDescriptor(iconInput, defaultPath = DEFAULT_PROVIDER_ICON) {
   if (iconInput && typeof iconInput === "object" && typeof iconInput.path === "string") {
     return {
       kind: iconInput.kind === "image" ? "image" : "svg",
@@ -173,15 +205,12 @@ export function resolveIconDescriptor(iconInput, defaultPath = "mods/usage-meter
   }
   if (typeof iconInput === "string" && iconInput.trim()) {
     const p = iconInput.trim();
-    const isMultiColor =
-      /\/(antigravity|claude|codex|kimi|kiro|amp|crush|pig)\.svg$/i.test(p) ||
-      /\.(png|jpg|jpeg|webp)$/i.test(p);
     return {
-      kind: isMultiColor ? "image" : "svg",
+      kind: isMultiColorIconPath(p) ? "image" : "svg",
       path: p,
     };
   }
-  return { kind: "svg", path: defaultPath };
+  return { kind: isMultiColorIconPath(defaultPath) ? "image" : "svg", path: defaultPath };
 }
 
 export function normalizeCard(rawCard, fallbackProviderId = "custom", defaultLiveMatch = null) {
@@ -264,7 +293,7 @@ export function normalizeGroupPayload(raw, spec = {}) {
       available: false,
       title: String(spec.title || id),
       subtitle: "",
-      icon: resolveIconDescriptor(spec.icon),
+      icon: resolveIconDescriptor(spec.icon, defaultIconForProvider(id)),
       order: Number.isFinite(Number(spec.order)) ? Number(spec.order) : 25,
       liveMatch: spec.liveMatch || id,
       fetchedAt: Date.now(),
@@ -287,7 +316,7 @@ export function normalizeGroupPayload(raw, spec = {}) {
     title: String(raw.title || spec.title || id).trim(),
     subtitle: String(raw.subtitle ?? spec.subtitle ?? "").trim(),
     badge: String(raw.badge ?? spec.badge ?? "").trim(),
-    icon: resolveIconDescriptor(raw.icon || spec.icon),
+    icon: resolveIconDescriptor(raw.icon || spec.icon, defaultIconForProvider(id)),
     order: Number.isFinite(Number(spec.order))
       ? Number(spec.order)
       : Number.isFinite(Number(raw.order))
@@ -310,4 +339,22 @@ export function normalizeGroupPayload(raw, spec = {}) {
     actions: safeActions(raw.actions, spec.actions),
     cards,
   };
+}
+
+// A transient failure arrives as `available` plus an `error` and zero cards (a
+// non-zero exit, invalid JSON, a timeout, a 5xx). Keep the last warm cards so a
+// hiccup does not erase the quota the person was just reading, and attach the
+// error to the warm group so the section keeps showing it. Setup states
+// (setupRequired / setupExpired) are not transient: they replace the cards with
+// their onboarding drawer instead of preserving stale numbers.
+export function mergeWarmGroup(prev, next) {
+  if (!next) return null;
+  const transient =
+    !next.setupRequired &&
+    !next.setupExpired &&
+    Boolean(next.error) &&
+    (!Array.isArray(next.cards) || next.cards.length === 0);
+  const warm = Array.isArray(prev?.cards) && prev.cards.length > 0;
+  // prev.fetchedAt stays: the age label should report the last real reading.
+  return transient && warm ? { ...prev, error: next.error } : next;
 }

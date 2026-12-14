@@ -332,8 +332,9 @@ test("a completed Delegation Run never auto-attaches its result or dispatches a 
   assert.equal(sent.length, 1, "only the user's dispatch is sent");
   assert.deepEqual(composer.quotes, [], "a completed run never attaches itself to the composer");
   assert.equal(composer.value, "", "no automatic Primary Agent review turn is composed");
-  assert.match(mainSource, /new DelegationController\(\{[\s\S]*?onChange: \(\) => \{ (?:this\.syncAgentScrolls\(\); )?this\.debug\.mark\(\); cx\.notify\(\); \}/,
-    "the view's delegation subscription only repaints; it never attaches a quote or dispatches a turn");
+  assert.match(mainSource, /new DelegationController\(\{[\s\S]*?onChange: \(\) => \{ (?:this\.autonomous\?\.syncRuns\(this\.delegation\?\.runs\); )?(?:this\.syncAgentScrolls\(\); )?this\.debug\.mark\(\); cx\.notify\(\); \}/,
+    "the view's delegation subscription only repaints and tracks budget; it never attaches a quote or dispatches a turn");
+  assert.doesNotMatch(mainSource, /this\.autonomous[\s\S]{0,400}?addQuote\(/, "autonomous delegation never mutates the Composer's Quote Chip tray");
 });
 
 test("every Primary Agent reply card quotes that reply and every finished Delegation Run card quotes its result back", () => {

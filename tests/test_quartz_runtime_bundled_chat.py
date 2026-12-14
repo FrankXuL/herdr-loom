@@ -53,6 +53,10 @@ class BundledChatRuntimeTests(unittest.TestCase):
             self.assertTrue((runtime_dir / "host" / "agy-skills.js").is_file())
             self.assertTrue((runtime_dir / "host" / "agy-elicitation.js").is_file())
             self.assertTrue(bool(stat.S_IMODE((runtime_dir / "bin" / "herdr-chat-host").stat().st_mode) & 0o111))
+            self.assertTrue((runtime_dir / "bin" / "herdr-delegate").is_file())
+            self.assertTrue((runtime_dir / "bin" / "herdr-delegate.mjs").is_file())
+            self.assertTrue(bool(stat.S_IMODE((runtime_dir / "bin" / "herdr-delegate").stat().st_mode) & 0o111))
+            self.assertEqual(stat.S_IMODE((runtime_dir / "bin" / "herdr-delegate.mjs").stat().st_mode) & 0o111, 0)
 
             for mod_name in ("chat", "new-chat", "chat-menu"):
                 self.assertTrue((app_home / "mods" / mod_name / ".herdr-chat").is_file())

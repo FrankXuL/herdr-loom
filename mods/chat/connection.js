@@ -858,7 +858,8 @@ export class Connection {
       this.set("failed", `mods/${MOD}/config.json has no "host"`, cx);
       return;
     }
-    const env = { ...agent.env, ...(this.o.hostEnv ?? {}) };
+    const injected = typeof this.o.hostEnv === "function" ? await this.o.hostEnv() : this.o.hostEnv;
+    const env = { ...agent.env, ...(injected ?? {}) };
     if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
     const session = this.o.session ?? entry?.sessionFile ?? null;
     const args = [

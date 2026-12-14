@@ -37,6 +37,8 @@ import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
+import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE } from "./autonomous-delegation.js";
+import { PLATFORM } from "./platform.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -95,6 +97,28 @@ function delegationSidecarIo(dir) {
     },
   };
 }
+
+// The opt-in delegation coordinator's file primitives (ADR-0004): the same
+// atomic-write discipline as the sidecar, plus the mailbox directories.
+function autonomousIo() {
+  return {
+    read: async (path) => {
+      try { return await readTextFile(path); } catch { return null; }
+    },
+    write: async (path, text) => {
+      const current = await readTextFile(path).catch(() => null);
+      try { await writeTextFile(path, text, current); } catch {}
+    },
+    list: async (dir) => {
+      try { return await fs.readdir(dir); } catch { return []; }
+    },
+    unlink: async (path) => { try { await fs.unlink(path); } catch {} },
+    mkdir: async (dir) => { try { await fs.mkdir(dir, { recursive: true }); } catch {} },
+  };
+}
+
+// herdr-delegate ships beside herdr-chat-host in the bundled runtime.
+const delegateCliPath = () => `${stateDir()}/quartz/bin/herdr-delegate${PLATFORM.win ? ".mjs" : ""}`;
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -288,8 +312,26 @@ export default class HerdrChat extends View {
         }),
         persist: this.delegationPersist,
         openTab: (target) => this.openDelegationTab(target),
-        onChange: () => { this.syncAgentScrolls(); this.debug.mark(); cx.notify(); },
+        onChange: () => { this.autonomous?.syncRuns(this.delegation?.runs); this.syncAgentScrolls(); this.debug.mark(); cx.notify(); },
       });
+      this.autonomous = new AutonomousDelegation({
+        chatId: this.chat,
+        dir: `${stateDir()}/delegation-ipc/${this.chat}`,
+        stateDir: stateDir(),
+        cli: delegateCliPath(),
+        controller: this.delegation,
+        store: this.store,
+        io: autonomousIo(),
+        skillPath: `${stateDir()}/${AUTONOMOUS_SKILL_RELATIVE}`,
+        settings: async () => {
+          try { return JSON.parse((await readTextFile(`${stateDir()}/settings.json`)) ?? "{}") ?? {}; } catch { return {}; }
+        },
+        onChange: () => { this.debug?.mark(); cx.notify(); },
+        onNotice: () => { this.debug?.mark(); cx.notify(); },
+      });
+      // Only a top-level Chat's primary host receives the bridge: delegated
+      // hosts inherit nothing, enforcing structural depth 1 at the process boundary.
+      this.conn.o.hostEnv = async () => ({ ...(p.hostEnv ?? {}), ...(await this.autonomous.env()) });
     }
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)

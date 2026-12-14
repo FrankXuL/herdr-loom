@@ -667,27 +667,39 @@ test("a host that exits is forgotten and the next Peek relaunches on the saved s
 
 test("a Peek-started turn is recorded as a new Delegation Run of the same session", async () => {
   const sent = [];
+  const changes = [];
   let update;
   const controller = new DelegationController({
     installedProviders: async () => ["codex"],
     now: () => 100,
+    onChange: (runs) => changes.push(runs.length),
     startHost: async ({ onUpdate }) => {
       update = onUpdate;
       return { address: "t-1", async send(payload) { sent.push(payload); }, async stop() {}, close() {}, isAlive: () => true };
     },
   });
 
-  const first = await controller.dispatch({ provider: "codex", text: "Do the first task", images: [] });
+  const first = await controller.dispatch({ provider: "codex", text: "Do the first task", images: [], anchorItemId: "item-7" });
   update({ status: "completed", result: "First answer" }, first.id);
   assert.equal(controller.runs.length, 1);
 
-  update({ externalTurn: "start", runId: "x-1", text: "Continue in Peek", progress: "Working" }, null);
+  // A turn can announce `working` before its user item lands: start empty, then
+  // adopt the prompt text without a second render for the start itself.
+  const before = changes.length;
+  update({ externalTurn: "start", runId: "x-1", text: "", progress: "Working" }, null);
+  assert.equal(changes.length, before + 1, "the external start notifies exactly once");
   assert.equal(controller.runs.length, 2, "the Peek turn becomes its own Delegation Run");
   const turn = controller.runs[1];
   assert.equal(turn.sessionId, first.sessionId, "and belongs to the same Delegated Session");
   assert.equal(turn.status, "running");
-  assert.equal(turn.text, "Continue in Peek");
+  assert.equal(turn.anchorItemId, "item-7", "the new run keeps the session card's first anchor");
+  assert.equal(turn.text, "");
   assert.equal(first.status, "completed", "the previous turn's history card stays completed");
+
+  update({ text: "Continue in Peek" }, "x-1");
+  assert.equal(turn.text, "Continue in Peek", "a late prompt echo fills the card's summary");
+  update({ text: "Do not overwrite it" }, "x-1");
+  assert.equal(turn.text, "Continue in Peek");
 
   update({ progress: { text: "Reading src/main.js" } }, "x-1");
   assert.deepEqual(turn.progress, { text: "Reading src/main.js" });

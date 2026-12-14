@@ -518,3 +518,93 @@ test("every Delegation Run card action is provided by the view's render context"
     assert.equal(typeof ctx[action], "function", `the card's ${action} must be wired in ctx(t)`);
   }
 });
+
+// Read the brace-balanced body of one main.js method, so its real branch logic
+// runs against fake Herdr bindings (behavioral, not a source regex).
+function methodBody(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `could not find ${signature}`);
+  const open = source.indexOf("{", start);
+  let depth = 0, quote = null, escaped = false, lineComment = false, blockComment = false;
+  let end = -1;
+  for (let i = open; i < source.length; i++) {
+    const ch = source[i], next = source[i + 1];
+    if (lineComment) { if (ch === "\n") lineComment = false; continue; }
+    if (blockComment) { if (ch === "*" && next === "/") { blockComment = false; i++; } continue; }
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") { lineComment = true; i++; continue; }
+    if (ch === "/" && next === "*") { blockComment = true; i++; continue; }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) { end = i; break; }
+  }
+  assert.ok(end > open, `could not find the end of ${signature}`);
+  return source.slice(open + 1, end);
+}
+
+test("Open tab focuses the live tab, then reuses a paneless host, and only then relaunches", async () => {
+  const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
+  const body = methodBody(mainSource, "  peekDelegation(sessionId, cx) {");
+  const peekDelegation = new Function(
+    "modPanes", "readDoc", "MOD", "panes", "run", "readRegistry", "registeredHost", "openOverlay", "message",
+    `return async function peekDelegation(sessionId, cx) {${body}};`,
+  );
+
+  const state = { promoted: true, provider: "codex", label: "codex #1", terminal: null, resumable: false };
+  async function scenario({ tab = null, registry = null, host = null } = {}) {
+    const calls = { run: [], opened: [], flashes: [], reopens: 0, overlays: [] };
+    const view = {
+      delegation: {
+        sessionState: (id) => (id === "s-1" ? state : null),
+        reopenPromoted: async (id) => {
+          calls.reopens++;
+          return { ok: true, chat: id, terminal: "t-new", provider: "codex", label: "codex #1" };
+        },
+      },
+      cwd: "/work",
+      store: { state: { cwd: "/work" } },
+      flash: (text) => calls.flashes.push(text),
+      openDelegationTab: async (target) => calls.opened.push(target),
+      debug: { mark() {} },
+      delegationOpenError: () => "can't open",
+    };
+    const method = peekDelegation(
+      () => (tab ? [tab] : []),
+      async () => ({}),
+      "chat",
+      () => [{ pane: "p1" }],
+      (cmd, args) => calls.run.push([cmd, args]),
+      async () => registry,
+      () => host,
+      (options) => calls.overlays.push(options),
+      (error) => String(error?.message ?? error),
+    );
+    let task;
+    const cx = { spawn: (fn) => { task = fn({ notify() {} }); return task; }, notify() {} };
+    await method.call(view, "s-1", cx);
+    if (task) await task;
+    return calls;
+  }
+
+  const openTab = { pane: "p1", tab: "t1", props: { chat: "s-1", subagent: "t-child" } };
+  const focused = await scenario({ tab: openTab });
+  assert.deepEqual(focused.run, [["tab.select", { id: "t1" }], ["pane.focus", { pane: "p1" }]]);
+  assert.equal(focused.reopens, 0, "a live tab is focused, never relaunched");
+  assert.deepEqual(focused.flashes, []);
+
+  const reused = await scenario({ registry: { chat: "s-1", terminal: "t-child" }, host: { address: "t-child" } });
+  assert.deepEqual(reused.opened, [{ chat: "s-1", terminal: "t-child", provider: "codex", label: "codex #1" }],
+    "a closed tab reattaches to the paneless host that still runs");
+  assert.equal(reused.reopens, 0, "and does not start a second host");
+  assert.deepEqual(reused.flashes, []);
+
+  const relaunched = await scenario({});
+  assert.deepEqual(relaunched.flashes, ["Reopening Delegated Session…"]);
+  assert.equal(relaunched.reopens, 1, "only a missing tab and host reach the lazy relaunch");
+  assert.deepEqual(relaunched.opened, [{ ok: true, chat: "s-1", terminal: "t-new", provider: "codex", label: "codex #1" }]);
+});

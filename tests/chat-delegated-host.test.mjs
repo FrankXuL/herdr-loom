@@ -1168,3 +1168,86 @@ test("Peek-started turns settle as failed on error, stopped on abort, and pick u
   await until(() => updates.some(([id, update]) => id === abortRunId && update.status === "stopped"), "Peek abort settlement");
   host.close();
 });
+
+test("a Peek turn that reports an error settles failed instead of completed", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-error-turn", kind: "user", source: "composer", text: "Try this", ts: 10 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "notice-error-turn", kind: "notice", level: "error", text: "Provider crashed", ts: 11 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && (update.status === "failed" || update.status === "completed")),
+    "the failed Peek turn to settle");
+
+  const settled = updates.find(([id, update]) => id === runId && update.status);
+  assert.equal(settled[1].status, "failed");
+  assert.equal(settled[1].error, "Provider crashed");
+  assert.equal(updates.some(([id, update]) => id === runId && update.status === "completed"), false);
+  host.close();
+});
+
+test("a Peek turn the person aborts settles stopped, and its aborted reply is not quoted", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-abort-turn", kind: "user", source: "composer", text: "Long task", ts: 10 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "assistant-abort", kind: "assistant", text: "Stopped halfway", streaming: false, stopReason: "aborted", ts: 11 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status), "the aborted Peek turn to settle");
+
+  const settled = updates.find(([id, update]) => id === runId && update.status);
+  assert.equal(settled[1].status, "stopped");
+  assert.equal(updates.some(([id, update]) => id === runId && update.status === "completed"), false,
+    "an aborted reply must never become a successful result");
+  host.close();
+});
+
+test("a Peek turn that works before its prompt echo still adopts the text", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working" }, []);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the empty Peek turn to start");
+  const start = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1];
+  assert.equal(start.text, "");
+
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "user-late-echo", kind: "user", source: "composer", text: "Continue from Peek", ts: 10 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === start.runId && update.text === "Continue from Peek"),
+    "the late prompt echo to fill the card summary");
+  host.close();
+});
+
+test("a stopped connection before the first welcome does not mark a fresh host exited", () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const updates = [];
+  const connection = { status: "stopped", connects: 0, error: null, close() {} };
+  const host = new runtime.DelegatedHost({
+    cx: fakeCx(runtime.clock),
+    connection,
+    onUpdate: (update, runId) => updates.push([runId, update]),
+  });
+
+  host.connectionChanged();
+  assert.equal(host.isAlive(), true, "a host that never connected cannot have exited");
+  assert.deepEqual(updates, []);
+
+  connection.connects = 1;
+  host.connectionChanged();
+  assert.equal(host.isAlive(), false, "after a welcome, a stopped connection is a real exit");
+  assert.deepEqual(updates, [[null, { hostExited: true }]]);
+});

@@ -958,14 +958,17 @@ export class AcpAdapter {
   async listModels() {
     const option = this.configOption("model");
     const options = optionValues(option);
-    if (options.length) return options.map((item) => ({
-      provider: this.id,
-      id: item.value,
-      name: text(item.name) ?? item.value,
-      reasoning: true,
-      enabled: true,
-    }));
-    return this.availableModels.map((model) => ({ provider: this.id, id: model.modelId, name: model.name, reasoning: true, enabled: true }));
+    const models = options.length
+      ? options.map((item) => ({
+        provider: this.id,
+        id: item.value,
+        name: text(item.name) ?? item.value,
+        reasoning: true,
+        enabled: true,
+      }))
+      : this.availableModels.map((model) => ({ provider: this.id, id: model.modelId, name: model.name, reasoning: true, enabled: true }));
+    if (this.extension?.decorateModels) return await this.extension.decorateModels(this, models);
+    return models;
   }
 
   async commands() {

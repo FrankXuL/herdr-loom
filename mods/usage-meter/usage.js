@@ -854,7 +854,7 @@ export class UsagePopover {
       for (const spec of specs) {
         if (this.hiddenProviders[spec.id]) continue;
         const cur = this.groups.get(spec.id);
-        if (!cur || cur.setupRequired || now - (cur.fetchedAt || 0) > 20_000) {
+        if (!cur || cur.setupRequired || cur.setupExpired || now - (cur.fetchedAt || 0) > 20_000) {
           this.refreshCustom(spec, asyncCx);
         }
       }

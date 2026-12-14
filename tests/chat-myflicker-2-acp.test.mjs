@@ -583,3 +583,67 @@ test("a title appended past the summary byte cap is still read for /resume", asy
     assert.equal(listed[0].firstMessage, "Renamed at the end");
   });
 });
+
+test("listModels decorates MyFlicker 2.x models with ratio metadata from models.list without leaking across providers", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-ratios-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-ratios-cwd-"));
+  const dir = await mkdtemp(join(tmpdir(), "herdr-myflicker-ratios-bin-"));
+  const modelsScript = join(dir, "models-list.mjs");
+  await writeFile(modelsScript, `
+process.stdout.write(JSON.stringify({
+  success: true,
+  data: {
+    groupedModels: [
+      {
+        providerId: "primary",
+        models: [
+          { value: "model-a", name: "Model A", cfRatio: 3.5 },
+          { value: "model-b", name: "Model B", cfRatio: 1, config: { summary: "0.25x–1x" } },
+        ],
+      },
+    ],
+  },
+}));
+`);
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  state.adapter.opts.modelsList = { command: process.execPath, args: [modelsScript] };
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const models = await state.adapter.listModels();
+    assert.equal(models.find((m) => m.id === "model-a")?.meta, "3.5x");
+    assert.equal(models.find((m) => m.id === "model-b")?.meta, "0.25x–1x");
+  });
+});
+
+test("listModels falls back to local cli-model-list-cache.json when models.list is unavailable", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-cache-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-cache-cwd-"));
+  await mkdir(join(home, ".myflicker"), { recursive: true });
+  await writeFile(join(home, ".myflicker", "cli-model-list-cache.json"), JSON.stringify([
+    { name: "Model A", ratio: 0.75 },
+    { name: "Model B", ratio: 0 },
+  ]));
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  state.adapter.opts.modelsList = false;
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const models = await state.adapter.listModels();
+    assert.equal(models.find((m) => m.id === "model-a")?.meta, "0.75x");
+    assert.equal(models.find((m) => m.id === "model-b")?.meta, undefined, "zero ratios are omitted");
+  });
+});

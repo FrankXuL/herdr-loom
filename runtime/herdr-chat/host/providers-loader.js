@@ -78,6 +78,11 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
     const createCommand = (requested) => {
       if (!settingsCommand && hasUserExecutableOverride && installedCommand
         && requested === installedCommand && executable !== installedCommand) return executable;
+      // When a user-local executable (such as MyFlicker 2.x at ~/.myflicker/bin/myflicker)
+      // is auto-discovered and no explicit settings/env/registry override exists, upgrade
+      // any same-name PATH path passed by an older client cache instead of spawning legacy CLI.
+      if (!settingsCommand && discovered && requested && commandName(requested) === command
+        && executable !== requested) return executable;
       return spawnCommand(requested, command, executable);
     };
     const hook = nativeHooks[provider.id];

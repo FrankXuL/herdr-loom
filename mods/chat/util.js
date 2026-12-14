@@ -18,6 +18,7 @@ export const spinner = (size = 12, color) => {
 // Chat may open before the launcher has run. Load the same Registry directly so
 // labels and icon aliases are available from the first host state.
 const PROVIDER_REGISTRY_CACHE = "quartz.providers.registry";
+const PROVIDER_REGISTRY_STAMP = "quartz.providers.registry.stamp";
 const providerRecords = () => {
   const records = shared(PROVIDER_REGISTRY_CACHE);
   if (Array.isArray(records)) return records;
@@ -26,21 +27,28 @@ const providerRecords = () => {
 };
 let providerRegistryLoading = null;
 function ensureProviderRegistry() {
-  const cached = shared(PROVIDER_REGISTRY_CACHE);
-  if (Array.isArray(cached)) return Promise.resolve(cached);
   if (providerRegistryLoading) return providerRegistryLoading;
   providerRegistryLoading = (async () => {
     const home = appHome();
     let cfg = {};
     try { cfg = JSON.parse((await readTextFile(`${home}/mods/chat/config.json`)) ?? "{}"); } catch {}
+    const stamp = `${cfg.installedAt ?? ""}:${cfg.build ?? ""}`;
+    const cached = shared(PROVIDER_REGISTRY_CACHE);
+    if (Array.isArray(cached) && shared(PROVIDER_REGISTRY_STAMP) === stamp) return cached;
     const script = `${home}/data/quartz/providers/registry.mjs`;
     const result = await exec(cfg.node || "node", [script, "providers", "--app-home", home]);
-    if (result?.code !== 0) return [];
+    if (result?.code !== 0) return Array.isArray(cached) ? cached : [];
     const records = JSON.parse(result.stdout);
-    if (!Array.isArray(records)) return [];
+    if (!Array.isArray(records)) return Array.isArray(cached) ? cached : [];
     setShared(PROVIDER_REGISTRY_CACHE, records);
+    setShared(PROVIDER_REGISTRY_STAMP, stamp);
     return records;
-  })().catch(() => []);
+  })().catch(() => {
+    const cached = shared(PROVIDER_REGISTRY_CACHE);
+    return Array.isArray(cached) ? cached : [];
+  }).finally(() => {
+    providerRegistryLoading = null;
+  });
   return providerRegistryLoading;
 }
 export function providerRegistryReady() {

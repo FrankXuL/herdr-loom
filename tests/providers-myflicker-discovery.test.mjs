@@ -154,5 +154,11 @@ test("a1d9647-style command-name install records resolve to the discovered execu
     const factories = await loadProviderFactories({ appHome });
     const adapter = factories.myflicker.create({ cwd: home, args: [], command: "myflicker" });
     assert.equal(adapter.opts.command, installed, "the host resolves the recorded command name at start");
+
+    const stalePathAdapter = factories.myflicker.create({ cwd: home, args: [], command: "/legacy/nvm/bin/myflicker" });
+    assert.equal(stalePathAdapter.opts.command, installed, "a stale same-name PATH binary passed by an older client cache upgrades to 2.x");
+
+    const customBinary = factories.myflicker.create({ cwd: home, args: [], command: "/custom/bin/myflicker-alt" });
+    assert.equal(customBinary.opts.command, "/custom/bin/myflicker-alt", "an explicit differently named binary is still respected");
   });
 });

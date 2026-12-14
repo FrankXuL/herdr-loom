@@ -32,6 +32,8 @@ const SUMMARY_BYTE_CAP = 512 * 1024;
 const ALL_SCOPE_FILE_CAP = 4000;
 const METHOD_NOT_FOUND = -32601;
 const RENAME_CLI_TIMEOUT_MS = 30000;
+const MODELS_LIST_CLI_TIMEOUT_MS = 10000;
+const MODELS_LIST_WAIT_CAP_MS = 4500;
 
 // MyFlicker 2.x applies `contextWindow` quickly but may take its time to swap
 // the Provider Runtime (`backend`); a timed-out switch must leave the previous
@@ -48,7 +50,7 @@ const states = new WeakMap();
 function stateFor(adapter) {
   let state = states.get(adapter);
   if (!state) {
-    state = { modern: false, listUnsupported: false, fork: false, modelMeta: new Map() };
+    state = { modern: false, listUnsupported: false, fork: false, modelMeta: new Map(), modelRatios: null, modelRatiosPromise: null };
     states.set(adapter, state);
   }
   return state;
@@ -149,10 +151,104 @@ function historyOptions(adapter) {
   };
 }
 
-function myflickerConfigFile() {
+function myflickerConfigDir() {
   const configHome = process.env.TAKUMI_CONFIG_HOME;
-  if (typeof configHome === "string" && configHome.trim()) return join(configHome, "config.json");
-  return join(homedir(), ".myflicker", "config.json");
+  if (typeof configHome === "string" && configHome.trim()) return configHome.trim();
+  return join(homedir(), ".myflicker");
+}
+
+function myflickerConfigFile() {
+  return join(myflickerConfigDir(), "config.json");
+}
+
+function formatRatio(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) return null;
+  return `${Number(numeric.toFixed(2))}x`;
+}
+
+function normalizeModelCacheName(value) {
+  const raw = text(value);
+  if (!raw) return "";
+  return raw.replace(/^[^/]+\s*\/\s*/, "").replace(/^【[^】]+】/, "").trim().toLowerCase();
+}
+
+function localModelRatioMap() {
+  const byName = new Map();
+  let entries;
+  try {
+    entries = JSON.parse(readFileSync(join(myflickerConfigDir(), "cli-model-list-cache.json"), "utf8"));
+  } catch {
+    return byName;
+  }
+  if (!Array.isArray(entries)) return byName;
+  for (const entry of entries) {
+    const key = normalizeModelCacheName(entry?.name);
+    const label = formatRatio(entry?.ratio);
+    if (key && label) byName.set(key, label);
+  }
+  return byName;
+}
+
+function parseModelsListMeta(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  const groups = Array.isArray(parsed?.data?.groupedModels) ? parsed.data.groupedModels : [];
+  const byId = new Map();
+  const byName = new Map();
+  for (const group of groups) {
+    for (const model of Array.isArray(group?.models) ? group.models : []) {
+      const label = text(model?.config?.summary) ?? formatRatio(model?.cfRatio ?? model?.ratio);
+      if (!label) continue;
+      for (const candidate of [model?.value, model?.displayLabel, ...(Array.isArray(model?.aliases) ? model.aliases : [])]) {
+        const key = text(candidate);
+        if (key) byId.set(key, label);
+      }
+      const nameKey = normalizeModelCacheName(model?.name);
+      if (nameKey && !byName.has(nameKey)) byName.set(nameKey, label);
+    }
+  }
+  return { byId, byName };
+}
+
+function modelsListCommand(adapter) {
+  const override = adapter.opts?.modelsList;
+  if (override === false) return null;
+  if (override && typeof override === "object") {
+    const command = text(override.command);
+    if (!command) return null;
+    return { command, args: [...(Array.isArray(override.args) ? override.args.map(String) : []), "call", "models.list"] };
+  }
+  const command = text(adapter.opts?.command);
+  if (!command) return null;
+  // Avoid invoking `node call models.list` in unit tests that use node + fixture script.
+  const base = basename(command).replace(/\.(exe|cmd)$/i, "").toLowerCase();
+  if (base === "node") return null;
+  return { command, args: ["call", "models.list"] };
+}
+
+function ensureModelRatios(adapter) {
+  const state = stateFor(adapter);
+  if (state.modelRatios) return Promise.resolve(state.modelRatios);
+  if (state.modelRatiosPromise) return state.modelRatiosPromise;
+  const spec = modelsListCommand(adapter);
+  if (!spec) return Promise.resolve(null);
+  const cwd = text(adapter.opts?.cwd);
+  state.modelRatiosPromise = runCommand(spec.command, spec.args, { cwd: cwd ?? undefined, timeoutMs: MODELS_LIST_CLI_TIMEOUT_MS })
+    .then((stdout) => {
+      const parsed = parseModelsListMeta(stdout);
+      if (parsed) state.modelRatios = parsed;
+      return state.modelRatios;
+    })
+    .catch(() => null)
+    .finally(() => {
+      state.modelRatiosPromise = null;
+    });
+  return state.modelRatiosPromise;
 }
 
 function localModelContextWindow(modelId) {
@@ -511,6 +607,39 @@ export const myflickerAcpExtension = {
     // per-message `/fork`, which truncates at an earlier message and stays off.
     state.fork = modern && Boolean(capabilities.fork);
     state.modelMeta.clear();
+    state.modelRatios = null;
+    state.modelRatiosPromise = null;
+    if (modern) void ensureModelRatios(adapter);
+  },
+
+  async decorateModels(adapter, models) {
+    const state = stateFor(adapter);
+    if (!state.modern || !Array.isArray(models) || !models.length) return models;
+    let ratios = state.modelRatios;
+    if (!ratios) {
+      const pending = ensureModelRatios(adapter);
+      ratios = await Promise.race([
+        pending,
+        new Promise((resolve) => setTimeout(() => resolve(null), MODELS_LIST_WAIT_CAP_MS)),
+      ]);
+    }
+    const fallback = ratios ? null : localModelRatioMap();
+    const defaultPrefix = (() => {
+      const modelId = currentModelId(adapter) ?? localDefaultModel();
+      const slash = modelId?.indexOf("/") ?? -1;
+      return slash > 0 ? modelId.slice(0, slash + 1) : null;
+    })();
+    return models.map((model) => {
+      const id = text(model?.id);
+      if (ratios) {
+        const meta = id ? ratios.byId.get(id) ?? null : null;
+        return meta ? { ...model, meta } : model;
+      }
+      if (defaultPrefix && id && !id.startsWith(defaultPrefix)) return model;
+      const nameKey = normalizeModelCacheName(model?.name);
+      const meta = nameKey ? fallback?.get(nameKey) ?? null : null;
+      return meta ? { ...model, meta } : model;
+    });
   },
 
   transcriptRef(adapter, ref) {

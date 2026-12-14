@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
 import { AcpAdapter } from "../runtime/herdr-chat/host/acp-adapter.js";
 import { CONFIG_SWITCH_TIMEOUT_MS } from "../runtime/herdr-chat/host/myflicker-acp.js";
+import { myflickerProjectSlug } from "../runtime/providers/history-paths.mjs";
 
 const mainSource = await readFile(new URL("../runtime/herdr-chat/host/main.js", import.meta.url), "utf8");
 
@@ -28,6 +29,10 @@ const hostConstant = (name) => {
 const hostWorld = vm.runInNewContext([
   sourceBlock("function parseBuiltin("),
   sourceBlock("function errText(", "\n}"),
+  sourceBlock("var B = (name, description, handler, args2) =>", "\n"),
+  sourceBlock("function builtins(", "\n}"),
+  sourceBlock("var ALL_BUILTIN_NAMES = ", "\n"),
+  sourceBlock("function mergeCommands(", "\n}"),
   sourceBlock("var Chat = class {", "\n};"),
   sourceBlock("var AgentError = class extends Error {", "\n};"),
   "({ Chat, AgentError });",
@@ -114,7 +119,12 @@ lines.on("line", (line) => {
   const { id, method, params = {} } = message;
   if (method === "initialize") {
     record({ method, params });
-    send({ id, result: { protocolVersion: 1, agentInfo: { name: "myflicker", version: "2.0.44" }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { fork: {}, resume: {} } } } });
+    const result = { protocolVersion: 1, agentInfo: { name: "myflicker", version: "2.0.44" }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { fork: {}, resume: {} } } };
+    if (mode === "legacy") {
+      result.agentInfo.version = "0.5.1";
+      result.agentCapabilities.sessionCapabilities = { list: {}, fork: {}, resume: {} };
+    }
+    send({ id, result });
     return;
   }
   if (method === "session/new") {
@@ -123,6 +133,16 @@ lines.on("line", (line) => {
     if (mode === "usage-seeded") {
       send({ method: "session/update", params: { sessionId: "session-1", update: { sessionUpdate: "usage_update", used: 200000, size: 1000000 } } });
     }
+    return;
+  }
+  if (method === "session/fork") {
+    record({ method, params });
+    if (mode === "fork-fail") {
+      send({ id, error: { code: -32000, message: "There is nothing to clone" } });
+      return;
+    }
+    if (mode === "fork-hang") return;
+    send({ id, result: { sessionId: "cloned-session", configOptions: initialOptions(), models: { availableModels: [modelA, modelB], currentModelId: "model-a" } } });
     return;
   }
   if (method === "session/set_config_option") {
@@ -143,15 +163,51 @@ lines.on("line", (line) => {
     send({ id, result: {} });
     return;
   }
+  if (method === "session/prompt") {
+    record({ method, params });
+    send({ id, result: { stopReason: "end_turn" } });
+    return;
+  }
   send({ id, result: {} });
 });
 `;
 
-async function makeAgent(mode, { cwd, home, configSwitchTimeouts } = {}) {
+const historyPathsUrl = new URL("../runtime/providers/history-paths.mjs", import.meta.url).href;
+
+// Stands in for `myflicker call sessions.rename`, which appends a `custom-title`
+// row to the session's local transcript and answers `{ "success": true }`.
+const renameFixture = `
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { myflickerProjectSlug } from ${JSON.stringify(historyPathsUrl)};
+
+const capture = process.argv[2];
+const mode = process.argv[3] ?? "rename-ok";
+const argv = process.argv.slice(4);
+const flag = (name) => argv.find((arg) => arg.startsWith(\`--\${name}=\`))?.slice(name.length + 3) ?? null;
+appendFileSync(capture, JSON.stringify({ argv }) + "\\n");
+const sessionId = flag("sessionId");
+const title = flag("title");
+const cwd = flag("cwd");
+if (mode === "rename-fail" || !sessionId || !title || !cwd) {
+  process.stdout.write(JSON.stringify({ success: false, error: "Session \\"" + sessionId + "\\" not found" }) + "\\n");
+  process.exit(0);
+}
+const file = join(process.env.HOME, ".myflicker", "projects", myflickerProjectSlug(cwd), sessionId + ".jsonl");
+mkdirSync(dirname(file), { recursive: true });
+const now = new Date().toISOString();
+appendFileSync(file, JSON.stringify({ type: "custom-title", customTitle: title, sessionId, timestamp: now, meta: { customTitle: title, modifiedAt: now } }) + "\\n");
+process.stdout.write(JSON.stringify({ success: true }) + "\\n");
+`;
+
+async function makeAgent(mode, { cwd, home, configSwitchTimeouts, rootDir = ".myflicker/projects" } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "herdr-myflicker-controls-"));
   const script = join(directory, "acp-agent.mjs");
   const capture = join(directory, "capture.jsonl");
+  const renameScript = join(directory, "rename-cli.mjs");
+  const renameCapture = join(directory, "rename-capture.jsonl");
   await writeFile(script, fixture);
+  await writeFile(renameScript, renameFixture);
   const events = [];
   const adapter = new AcpAdapter({
     id: "myflicker",
@@ -162,10 +218,11 @@ async function makeAgent(mode, { cwd, home, configSwitchTimeouts } = {}) {
     args: [],
     cwd,
     ...(configSwitchTimeouts ? { configSwitchTimeouts } : {}),
-    history: { driver: "myflicker-jsonl", rootDir: ".myflicker/projects", envRoot: "TAKUMI_CONFIG_HOME" },
+    sessionRename: { command: process.execPath, args: [renameScript, renameCapture, mode] },
+    history: { driver: "myflicker-jsonl", rootDir, envRoot: "TAKUMI_CONFIG_HOME" },
   });
   const host = { emit: (event) => events.push(event), log: () => {} };
-  return { adapter, capture, directory, events, host };
+  return { adapter, capture, directory, events, host, renameCapture };
 }
 
 async function records(capture) {
@@ -187,17 +244,17 @@ async function withHome(home, fn) {
   }
 }
 
-async function withAgent(t, mode, fn) {
+async function withAgent(t, mode, fn, { rootDir } = {}) {
   const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-controls-home-"));
   const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-controls-cwd-"));
-  const state = await makeAgent(mode, { cwd, home });
+  const state = await makeAgent(mode, { cwd, home, ...(rootDir ? { rootDir } : {}) });
   t.after(async () => {
     await state.adapter.dispose();
     await rm(state.directory, { recursive: true, force: true });
     await rm(home, { recursive: true, force: true });
     await rm(cwd, { recursive: true, force: true });
   });
-  return withHome(home, () => fn(state));
+  return withHome(home, () => fn(state, { home, cwd }));
 }
 
 const lastCapabilities = (events) => events.findLast((event) => event.type === "capabilities")?.capabilities ?? null;
@@ -360,13 +417,17 @@ function hostChat(state) {
     requireAgent: () => state.adapter,
     send: hostWorld.Chat.prototype.send,
     notice: hostWorld.Chat.prototype.notice,
+    setName: hostWorld.Chat.prototype.setName,
     refreshStats: hostWorld.Chat.prototype.refreshStats,
+    chatTitle: hostWorld.Chat.prototype.chatTitle,
+    menu: hostWorld.Chat.prototype.menu,
+    setLock() {},
     returnToComposer(text) { returned.push(text); },
     toast() {},
   };
   state.host.emit = (event) => {
     state.events.push(event);
-    if (["capabilities", "model", "usage_update"].includes(event.type)) hostWorld.Chat.prototype.onEvent.call(chat, event);
+    if (["capabilities", "model", "usage_update", "session"].includes(event.type)) hostWorld.Chat.prototype.onEvent.call(chat, event);
   };
   return { chat, timeline, returned };
 }
@@ -445,5 +506,212 @@ test("a slow external switch timeout never returns the command to the composer",
     assert.deepEqual(timeline.items.filter((item) => item.kind === "user"), [], "no stray user bubble stays in the timeline");
     assert.equal(state.adapter.capabilities.providerRuntime?.current, "myflicker", "the previous runtime stays active");
     assert.equal(state.adapter.activePrompt, false);
+  });
+});
+
+test("capabilities publish a whole-session clone while the per-message fork stays off", async (t) => {
+  await withAgent(t, "myflicker-2", async (state) => {
+    await state.adapter.start(null, state.host);
+    const caps = state.adapter.capabilities;
+    assert.equal(caps.sessionClone, true, "2.x exposes the whole-session clone");
+    assert.equal(caps.fork, false, "the host's per-message /fork keeps its own meaning");
+    assert.equal(caps.rename, true);
+    assert.equal(lastCapabilities(state.events)?.sessionClone, true);
+  });
+});
+
+test("/clone-session forks the whole session and moves the Chat into the copy", async (t) => {
+  await withAgent(t, "myflicker-2", async (state) => {
+    const { chat, timeline, returned } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    assert.equal(chat.state.capabilities.sessionClone, true);
+    assert.equal(chat.state.sessionFile ?? null, null, "a new session has no file until its first turn");
+
+    const disposition = await hostWorld.Chat.prototype.send.call(chat, { text: "/clone-session" });
+
+    assert.equal(disposition.disposition, "handled");
+    assert.equal(state.adapter.sessionId, "cloned-session");
+    assert.equal(state.adapter.activePrompt, false, "a handled command never starts a run");
+    assert.deepEqual(timeline.items, [], "the clone leaves no user bubble behind");
+    assert.deepEqual(timeline.notices, []);
+    assert.deepEqual(returned, []);
+    assert.equal(chat.state.phase, "idle");
+    assert.equal(chat.state.sessionFile, state.adapter.sessionRef("cloned-session"), "the Chat follows the clone");
+    assert.equal(state.adapter.contextWindow, 1_000_000, "the clone keeps the context window");
+    assert.equal(chat.state.capabilities.providerRuntime?.current, "myflicker", "the clone keeps the Provider Runtime");
+    assert.equal(chat.state.capabilities.contextWindow?.current, 1_000_000);
+
+    const forks = (await records(state.capture)).filter((entry) => entry.method === "session/fork");
+    assert.equal(forks.length, 1, "one fork, from the session that was open");
+    assert.deepEqual(forks[0].params, { sessionId: "session-1", cwd: state.adapter.opts.cwd }, "the original is forked, never replaced");
+
+    await state.adapter.prompt({ text: "Continue here" });
+    let prompt = null;
+    for (let attempt = 0; attempt < 100 && !prompt; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      prompt = (await records(state.capture)).find((entry) => entry.method === "session/prompt");
+    }
+    assert.equal(prompt?.params.sessionId, "cloned-session", "later turns go to the clone");
+    assert.equal(state.adapter.titles.has("session-1"), false, "the original session is left alone");
+  });
+});
+
+test("/clone-session keeps the open session, its options and the timeline when the fork fails", async (t) => {
+  await withAgent(t, "fork-fail", async (state) => {
+    const { chat, timeline } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    const previousConfig = JSON.stringify(state.adapter.configOptions);
+
+    await assert.rejects(
+      state.adapter.prompt({ text: "/clone-session" }),
+      (error) => /could not be cloned/.test(error.message)
+        && /There is nothing to clone/.test(error.message)
+        && /stays on the current session/.test(error.message),
+    );
+    assert.equal(state.adapter.sessionId, "session-1");
+    assert.equal(state.adapter.activePrompt, false);
+    assert.equal(JSON.stringify(state.adapter.configOptions), previousConfig);
+    assert.equal(state.adapter.capabilities.providerRuntime?.current, "myflicker");
+    assert.deepEqual(timeline.items.filter((item) => item.kind === "user"), []);
+    assert.equal(chat.state.sessionFile ?? null, null);
+  });
+});
+
+test("a timed-out clone keeps the open session and its options", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-clone-timeout-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-clone-timeout-cwd-"));
+  const state = await makeAgent("fork-hang", { cwd, home, configSwitchTimeouts: { sessionClone: 1200 } });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const previousConfig = JSON.stringify(state.adapter.configOptions);
+    await assert.rejects(
+      state.adapter.prompt({ text: "/clone-session" }),
+      (error) => /could not be cloned/.test(error.message)
+        && /timed out after 1 s/.test(error.message)
+        && /stays on the current session/.test(error.message),
+    );
+    assert.equal(state.adapter.sessionId, "session-1");
+    assert.equal(JSON.stringify(state.adapter.configOptions), previousConfig);
+    assert.equal(state.events.some((event) => event.type === "user_message"), false);
+  });
+});
+
+test("/clone-session takes no arguments", async (t) => {
+  await withAgent(t, "myflicker-2", async (state) => {
+    await state.adapter.start(null, state.host);
+    await assert.rejects(state.adapter.prompt({ text: "/clone-session 2" }), /takes no arguments/);
+    assert.equal((await records(state.capture)).some((entry) => entry.method === "session/fork"), false);
+    assert.equal(state.adapter.sessionId, "session-1");
+  });
+});
+
+function transcriptPath(home, cwd, sessionId) {
+  return join(home, ".myflicker", "projects", myflickerProjectSlug(cwd), `${sessionId}.jsonl`);
+}
+
+async function transcriptRows(file) {
+  return (await readFile(file, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+test("/name persists the newest title for the header, the tab and /resume", async (t) => {
+  await withAgent(t, "myflicker-2", async (state, { home, cwd }) => {
+    const { chat, timeline } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    // A session that already has a generated title, as MyFlicker writes it.
+    const transcript = transcriptPath(home, cwd, "session-1");
+    await mkdir(dirname(transcript), { recursive: true });
+    await writeFile(transcript, [
+      JSON.stringify({ type: "message", role: "user", text: "First question", cwd }),
+      JSON.stringify({ type: "custom-title", meta: { generatedTitle: "Generated title" }, sessionId: "session-1" }),
+    ].join("\n") + "\n");
+
+    assert.equal(chat.state.capabilities.rename, true, "the host offers /name");
+    const name = chat.menu().find((command) => command.name === "name");
+    assert.equal(name?.source, "builtin", "the bundled host keeps /name; the extension only backs it");
+    assert.equal(name?.args, "<name>");
+
+    await hostWorld.Chat.prototype.op.call(chat, "set_name", { name: "  Renamed chat  " });
+    assert.equal(chat.state.sessionName, "Renamed chat", "the header follows the new title");
+    assert.equal(chat.chatTitle(), "Renamed chat", "so does the Herdr tab title");
+    assert.equal(state.adapter.titles.get("session-1"), "Renamed chat");
+    assert.deepEqual(timeline.notices, []);
+
+    const renames = await records(state.renameCapture);
+    assert.deepEqual(renames.at(-1).argv, ["call", "sessions.rename", "--sessionId=session-1", "--title=Renamed chat", `--cwd=${cwd}`], "the CLI owns the rename");
+    assert.equal((await transcriptRows(transcript)).at(-1).customTitle, "Renamed chat");
+
+    // A second rename must win over the older title rows, not the first one.
+    await hostWorld.Chat.prototype.op.call(chat, "set_name", { name: "Second name" });
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, "Second name", "the local /resume listing shows the newest title");
+    assert.equal(listed[0].firstMessage, "Second name");
+    assert.equal(chat.state.sessionName, "Second name");
+  });
+});
+
+test("an empty session name is refused before anything is written", async (t) => {
+  await withAgent(t, "myflicker-2", async (state, { home, cwd }) => {
+    const { chat } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    const transcript = transcriptPath(home, cwd, "session-1");
+    await mkdir(dirname(transcript), { recursive: true });
+    await writeFile(transcript, JSON.stringify({ type: "message", role: "user", text: "First question", cwd }) + "\n");
+    const before = await readFile(transcript, "utf8");
+    const eventsBefore = state.events.length;
+
+    await assert.rejects(
+      hostWorld.Chat.prototype.op.call(chat, "set_name", { name: "   " }),
+      /name cannot be empty/,
+    );
+    assert.equal(await readFile(transcript, "utf8"), before, "nothing is appended");
+    assert.equal(state.adapter.titles.has("session-1"), false);
+    assert.equal(chat.state.sessionName ?? null, null);
+    assert.equal(state.events.slice(eventsBefore).some((event) => event.type === "session" && typeof event.name === "string"), false);
+  });
+});
+
+test("a rename that cannot be persisted leaves the shown name alone", async (t) => {
+  await withAgent(t, "rename-fail", async (state, { home }) => {
+    const { chat } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    // Neither the CLI (`rename-fail`) nor a local append (its root is a file) can answer.
+    await writeFile(join(home, "blocked"), "");
+
+    await assert.rejects(
+      hostWorld.Chat.prototype.op.call(chat, "set_name", { name: "Never persisted" }),
+      (error) => /Could not rename this session to "Never persisted"/.test(error.message)
+        && /sessions\.rename failed/.test(error.message)
+        && /local transcript could not be updated/.test(error.message),
+    );
+    assert.equal(state.adapter.titles.has("session-1"), false, "nothing is recorded as renamed");
+    assert.equal(chat.state.sessionName ?? null, null, "the header keeps the old name");
+    assert.equal(state.events.some((event) => event.type === "session" && typeof event.name === "string"), false);
+  }, { rootDir: "blocked/projects" });
+});
+
+test("a rename the CLI cannot answer is kept in the local transcript", async (t) => {
+  await withAgent(t, "rename-fail", async (state, { home, cwd }) => {
+    const { chat } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    const transcript = transcriptPath(home, cwd, "session-1");
+    await mkdir(dirname(transcript), { recursive: true });
+    await writeFile(transcript, JSON.stringify({ type: "message", role: "user", text: "First question", cwd }) + "\n");
+
+    await hostWorld.Chat.prototype.op.call(chat, "set_name", { name: "Kept locally" });
+
+    assert.equal(chat.state.sessionName, "Kept locally");
+    const rows = await transcriptRows(transcript);
+    assert.equal(rows.at(-1).type, "custom-title");
+    assert.equal(rows.at(-1).customTitle, "Kept locally");
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed[0].name, "Kept locally", "MyFlicker reads the same transcript");
   });
 });

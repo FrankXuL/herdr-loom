@@ -440,3 +440,67 @@ test("the real Chat host holds MyFlicker 2.x contextWindow and lists local sessi
     assert.equal(listed.sessions[0].here, true);
   });
 });
+
+test("a renamed session keeps the newest title in /resume, after its generated one", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-rename-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-rename-cwd-"));
+  const projectDir = join(home, ".myflicker", "projects", myflickerProjectSlug(cwd));
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(join(projectDir, "renamed-session.jsonl"), [
+    JSON.stringify({ type: "message", role: "user", text: "Rename me", cwd }),
+    JSON.stringify({ type: "custom-title", meta: { generatedTitle: "Generated title" } }),
+    // MyFlicker appends one row per rename: the last one is the current name.
+    JSON.stringify({ type: "custom-title", customTitle: "First rename", meta: { customTitle: "First rename" } }),
+    JSON.stringify({ type: "custom-title", customTitle: "Second rename", meta: { customTitle: "Second rename" } }),
+  ].join("\n") + "\n");
+
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, "Second rename", "the last custom-title row wins over the generated title");
+  });
+});
+
+test("a title appended past the summary byte cap is still read for /resume", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-tail-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-tail-cwd-"));
+  const projectDir = join(home, ".myflicker", "projects", myflickerProjectSlug(cwd));
+  await mkdir(projectDir, { recursive: true });
+  // A long transcript: the rename row lands far past the 512 KB head scan.
+  const filler = Array.from({ length: 1400 }, (_, index) => JSON.stringify({
+    type: "message",
+    role: index % 2 === 0 ? "user" : "assistant",
+    text: `turn ${index} ${"x".repeat(400)}`,
+    cwd,
+  }));
+  await writeFile(join(projectDir, "long-session.jsonl"), [
+    JSON.stringify({ type: "message", role: "user", text: "Long question", cwd }),
+    ...filler,
+    JSON.stringify({ type: "custom-title", customTitle: "Renamed at the end", meta: { customTitle: "Renamed at the end" } }),
+  ].join("\n") + "\n");
+
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, "Renamed at the end");
+    assert.equal(listed[0].firstMessage, "Renamed at the end");
+  });
+});

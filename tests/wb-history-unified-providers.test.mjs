@@ -572,3 +572,34 @@ test("History terminal restore prefers current registry commands and preserves e
   });
   assert.equal(legacyArray.argv[0], "/stale/install/pi", "legacy array responses retain their install-config fallback");
 });
+
+test("a MyFlicker session's rename wins over the title it started with", async () => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-myflicker-rename-"));
+  try {
+    const cwd = join(home, "project");
+    await mkdir(cwd);
+    const normalizedCwd = await realpath(cwd);
+    const sessionRef = join(home, ".myflicker", "projects", myflickerProjectSlug(normalizedCwd), "renamed-session.jsonl");
+    await mkdirFor(sessionRef);
+    await writeFile(sessionRef, [
+      line({ type: "message", cwd: normalizedCwd, role: "user", text: "Rename me" }),
+      line({ type: "custom-title", meta: { generatedTitle: "Generated title" } }),
+      line({ type: "custom-title", customTitle: "Renamed title", meta: { customTitle: "Renamed title" } }),
+      "",
+    ].join("\n"));
+
+    const env = { ...process.env, HOME: home };
+    delete env.TAKUMI_CONFIG_HOME;
+    const sessions = await listSessions({
+      cwd: normalizedCwd,
+      provider: "myflicker",
+      home,
+      env,
+      runCommand: failAgy,
+    });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].title, "Renamed title", "the newest custom-title row is the session's name");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

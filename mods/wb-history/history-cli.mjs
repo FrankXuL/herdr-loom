@@ -430,9 +430,12 @@ async function readMyFlicker(file, retain) {
   let updatedAt = null;
   for await (const row of jsonl(file)) {
     if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
-    const generatedTitle = object(row.meta)?.generatedTitle;
-    if (row.type === "custom-title" && typeof generatedTitle === "string" && generatedTitle.trim()) title = generatedTitle.trim();
-    else if (!title) title = row.title ?? row.customTitle ?? row.custom_title ?? null;
+    // The last `custom-title` row is the current name: a generated title can be
+    // followed by a rename, so every such row is read, not only the first.
+    if (row.type === "custom-title") {
+      const candidate = object(row.meta)?.generatedTitle ?? row.customTitle ?? row.custom_title ?? row.title;
+      if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
+    } else if (!title) title = row.title ?? row.customTitle ?? row.custom_title ?? null;
     const rowUpdatedAt = timestamp(row.timestamp ?? row.occurredAt);
     if (rowUpdatedAt != null) updatedAt = Math.max(updatedAt ?? 0, rowUpdatedAt);
     const turn = parseMyFlickerTurn(row);

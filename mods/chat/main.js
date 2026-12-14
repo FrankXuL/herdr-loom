@@ -1288,6 +1288,7 @@ export default class HerdrChat extends View {
   clientCommand(name, rest, cx) {
     if (name === "context-window") return this.selectContextWindow(rest.trim(), cx);
     if (name === "runtime") return this.selectProviderRuntime(rest.trim(), cx);
+    if (name === "clone-session") return this.cloneSession(rest.trim(), cx);
     if (name === "model") {
       if (rest) {
         const [provider, ...id] = rest.split("/");
@@ -1469,6 +1470,11 @@ export default class HerdrChat extends View {
     }
     if ((caps?.providerRuntime?.options?.length ?? 0) > 1) {
       out.push({ name: "runtime", description: "Choose the Provider Runtime (the agent's internal execution backend)", source: "builtin", handler: "client", args: "[runtime]" });
+    }
+    // A whole-session clone, which is not the host's `/fork`: nothing is cut at
+    // an earlier message, and this Chat moves into the copy.
+    if (caps?.sessionClone === true) {
+      out.push({ name: "clone-session", description: "Clone this whole session into a new one (unlike /fork, which stops at an earlier message)", source: "builtin", handler: "client" });
     }
     return out;
   }
@@ -1846,6 +1852,50 @@ export default class HerdrChat extends View {
       if (cap && String(cap.current) === String(value)) return null;
       const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
       if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
+      await cx.sleep(120);
+    }
+    return { message: "no confirmation from the agent in time", visible: false };
+  }
+
+  // A whole-session clone (ACP session/fork): this Chat moves into the copy,
+  // the original session keeps everything and stays in /resume. It never goes
+  // through the composer as a follow-up, so a failure cannot queue a run.
+  cloneSession(rest, cx) {
+    if (rest) return this.flash("Cloning takes the whole session: run /clone-session on its own", cx);
+    if (this.cloningSession) return this.flash("Still cloning this session…", cx);
+    if (!this.guardControlSwitch("session", cx)) return;
+    const before = this.store.state.sessionFile ?? null;
+    const known = new Set(this.store.items.map((it) => it.id));
+    this.cloningSession = true;
+    this.flash("Cloning the whole session…", cx);
+    this.debug.mark();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let failure = null;
+      try {
+        // `external`: the host never hands this text back to the composer when
+        // it answers `pending` and the clone then fails.
+        await this.req("send", { text: "/clone-session", source: "external" }, cx, { timeout: 90_000 });
+        failure = await this.awaitSessionClone(before, known, cx);
+      } catch (e) {
+        failure = { message: message(e), visible: true };
+      } finally {
+        this.cloningSession = false;
+        this.debug.mark();
+        cx.notify();
+      }
+      if (!failure) this.flash("Cloned the whole session: the original stays in /resume", cx);
+      else if (!failure.visible) this.flash(`Cloning the session failed: ${failure.message}`, cx);
+    });
+  }
+
+  // The clone shows up as this Chat's new session file; a failure as a new error notice.
+  async awaitSessionClone(before, known, cx) {
+    const deadline = Date.now() + 85_000;
+    while (Date.now() < deadline) {
+      if ((this.store.state.sessionFile ?? null) !== before) return null;
+      const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
+      if (notice) return { message: notice.text ?? "the agent rejected the clone", visible: true };
       await cx.sleep(120);
     }
     return { message: "no confirmation from the agent in time", visible: false };

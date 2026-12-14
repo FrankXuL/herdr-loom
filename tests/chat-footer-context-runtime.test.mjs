@@ -326,3 +326,70 @@ test("awaitControlSwitch ignores error notices that predate the switch", async (
   const failure = await Object.getPrototypeOf(chat).awaitControlSwitch.call(chat, "providerRuntime", "codex", known, cx);
   assert.deepEqual(failure, { message: "this switch failed", visible: true });
 });
+
+const cloneCaps = () => ({ contextWindow, providerRuntime, sessionClone: true });
+
+test("the slash menu offers /clone-session only when the agent can clone a whole session", () => {
+  const { chat } = chatFixture({ caps: cloneCaps() });
+  const clone = chat.commandList().find((c) => c.name === "clone-session");
+  assert.ok(clone, "the clone is listed once the agent advertises it");
+  assert.equal(clone.handler, "client");
+  assert.equal(clone.args, undefined, "it takes no arguments");
+  assert.match(clone.description, /whole session/);
+  assert.match(clone.description, /\/fork/, "the description keeps it apart from the per-message /fork");
+
+  const { chat: without } = chatFixture({ caps: { contextWindow, providerRuntime } });
+  assert.deepEqual(without.commandList().map((c) => c.name), ["context-window", "runtime"]);
+  assert.equal(without.commandList().some((c) => c.name === "fork"), false, "the host's /fork stays the host's");
+});
+
+test("/clone-session dispatches externally and reports the clone", async () => {
+  const { chat, calls, flashes, cx } = chatFixture({ caps: cloneCaps() });
+  chat.store.state.sessionFile = null;
+  chat.req = async (op, args) => {
+    calls.push([op, args]);
+    if (args?.text === "/clone-session") chat.store.state.sessionFile = "/state/herdr-chat/acp/myflicker/cloned.jsonl";
+  };
+
+  chat.clientCommand("clone-session", "", cx);
+  assert.equal(chat.cloningSession, true, "the clone is pending");
+  assert.match(flashes[0], /Cloning the whole session/);
+
+  await flush();
+  assert.deepEqual(calls, [["send", { text: "/clone-session", source: "external" }]]);
+  assert.equal(chat.cloningSession, false);
+  assert.equal(flashes.at(-1), "Cloned the whole session: the original stays in /resume");
+});
+
+test("/clone-session refuses arguments, a run in progress, and a clone already in flight", async () => {
+  const { chat, calls, flashes, cx } = chatFixture({ caps: cloneCaps() });
+  chat.clientCommand("clone-session", "2", cx);
+  assert.match(flashes[0], /Cloning takes the whole session/);
+
+  chat.cloningSession = true;
+  chat.clientCommand("clone-session", "", cx);
+  assert.match(flashes.at(-1), /Still cloning this session/);
+  chat.cloningSession = null;
+
+  assert.deepEqual(calls, [], "nothing is sent");
+
+  const { chat: busy, calls: busyCalls, flashes: busyFlashes, cx: busyCx } = chatFixture({ caps: cloneCaps(), working: true });
+  busy.clientCommand("clone-session", "", busyCx);
+  assert.deepEqual(busyCalls, []);
+  assert.match(busyFlashes[0], /after this run/);
+});
+
+test("a clone the host reports as a notice is not repeated as a flash", async () => {
+  const { chat, calls, flashes, cx } = chatFixture({ caps: cloneCaps() });
+  chat.store.state.sessionFile = null;
+  chat.req = async (op, args) => {
+    calls.push([op, args]);
+    chat.store.items.push({ id: "n-new", kind: "notice", level: "error", text: "The session could not be cloned" });
+  };
+
+  chat.clientCommand("clone-session", "", cx);
+  await flush();
+  assert.deepEqual(calls, [["send", { text: "/clone-session", source: "external" }]]);
+  assert.equal(flashes.some((text) => /Cloning the session failed/.test(text)), false, "the visible notice already says it");
+  assert.equal(chat.cloningSession, false);
+});

@@ -29,7 +29,6 @@ export const ENVELOPE = {
 };
 export const PREVIEW_MAX = 160;
 const TERMINAL = new Set(["completed", "stopped", "failed"]);
-const QUOTE_REFS = new Set(["last_reply", "last_run"]);
 
 export class DelegationError extends Error {
   constructor(code, message) {
@@ -511,6 +510,9 @@ export class AutonomousDelegation {
     }
     const text = ref.trim();
     if (!text) throw new DelegationError("invalid_quote", "An empty Quote Chip reference is not allowed");
+    if (text.startsWith("{")) {
+      throw new DelegationError("invalid_quote", "Agent-authored inline { label, text } Quote Chips are not allowed: pass a reference");
+    }
     if (text === "last_reply") {
       const item = this.newestReply();
       if (!item) throw new DelegationError("unknown_quote_ref", "There is no finalized Primary Agent reply to quote yet");
@@ -587,9 +589,5 @@ function isFinalizedReply(item) {
 
 function normalizeQuoteRefs(quotes) {
   if (quotes == null) return [];
-  const list = Array.isArray(quotes) ? quotes : [quotes];
-  return list.flatMap((value) => {
-    if (typeof value === "string" && value.includes(",") && !QUOTE_REFS.has(value) && !/^(reply|run):/.test(value)) return value.split(",");
-    return [value];
-  }).map((value) => value);
+  return Array.isArray(quotes) ? quotes : [quotes];
 }

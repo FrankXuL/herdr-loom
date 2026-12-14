@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, join } from "node:path";
 
 import { answerAgyElicitation, handleAgyElicitationRequest } from "./agy-elicitation.js";
+import { providerExtension } from "./myflicker-acp.js";
 
 const CLIENT_INFO = { name: "herdr-chat", version: "0.1.0" };
 
@@ -20,16 +20,6 @@ function sessionIdFromPath(ref) {
   const name = basename(String(ref));
   const stem = name.replace(/\.(?:jsonl|db|acp)$/i, "");
   try { return decodeURIComponent(stem); } catch { return stem; }
-}
-
-function existingMyFlickerTranscriptRef(provider, ref) {
-  if (provider?.history?.driver !== "myflicker-jsonl" || typeof ref !== "string" || !isAbsolute(ref) || !/\.jsonl$/i.test(ref)) return null;
-  try {
-    return statSync(ref).isFile() ? ref : null;
-  } catch (error) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
-    throw error;
-  }
 }
 
 function optionValues(option) {
@@ -383,8 +373,12 @@ export class AcpProcess {
       const request = this.pending.get(message.id);
       this.pending.delete(message.id);
       if (request.timer) clearTimeout(request.timer);
-      if (message.error) request.reject(new Error(`${request.method} failed: ${String(message.error.message ?? "ACP request failed")}`));
-      else request.resolve(message.result);
+      if (message.error) {
+        const error = new Error(`${request.method} failed: ${String(message.error.message ?? "ACP request failed")}`);
+        error.rpcCode = message.error.code;
+        if (message.error.data !== undefined) error.rpcData = message.error.data;
+        request.reject(error);
+      } else request.resolve(message.result);
       return;
     }
     this.onBadLine(line);
@@ -495,6 +489,7 @@ export class AcpAdapter {
     this.opts = opts;
     this.id = opts.id;
     this.name = opts.name ?? opts.label ?? opts.id;
+    this.extension = providerExtension(opts);
   }
 
   get capabilities() {
@@ -512,6 +507,7 @@ export class AcpAdapter {
       images: this.supportsImages,
       cost: false,
       tui: Array.isArray(this.opts.tuiResumeArgs) && this.opts.tuiResumeArgs.length > 0,
+      ...(this.extension?.capabilities?.(this) ?? {}),
     };
   }
 
@@ -523,7 +519,7 @@ export class AcpAdapter {
 
   sessionIdFromRef(ref) {
     const source = String(ref);
-    return existingMyFlickerTranscriptRef(this.opts, source) ?? this.sessionRefs.get(source) ?? sessionIdFromPath(source);
+    return this.extension?.sessionIdFromRef?.(this, source) ?? this.sessionRefs.get(source) ?? sessionIdFromPath(source);
   }
 
   get alive() {
@@ -611,6 +607,8 @@ export class AcpAdapter {
       if (Array.isArray(result.modes.availableModes)) this.availableModes = normalizeModes(result.modes.availableModes);
       if (typeof result.modes.currentModeId === "string") this.currentModeId = result.modes.currentModeId;
     }
+    this.extension?.applySessionMeta?.(this, result);
+    this.extension?.sync?.(this);
     this.emitConfigState();
   }
 
@@ -670,6 +668,7 @@ export class AcpAdapter {
         clientInfo: CLIENT_INFO,
       }, 30000);
       this.supportsImages = initialized?.agentCapabilities?.promptCapabilities?.image === true;
+      this.extension?.initialize?.(this, initialized);
       this.emit({ type: "version", version: text(initialized?.agentInfo?.version) ?? null });
       if (session) return await this.openExistingSession(childProcess, session);
       await this.openNewSession(childProcess);
@@ -696,7 +695,7 @@ export class AcpAdapter {
   }
 
   async openExistingSession(process, sessionRefValue) {
-    const sourceTranscript = existingMyFlickerTranscriptRef(this.opts, String(sessionRefValue));
+    const sourceTranscript = this.extension?.transcriptRef?.(this, String(sessionRefValue)) ?? null;
     const sessionId = sourceTranscript ?? this.sessionIdFromRef(sessionRefValue);
     if (!sessionId || !sessionId.trim()) throw new Error(`Invalid ACP session reference: ${sessionRefValue}`);
     const previousSessionId = this.sessionId;
@@ -771,6 +770,7 @@ export class AcpAdapter {
     if (kind === "config_option_update") {
       if (Array.isArray(update.configOptions)) {
         this.configOptions = update.configOptions;
+        this.extension?.sync?.(this);
         this.emitConfigState();
       }
       return;
@@ -778,6 +778,8 @@ export class AcpAdapter {
     if (kind === "available_models_update") {
       if (Array.isArray(update.availableModels)) this.availableModels = update.availableModels.filter((model) => typeof model?.modelId === "string").map((model) => ({ modelId: model.modelId, name: text(model.name) ?? model.modelId }));
       if (typeof update.currentModelId === "string") this.currentModelId = update.currentModelId;
+      this.extension?.applySessionMeta?.(this, { models: { availableModels: update.availableModels } });
+      this.extension?.sync?.(this);
       this.emitConfigState();
       return;
     }
@@ -914,8 +916,17 @@ export class AcpAdapter {
   sessions = {
     kind: "agent",
     list: async (scope) => {
+      if (this.extension?.supportsSessionList && !this.extension.supportsSessionList(this)) {
+        return this.extension.listLocalSessions(this, scope);
+      }
       const params = scope === "cwd" ? { cwd: this.opts.cwd } : {};
-      const result = await this.require().request("session/list", params, 15000);
+      let result;
+      try {
+        result = await this.require().request("session/list", params, 15000);
+      } catch (error) {
+        if (this.extension?.isMethodNotFound?.(error)) return this.extension.listLocalSessions(this, scope);
+        throw error;
+      }
       const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
       return sessions.filter((session) => typeof session?.sessionId === "string").map((session) => {
         const updatedAt = text(session.updatedAt);
@@ -972,11 +983,13 @@ export class AcpAdapter {
       const result = await process.request("session/set_config_option", { sessionId, configId: option.id, value: id }, 15000);
       if (Array.isArray(result?.configOptions)) this.configOptions = result.configOptions;
       else option.currentValue = id;
+      this.extension?.sync?.(this);
       this.emitConfigState();
       return;
     }
     await process.request("session/set_model", { sessionId, modelId: id }, 15000);
     this.currentModelId = id;
+    this.extension?.sync?.(this);
     this.emitConfigState();
   }
 
@@ -1014,11 +1027,13 @@ export class AcpAdapter {
     await this.openExistingSession(this.require(), path);
   }
 
-  async setName() {
+  async setName(name) {
+    if (this.extension?.setName) return this.extension.setName(this, name);
     throw new Error(`${this.name} does not support renaming sessions.`);
   }
 
   async compact() {
+    if (this.extension?.compact) return this.extension.compact(this);
     throw new Error(`${this.name} does not support compacting sessions from chat.`);
   }
 

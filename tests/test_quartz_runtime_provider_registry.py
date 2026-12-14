@@ -59,6 +59,7 @@ class ProviderRegistryRuntimeTests(unittest.TestCase):
             herdr_app.chmod(0o755)
 
             env = {
+                "HOME": str(root),
                 "PATH": str(fake_bin),
                 "XDG_DATA_HOME": str(data_home),
                 "QUARTZ_RUNTIME_OFFLINE": "1",
@@ -86,6 +87,7 @@ class ProviderRegistryRuntimeTests(unittest.TestCase):
                 text=True,
                 env={
                     **os.environ,
+                    "HOME": str(root),
                     "PATH": str(fake_bin),
                     "QUARTZ_CUSTOM_ACP_BIN": str(custom_agent),
                 },

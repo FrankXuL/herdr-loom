@@ -53,7 +53,7 @@ function hasSettingsCommand(settings, providerId) {
 /** Load registry metadata and create native or external ACP host factories. */
 export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) {
   const registryUrl = registryModuleUrl(appHome);
-  const { effectiveProviderCommand, loadProviderRegistry } = await import(registryUrl.href);
+  const { autoDiscoveredCommand, effectiveProviderCommand, loadProviderRegistry } = await import(registryUrl.href);
   const providers = loadProviderRegistry(appHome === undefined ? {} : { appHome });
   const configHome = appHome ?? defaultAppHome();
   const installedConfig = readJsonObject(join(configHome, "mods", "chat", "config.json"));
@@ -64,7 +64,8 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
     .map((provider) => [provider.id, provider]));
   const factories = {};
   for (const provider of providers) {
-    const executable = effectiveProviderCommand(provider);
+    const discovered = autoDiscoveredCommand(provider);
+    const executable = discovered ?? effectiveProviderCommand(provider);
     const command = commandName(executable);
     const installedCommand = typeof installedConfig[provider.id] === "string" && installedConfig[provider.id]
       ? installedConfig[provider.id]
@@ -72,7 +73,8 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
     const settingsCommand = hasSettingsCommand(settings, provider.id);
     const userProvider = userProviders.get(provider.id);
     const hasUserExecutableOverride = Boolean(userProvider && Object.hasOwn(userProvider, "command"))
-      || typeof provider.commandEnv === "string" && Boolean(process.env[provider.commandEnv]?.trim());
+      || typeof provider.commandEnv === "string" && Boolean(process.env[provider.commandEnv]?.trim())
+      || Boolean(discovered);
     const createCommand = (requested) => {
       if (!settingsCommand && hasUserExecutableOverride && installedCommand
         && requested === installedCommand && executable !== installedCommand) return executable;

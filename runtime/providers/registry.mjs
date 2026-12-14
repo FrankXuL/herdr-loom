@@ -138,6 +138,9 @@ export function mergeProviderRegistry(builtins, customProviders = []) {
     const index = indexById.get(id);
     const value = index === undefined ? patch : { ...merged[index], ...patch };
     const provider = normalizeProvider(value, `custom registry.providers[${i}]`);
+    if (Object.hasOwn(patch, "command")) {
+      Object.defineProperty(provider, "commandOverride", { value: true, enumerable: false });
+    }
     if (index === undefined) {
       indexById.set(provider.id, merged.length);
       merged.push(provider);
@@ -193,7 +196,27 @@ export function effectiveProviderCommand(provider, env = process.env) {
   return stringField(typeof override === "string" && override.trim() ? override : provider?.command, "provider.command");
 }
 
-export function resolveProviderCommand(provider, { env = process.env, platform = process.platform, cwd = process.cwd() } = {}) {
+/**
+ * MyFlicker 2.x installs a user-local executable at ~/.myflicker/bin/myflicker.
+ * Prefer it over whatever `myflicker` happens to be earlier on PATH when the
+ * user has neither set the command-env override nor pinned a command in the
+ * provider registry.
+ */
+export function myflickerInstalledCommand({ home = homedir(), platform = process.platform } = {}) {
+  const candidate = path.join(home, ".myflicker", "bin", "myflicker");
+  return isExecutable(candidate, platform) ? candidate : null;
+}
+
+export function autoDiscoveredCommand(provider, { env = process.env, home = homedir(), platform = process.platform } = {}) {
+  if (provider?.id !== "myflicker" || provider?.commandOverride === true) return null;
+  const envName = typeof provider?.commandEnv === "string" ? provider.commandEnv : null;
+  if (envName && typeof env[envName] === "string" && env[envName].trim()) return null;
+  return myflickerInstalledCommand({ home, platform });
+}
+
+export function resolveProviderCommand(provider, { env = process.env, platform = process.platform, cwd = process.cwd(), home = homedir() } = {}) {
+  const discovered = autoDiscoveredCommand(provider, { env, home, platform });
+  if (discovered) return path.resolve(discovered);
   const command = effectiveProviderCommand(provider, env);
   const searchEnv = env;
   const pathValue = searchEnv.PATH ?? "";

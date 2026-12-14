@@ -17,7 +17,7 @@
 //   · scroll:up|down · scroll:by:<dy> (the timeline by dy layout px: a wheel event of dy × the UI zoom pt) · hover:<itemId> · svghover:<itemId>:<k> (a diagram's ⤢ hint) · key:<k> · drop:<paths> · clear · type:<text>
 //   · wheel:<dy> (the open menu or picker, as the mouse wheel does) · outside (a press outside it)
 //   · shortcut:<action> (keys.default.json's actions, as their keys do)
-//   controls: chip:model|thinking|serviceTier|permission, latest, send, stop, restart,
+//   controls: chip:model|thinking|serviceTier|permission|context|runtime, latest, send, stop, restart,
 //   dialog:submit|cancel|choice:<id>|reason:<text>|other:<q>:<text>,
 //   picker:<n>, picker:scope:<n> (its scope tabs: /resume's folder/all, /model's accounts), copy:<itemId>, edit:<itemId>, open:<itemId>, enlarge:<itemId>:<k> (the viewer: viewer.js, its own viewer:… commands),
 //   enlarge:chip:<i>, chip-x:<i> (a composer image chip's thumbnail and ✕),
@@ -1211,6 +1211,8 @@ export default class HerdrChat extends View {
   }
 
   clientCommand(name, rest, cx) {
+    if (name === "context-window") return this.selectContextWindow(rest.trim(), cx);
+    if (name === "runtime") return this.selectProviderRuntime(rest.trim(), cx);
     if (name === "model") {
       if (rest) {
         const [provider, ...id] = rest.split("/");
@@ -1366,9 +1368,26 @@ export default class HerdrChat extends View {
     });
   }
 
-  // The slash commands: the host's (built-ins, then the agent's).
+  // The slash commands: the host's (built-ins, then the agent's), plus the
+  // Chat's own controls when the active provider exposes selectable ACP options.
   commandList() {
-    return this.store.state.commands ?? [];
+    const base = this.store.state.commands ?? [];
+    const extras = this.chatControlCommands();
+    if (!extras.length) return base;
+    const known = new Set(base.map((c) => c.name));
+    return [...base, ...extras.filter((c) => !known.has(c.name))];
+  }
+
+  chatControlCommands() {
+    const caps = this.caps();
+    const out = [];
+    if ((caps?.contextWindow?.options?.length ?? 0) > 1) {
+      out.push({ name: "context-window", description: "Choose the context window size", source: "builtin", handler: "client", args: "[size]" });
+    }
+    if ((caps?.providerRuntime?.options?.length ?? 0) > 1) {
+      out.push({ name: "runtime", description: "Choose the Provider Runtime (the agent's internal execution backend)", source: "builtin", handler: "client", args: "[runtime]" });
+    }
+    return out;
   }
 
   // The shortcut a slash command shares, for the menu: "⇧⌘M" beside /model.
@@ -1609,6 +1628,140 @@ export default class HerdrChat extends View {
       this.closePicker(cx);
       this.fire("set_service_tier", { tier: it.value }, cx);
     }), cx);
+  }
+
+  // ---- context window & Provider Runtime (MyFlicker 2.x ACP options) --------
+
+  contextWindowCapability() {
+    return this.caps()?.contextWindow ?? null;
+  }
+
+  providerRuntimeCapability() {
+    return this.caps()?.providerRuntime ?? null;
+  }
+
+  // A control switch must never queue as a follow-up while the agent works:
+  // it flashes instead, so nothing lands in the timeline.
+  guardControlSwitch(title, cx) {
+    if (this.switchingControl) {
+      this.flash(`Still switching the ${title.toLowerCase()} to ${this.switchingControl.label}…`, cx);
+      return false;
+    }
+    if (this.store.working()) {
+      this.flash(`Switch the ${title.toLowerCase()} after this run: ${this.providerName()} is still working`, cx);
+      return false;
+    }
+    return true;
+  }
+
+  selectContextWindow(value, cx) {
+    const cap = this.contextWindowCapability();
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose a context window`, cx);
+    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx);
+    if (!value) return this.openContextWindowPicker(cx);
+    if (!this.guardControlSwitch("context window", cx)) return;
+    const target = this.resolveContextWindow(value);
+    if (!target) return this.flash(`Unknown context window "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx);
+    if (target.value === cap.current) return this.flash(`The context window is already ${target.label}`, cx);
+    return this.switchControl("contextWindow", target, cx);
+  }
+
+  selectProviderRuntime(value, cx) {
+    const cap = this.providerRuntimeCapability();
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose a Provider Runtime`, cx);
+    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx);
+    if (!value) return this.openProviderRuntimePicker(cx);
+    if (!this.guardControlSwitch("Provider Runtime", cx)) return;
+    const target = this.resolveProviderRuntime(value);
+    if (!target) return this.flash(`Unknown Provider Runtime "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx);
+    if (target.value === cap.current) return this.flash(`The Provider Runtime is already ${target.label}`, cx);
+    return this.switchControl("providerRuntime", target, cx);
+  }
+
+  resolveContextWindow(value) {
+    const wanted = String(value).trim().toLowerCase();
+    const cap = this.contextWindowCapability();
+    return (cap?.options ?? []).find((option) => String(option.value).toLowerCase() === wanted || String(option.label).toLowerCase() === wanted) ?? null;
+  }
+
+  resolveProviderRuntime(value) {
+    const wanted = String(value).trim().toLowerCase();
+    const cap = this.providerRuntimeCapability();
+    return (cap?.options ?? []).find((option) => String(option.value).toLowerCase() === wanted
+      || String(option.label).toLowerCase() === wanted
+      || String(option.label).toLowerCase().replace(/\s+/g, "-") === wanted) ?? null;
+  }
+
+  openContextWindowPicker(cx) {
+    const cap = this.contextWindowCapability();
+    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx);
+    if (!this.guardControlSwitch("context window", cx)) return;
+    const items = cap.options.map((option) => ({ value: String(option.value), label: option.label, current: option.value === cap.current }));
+    this.openPicker(new Picker("contextWindow", "Context window", items, (it, cx) => {
+      this.closePicker(cx);
+      this.switchControl("contextWindow", { value: it.value, label: it.label }, cx);
+    }), cx);
+  }
+
+  openProviderRuntimePicker(cx) {
+    const cap = this.providerRuntimeCapability();
+    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx);
+    if (!this.guardControlSwitch("Provider Runtime", cx)) return;
+    const items = cap.options.map((option) => ({
+      value: option.value,
+      label: option.label,
+      detail: `${this.providerName()}'s internal execution backend`,
+      current: option.value === cap.current,
+    }));
+    this.openPicker(new Picker("providerRuntime", "Provider Runtime", items, (it, cx) => {
+      this.closePicker(cx);
+      this.switchControl("providerRuntime", { value: it.value, label: it.label }, cx);
+    }), cx);
+  }
+
+  // The command goes to the host and the adapter answers `handled`, so the
+  // optimistic composer entry is rolled back and the timeline stays clean.
+  // Pending shows on the chip and in the flash line; a failed switch keeps the
+  // previous option and reports the agent's visible error notice.
+  switchControl(kind, target, cx) {
+    const title = kind === "contextWindow" ? "Context window" : "Provider Runtime";
+    const command = kind === "contextWindow" ? "context-window" : "runtime";
+    const current = this.caps()?.[kind]?.current;
+    if (current != null && String(current) === String(target.value)) {
+      return this.flash(`${title} is already ${target.label}`, cx);
+    }
+    this.switchingControl = { kind, value: target.value, label: target.label };
+    this.flash(`Switching ${title.toLowerCase()} to ${target.label}…`, cx);
+    this.debug.mark();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const since = this.store.items.length;
+      let failure = null;
+      try {
+        await this.req("send", { text: `/${command} ${target.value}` }, cx, { timeout: 40_000 });
+        failure = await this.awaitControlSwitch(kind, target.value, since, cx);
+      } catch (e) {
+        failure = { message: message(e), visible: true };
+      } finally {
+        this.switchingControl = null;
+        this.debug.mark();
+        cx.notify();
+      }
+      if (!failure) this.flash(`${title}: ${target.label}`, cx);
+      else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx);
+    });
+  }
+
+  async awaitControlSwitch(kind, value, since, cx) {
+    const deadline = Date.now() + 35_000;
+    while (Date.now() < deadline) {
+      const cap = this.caps()?.[kind];
+      if (cap && String(cap.current) === String(value)) return null;
+      const notice = this.store.items.slice(since).find((it) => it.kind === "notice" && it.level === "error");
+      if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
+      await cx.sleep(120);
+    }
+    return { message: "no confirmation from the agent in time", visible: false };
   }
 
   // Permission modes (capabilities.permissionModes): Ask, Accept edits, Plan… as the agent names them.
@@ -2157,6 +2310,8 @@ export default class HerdrChat extends View {
       case "chip:thinking": return this.openThinkingPicker(cx);
       case "chip:serviceTier": return this.activateServiceTier(cx);
       case "chip:permission": return this.openModePicker(cx);
+      case "chip:context": return this.openContextWindowPicker(cx);
+      case "chip:runtime": return this.openProviderRuntimePicker(cx);
       case "handoff:return": return this.returnToChat(cx);
       case "handoff:show": return this.showHandoff(cx);
       case "handoff:close": return this.closeTui(cx);

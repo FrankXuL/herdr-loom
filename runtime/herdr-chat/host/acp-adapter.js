@@ -589,7 +589,10 @@ export class AcpAdapter {
     const thinkingLevels = optionValues(thought).map((option) => option.value);
     const mode = text(this.configOption("mode")?.currentValue) ?? this.currentModeId;
     this.emit({ type: "model", model: this.modelInfo() });
-    this.emit({ type: "capabilities", capabilities: { thinkingLevels, permissionModes: this.permissionModes(), images: this.supportsImages } });
+    // A provider extension adds extra selectable options (MyFlicker 2.x's
+    // contextWindow and Provider Runtime). The host spreads them into
+    // state.capabilities, keeping keys it already has.
+    this.emit({ type: "capabilities", capabilities: { thinkingLevels, permissionModes: this.permissionModes(), images: this.supportsImages, ...(this.extension?.capabilities?.(this) ?? {}) } });
     if (text(thought?.currentValue)) this.emit({ type: "thinking", level: thought.currentValue });
     if (mode) {
       this.currentModeId = mode;
@@ -859,6 +862,11 @@ export class AcpAdapter {
     const blocks = this.promptBlocks(prompt);
     if (!blocks.length) throw new Error("Nothing to send");
     if (this.activePrompt) throw new Error(`${this.name} is still working: send it after this run, or press Esc to stop.`);
+    // A provider extension may take a slash command as a control op instead of
+    // a prompt: `{ disposition: "handled" }` makes the host undo its optimistic
+    // timeline entry, so switching an option leaves no message behind.
+    const handled = await this.extension?.handleCommand?.(this, prompt);
+    if (handled) return handled;
     this.activePrompt = true;
     this.aborting = false;
     this.mapper.reset();
@@ -987,7 +995,8 @@ export class AcpAdapter {
       this.emitConfigState();
       return;
     }
-    await process.request("session/set_model", { sessionId, modelId: id }, 15000);
+    const result = await process.request("session/set_model", { sessionId, modelId: id }, 15000);
+    if (Array.isArray(result?.configOptions)) this.configOptions = result.configOptions;
     this.currentModelId = id;
     this.extension?.sync?.(this);
     this.emitConfigState();

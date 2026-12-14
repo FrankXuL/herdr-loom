@@ -98,10 +98,31 @@ export function footerControls(v, t, { width }) {
     ? small ? 12 + 12.5 + 2
       : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
     : 0;
+  // Provider Runtime (MyFlicker 2.x's ACP `backend`): one compact chip. Paired
+  // with the context chip, icon-only on narrow tiers so it never clips, and
+  // never worded as switching the Chat's Primary Agent.
+  const runtimeCap = caps?.providerRuntime ?? null;
+  const runtimeLabel = runtimeCap?.label ?? runtimeCap?.current ?? null;
+  const runtimeSelectable = (runtimeCap?.options?.length ?? 0) > 1;
+  const runtimeSwitching = v.switchingControl?.kind === "providerRuntime";
+  const runtimeW = runtimeLabel
+    ? small ? 12 + 12.5 + 2
+      : 2 + 16 + 12.5 + 12 + Math.min(runtimeLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
+    : 0;
   const u = s.usage;
   const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
-  const rawWin = u?.contextWindow ?? s.model?.contextWindow ?? null;
+  // The active window: usage, the model snapshot, or the extension's live
+  // contextWindow capability (so a fresh MyFlicker 2.x Chat shows `1M` before
+  // its first turn).
+  const contextCap = caps?.contextWindow ?? null;
+  const capWin = typeof contextCap?.current === "number" && Number.isFinite(contextCap.current) ? contextCap.current : null;
+  const rawWin = u?.contextWindow ?? s.model?.contextWindow ?? capWin;
   const win = typeof rawWin === "number" && Number.isFinite(rawWin) ? rawWin : null;
+  // Only a provider that publishes selectable context windows (MyFlicker 2.x)
+  // labels the chip with the window size: other agents keep the old chip.
+  const windowLabel = contextCap && win != null ? (contextCap.label ?? formatWindow(win)) : null;
+  const windowSelectable = (contextCap?.options?.length ?? 0) > 1;
+  const contextSwitching = v.switchingControl?.kind === "contextWindow";
   const used = typeof u?.contextTokens === "number" && Number.isFinite(u.contextTokens) ? u.contextTokens : null;
   const rawPercent = typeof u?.percent === "number" && Number.isFinite(u.percent)
     ? u.percent
@@ -110,16 +131,30 @@ export function footerControls(v, t, { width }) {
   const telemetry = s.telemetry ?? null;
   const rate = typeof telemetry?.rate === "number" && Number.isFinite(telemetry.rate) ? telemetry.rate : null;
   const rateLabel = rate == null ? null : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
-  const hasContext = contextPct != null || cost != null;
-  const contextW = hasContext ? (cost != null ? 90 : 50) : 0;
+  const hasContext = contextPct != null || cost != null || windowLabel != null;
+  const pctW = contextPct != null ? 50 : 0;
+  const windowW = windowLabel != null ? (contextPct != null && !small ? 8 : 4) + windowLabel.length * 6.4 : 0;
+  const contextW = hasContext ? pctW + windowW + (cost != null ? 40 : 0) : 0;
   const baseLeftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0)
-    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + contextW;
+    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + runtimeW + contextW;
   const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 4 : 18) : 0;
   const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
+  if (runtimeLabel) {
+    left.push(chipEl("chip-runtime", t, {
+      tip: `Provider Runtime: ${runtimeLabel} · ${v.providerName()}'s internal execution backend, not the Chat's Primary Agent${runtimeSelectable ? " · /runtime to switch" : ""}`,
+      onClick: runtimeSelectable ? (_e, cx) => v.control("chip:runtime", cx) : undefined,
+      active: runtimeSwitching,
+    }).when(small, (e) => e.px(6))
+      .child(icon(runtimeSwitching ? "spinner" : "terminal", 12.5))
+      .when(!small, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(runtimeLabel)))
+      .when(!small && runtimeSelectable, (e) => e.child(chevron())));
+    drawn.push("runtime");
+  }
   if (hasContext || showRate) {
     const tip = [
       contextPct != null ? `${Math.round(contextPct)}% of the context window` : null,
       used != null ? `${count(used)}${win ? ` / ${count(win)}` : ""} tokens` : win != null ? `${count(win)} token window` : null,
+      windowSelectable ? "/context-window: choose another window" : null,
       rateLabel,
       telemetry?.streaming === true ? "Streaming" : null,
       typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? `TTFT ${Math.round(telemetry.ttftMs)} ms` : null,
@@ -128,10 +163,19 @@ export function footerControls(v, t, { width }) {
       contextPct >= 85 ? "High context (85%+): use /compact to free space" : null,
       (caps?.cost === false ? null : u?.cost ?? null) != null ? `${money(u.cost)} this session` : null,
     ].filter(Boolean).join(" · ");
-    left.push(chipEl("chip-context", t, { tip }).when(tiny, (e) => e.px(6))
-      .when(contextPct != null, (e) => e.child(ring(contextPct, t)).when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))))
+    let chip = chipEl("chip-context", t, {
+      tip,
+      onClick: windowSelectable ? (_e, cx) => v.control("chip:context", cx) : undefined,
+      active: contextSwitching,
+    }).when(tiny, (e) => e.px(6));
+    if (contextSwitching) chip = chip.child(icon("spinner", 12.5));
+    else chip = chip.when(contextPct != null, (e) => e.child(ring(contextPct, t))
+      .when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))));
+    chip = chip.when(windowLabel != null,
+      (e) => e.child(div().text_size(11).text_color(contextPct != null && !small ? t.dim : t.muted).child(`${contextPct != null && !small ? " · " : ""}${windowLabel}`)))
       .when(showRate, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(rateLabel)))
-      .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost)))));
+      .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost))));
+    left.push(chip);
     drawn.push("context", ...(cost != null ? ["cost"] : []));
   }
   v.footerChips = drawn;
@@ -173,6 +217,15 @@ export function footerControls(v, t, { width }) {
 // "Claude Haiku 4.5" → "Haiku 4.5"; "GPT-5.6 Luna" → "GPT-5.6 Luna" (no vendor word to drop).
 function shortModel(name) {
   return String(name).replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
+}
+
+// A context window size as the chip shows it: 1_000_000 → "1M", 400_000 → "400K".
+function formatWindow(value) {
+  const size = typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+  if (size == null) return "";
+  if (size >= 1_000_000) return `${Number((size / 1_000_000).toFixed(1))}M`;
+  if (size >= 1000) return `${Number((size / 1000).toFixed(1))}K`;
+  return String(size);
 }
 
 function statusesPopover(v, t) {

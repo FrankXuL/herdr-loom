@@ -11,6 +11,8 @@
  *   transcriptRef(adapter, ref) -> absolute transcript path or null
  *   sessionIdFromRef(adapter, ref)
  *   applySessionMeta(adapter, sessionResult)
+ *   capabilities(adapter)             // extra state.capabilities (contextWindow, providerRuntime)
+ *   handleCommand(adapter, prompt)     // `/context-window`, `/runtime` -> { disposition: "handled" }
  *   sync(adapter)                     // after configOptions / model changes
  *   supportsSessionList(adapter)
  *   isMethodNotFound(error)            // ACP -32601
@@ -27,6 +29,15 @@ const DRIVER = "myflicker-jsonl";
 const SUMMARY_BYTE_CAP = 512 * 1024;
 const ALL_SCOPE_FILE_CAP = 4000;
 const METHOD_NOT_FOUND = -32601;
+
+// MyFlicker 2.x applies `contextWindow` quickly but may take its time to swap
+// the Provider Runtime (`backend`); a timed-out switch must leave the previous
+// active option intact instead of half-applying it.
+export const CONFIG_SWITCH_TIMEOUT_MS = { contextWindow: 15000, providerRuntime: 30000 };
+
+const CONTEXT_WINDOW_COMMAND = "context-window";
+const RUNTIME_COMMAND = "runtime";
+const BACKEND_LABELS = { myflicker: "MyFlicker", codex: "Codex", claude: "Claude Code" };
 
 const states = new WeakMap();
 
@@ -155,9 +166,81 @@ function contextWindowFromOptions(adapter) {
   const option = adapter.configOption?.("contextWindow");
   const fromOption = positiveInteger(option?.currentValue);
   if (fromOption) return fromOption;
-  const modelId = currentModelId(adapter);
+  const modelId = currentModelId(adapter) ?? localDefaultModel();
   const meta = modelId ? stateFor(adapter).modelMeta.get(modelId) : null;
   return positiveInteger(meta?.contextWindow?.currentValue) ?? localModelContextWindow(modelId);
+}
+
+function localDefaultModel() {
+  try {
+    return text(JSON.parse(readFileSync(myflickerConfigFile(), "utf8"))?.model);
+  } catch {
+    return null;
+  }
+}
+
+/** A window size as the footer shows it: `1M`, `400K`, `272K`. */
+function formatWindow(value) {
+  const size = positiveInteger(value);
+  if (!size) return "";
+  if (size >= 1_000_000) return `${Number((size / 1_000_000).toFixed(1))}M`;
+  if (size >= 1000) return `${Number((size / 1000).toFixed(1))}K`;
+  return String(size);
+}
+
+function backendLabel(value) {
+  const id = text(value);
+  if (!id) return null;
+  return BACKEND_LABELS[id.toLowerCase()] ?? id;
+}
+
+/** The `backend` option MyFlicker 2.x publishes as its Provider Runtime. */
+function providerRuntimeCapability(adapter) {
+  const option = adapter.configOption?.("backend");
+  if (!option) return null;
+  const options = optionValues(option).map((item) => ({
+    value: item.value,
+    label: text(item.name) ?? backendLabel(item.value) ?? item.value,
+  }));
+  const current = text(option.currentValue) ?? options[0]?.value ?? null;
+  if (!current && !options.length) return null;
+  return {
+    current,
+    label: options.find((item) => item.value === current)?.label ?? backendLabel(current) ?? current,
+    options,
+  };
+}
+
+/** The selectable `contextWindow` sizes plus the active one (from `session/new`, a model's `_meta`, or local config). */
+function contextWindowCapability(adapter) {
+  const option = adapter.configOption?.("contextWindow");
+  const options = optionValues(option).map((item) => {
+    const value = positiveInteger(item.value);
+    return value ? { value, label: text(item.name) ?? formatWindow(value) } : null;
+  }).filter(Boolean);
+  const current = positiveInteger(option?.currentValue) ?? contextWindowFromOptions(adapter);
+  if (!current) return null;
+  return {
+    current,
+    label: options.find((item) => item.value === current)?.label ?? formatWindow(current),
+    options,
+  };
+}
+
+/** Resolve a typed command argument against an option's values or display labels. */
+function optionValueFor(option, value) {
+  const wanted = String(value ?? "").trim().toLowerCase();
+  if (!wanted) return null;
+  return optionValues(option).find((item) => (
+    String(item.value).toLowerCase() === wanted
+    || (text(item.name) ?? "").toLowerCase() === wanted
+    || (text(item.name) ?? "").replace(/\s+/g, "-").toLowerCase() === wanted
+  )) ?? null;
+}
+
+/** The default switch timeout, optionally shortened by tests through `opts`. */
+function switchTimeout(adapter, kind) {
+  return positiveInteger(adapter.opts?.configSwitchTimeouts?.[kind]) ?? CONFIG_SWITCH_TIMEOUT_MS[kind];
 }
 
 function samePath(left, right) {
@@ -312,7 +395,103 @@ export const myflickerAcpExtension = {
     rememberModelMeta(adapter, result?.models?.availableModels);
   },
 
+  /** Extra selectable ACP options the bundled host spreads into `state.capabilities`. */
+  capabilities(adapter) {
+    const contextWindow = contextWindowCapability(adapter);
+    const providerRuntime = providerRuntimeCapability(adapter);
+    return {
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(providerRuntime ? { providerRuntime } : {}),
+    };
+  },
+
+  /**
+   * Intercept handled slash commands before `AcpAdapter.prompt()` echoes the
+   * message and starts a run, so switching an option never lands in the
+   * timeline. The host rolls its optimistic composer entry back when the
+   * adapter answers `{ disposition: "handled" }`.
+   */
+  async handleCommand(adapter, prompt) {
+    if (Array.isArray(prompt?.images) && prompt.images.length) return null;
+    const raw = typeof prompt?.text === "string" ? prompt.text.trim() : "";
+    const match = /^\/(context-window|runtime)(?:\s+([\s\S]*))?$/.exec(raw);
+    if (!match) return null;
+    const command = match[1];
+    const value = (match[2] ?? "").trim();
+    const title = command === CONTEXT_WINDOW_COMMAND ? "Context window" : "Provider Runtime";
+    if (!value) throw new Error(`/${command} needs a value: ${this.availableValues(adapter, command)}`);
+
+    if (command === CONTEXT_WINDOW_COMMAND) {
+      const option = adapter.configOption?.("contextWindow");
+      if (!option) throw new Error(`${adapter.name} does not expose a selectable context window.`);
+      const target = optionValueFor(option, value);
+      if (!target) throw new Error(`Unsupported ${title.toLowerCase()} "${value}": ${this.availableValues(adapter, command)}`);
+      await this.switchOption(adapter, {
+        configId: option.id ?? "contextWindow",
+        value: target.value,
+        timeoutMs: switchTimeout(adapter, "contextWindow"),
+        title,
+        label: text(target.name) ?? formatWindow(target.value) ?? target.value,
+      });
+      return { disposition: "handled" };
+    }
+
+    const option = adapter.configOption?.("backend");
+    if (!option) throw new Error(`${adapter.name} does not expose a Provider Runtime.`);
+    const target = optionValueFor(option, value) ?? optionValues(option).find((item) => backendLabel(item.value)?.toLowerCase() === value.toLowerCase());
+    if (!target) throw new Error(`Unsupported ${title.toLowerCase()} "${value}": ${this.availableValues(adapter, command)}`);
+    await this.switchOption(adapter, {
+      configId: option.id ?? "backend",
+      value: target.value,
+      timeoutMs: switchTimeout(adapter, "providerRuntime"),
+      title,
+      label: text(target.name) ?? backendLabel(target.value) ?? target.value,
+    });
+    return { disposition: "handled" };
+  },
+
+  availableValues(adapter, command) {
+    const option = adapter.configOption?.(command === CONTEXT_WINDOW_COMMAND ? "contextWindow" : "backend");
+    const labels = optionValues(option).map((item) => text(item.name) ?? item.value);
+    return labels.length ? labels.join(", ") : "no values are available";
+  },
+
+  /**
+   * `session/set_config_option` with a fixed timeout. A timeout or RPC error
+   * leaves `configOptions` and the active option exactly as they were, and
+   * throws a message the Chat shows as a visible notice.
+   */
+  async switchOption(adapter, { configId, value, timeoutMs, title, label }) {
+    const agent = adapter.require();
+    const sessionId = adapter.requireSession();
+    const previous = adapter.configOptions;
+    // Keep the host's "command hasn't answered" hint quiet during a slow swap.
+    const beat = setInterval(() => adapter.emit({ type: "heartbeat" }), 2000);
+    try {
+      const result = await agent.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
+      if (Array.isArray(result?.configOptions)) {
+        adapter.configOptions = result.configOptions;
+      } else {
+        adapter.configOptions = previous;
+        const option = adapter.configOption?.(configId);
+        if (option) option.currentValue = value;
+      }
+      this.sync?.(adapter);
+      adapter.applySessionMeta?.({ configOptions: adapter.configOptions });
+      return result;
+    } catch (error) {
+      adapter.configOptions = previous;
+      const reason = error instanceof Error ? error.message : String(error);
+      const seconds = Math.round(timeoutMs / 1000);
+      const timedOut = /did not answer/.test(reason);
+      throw new Error(`${title} could not switch to ${label}: ${reason}${timedOut ? ` (timed out after ${seconds} s)` : ""}. The previous ${title.toLowerCase()} is unchanged.`);
+    } finally {
+      clearInterval(beat);
+    }
+  },
+
   sync(adapter) {
+    rememberModelMeta(adapter, []);
     const contextWindow = contextWindowFromOptions(adapter);
     if (contextWindow) adapter.contextWindow = contextWindow;
   },

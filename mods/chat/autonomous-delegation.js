@@ -88,7 +88,9 @@ export function buildActivationEnvelope({ skill = "", providers = [], cli }) {
     "Use your own judgement on whether, when, and which installed provider to delegate a background subtask to (for example, parallel independent work, a second opinion, or a provider better suited to a subtask). Handle straightforward requests directly without delegating unnecessarily.",
     "",
     `Local CLI (its absolute path is in $HERDR_CHAT_DELEGATE_CLI): ${cli}`,
-    "- `\"$HERDR_CHAT_DELEGATE_CLI\" dispatch --provider <provider> --instruction \"<task>\" [--quote <ref> ...]` starts a fresh background Delegated Session and returns immediately.",
+    "- `\"$HERDR_CHAT_DELEGATE_CLI\" dispatch --provider <provider> --instruction \"<task>\" [--quote <ref> ...]` starts a fresh background Delegated Session and returns immediately (with `sessionId` and `runId`).",
+    "- `\"$HERDR_CHAT_DELEGATE_CLI\" dispatch --session <sessionId> --instruction \"<task>\" [--quote <ref> ...]` continues an idle, unpromoted Delegated Session you started in this Chat and updates its card in place.",
+    "- `\"$HERDR_CHAT_DELEGATE_CLI\" list-sessions` lists your continuable Delegated Sessions in this Chat.",
     "- `\"$HERDR_CHAT_DELEGATE_CLI\" list-quotes` returns recent quotable references (bounded metadata, no full bodies).",
     "Quote references: `last_reply`, `last_run`, `reply:<itemId>`, `run:<runId>`. A request with any unresolved reference launches nothing.",
     "Manual `@agent` delegation, your Composer draft and Quote Chip tray are never touched by this bridge. Completed runs never return to you automatically.",
@@ -191,6 +193,7 @@ export class AutonomousDelegation {
     this.chatCount = 0;
     this.active = 0;
     this.admitted = new Map();
+    this.ownedSessions = new Set();
     this.notices = [];
     this.providers = [];
     this.lastLimits = { ...AUTONOMOUS_DEFAULTS };
@@ -381,6 +384,7 @@ export class AutonomousDelegation {
   // so the new conversation's Primary Agent receives the capability prompt.
   async sessionChanged() {
     this.resetChatWindow();
+    this.ownedSessions.clear();
     this.notices = [];
     if (this.enabled) {
       const skill = await this.#readOptionalSkill();
@@ -532,6 +536,7 @@ export class AutonomousDelegation {
       if (request?.token !== this.token) throw new DelegationError("unauthorized", "The delegation token does not belong to this Chat's primary host");
       if (!this.enabled) throw new DelegationError("delegation_disabled", "Autonomous delegation is off for this Chat");
       if (request.action === "list-quotes") return { id, ok: true, ...this.listQuotes() };
+      if (request.action === "list-sessions") return { id, ok: true, ...this.listSessions() };
       if (request.action === "dispatch") return { id, ok: true, ...(await this.dispatch(request.payload ?? {})) };
       throw new DelegationError("unknown_action", `Unknown herdr-delegate action: ${request.action}`);
     } catch (error) {
@@ -541,14 +546,41 @@ export class AutonomousDelegation {
 
   async dispatch(payload = {}) {
     if (!this.enabled) throw new DelegationError("delegation_disabled", "Autonomous delegation is off for this Chat");
-    if (payload.sessionId || payload.kind === "session" || payload.target?.kind === "session") {
-      throw new DelegationError("invalid_target", "Autonomous delegation can only create a fresh Delegated Session (kind: \"provider\")");
-    }
+    const rawSession = payload.sessionId ?? (payload.target?.kind === "session" ? payload.target.id ?? payload.target.sessionId : null);
+    const sessionId = typeof rawSession === "string" ? rawSession.trim() : "";
     const provider = typeof payload.provider === "string" ? payload.provider.trim() : "";
-    const installed = await this.controller.providers();
-    if (!provider || !installed.includes(provider)) {
-      throw new DelegationError("invalid_provider", `Unknown or uninstalled provider: ${provider || "(none)"}`);
+    const isSessionTarget = Boolean(sessionId) || payload.kind === "session" || payload.target?.kind === "session";
+    if (isSessionTarget && !sessionId) {
+      throw new DelegationError("invalid_target", "Continuing a Delegated Session requires --session <sessionId>");
     }
+    if (sessionId && provider) {
+      throw new DelegationError("invalid_target", "Pass either --provider (new session) or --session (continue existing session), not both");
+    }
+
+    let expectedProvider = provider;
+    if (sessionId) {
+      if (!this.ownedSessions.has(sessionId)) {
+        throw new DelegationError("invalid_target", "Autonomous delegation can only continue an open, unpromoted Delegated Session started autonomously in this Chat");
+      }
+      const state = this.controller.sessionState?.(sessionId) ?? null;
+      if (!state || state.status !== "open" || state.promoted) {
+        throw new DelegationError("invalid_target", `Delegated Session ${sessionId} is closed, promoted, or unavailable`);
+      }
+      const busy = (this.controller.runs ?? []).some((run) => run.sessionId === sessionId && !terminal(run.status));
+      if (busy) {
+        throw new DelegationError("session_busy", `Delegated Session ${state.label} (${sessionId}) is currently busy; wait until it settles before continuing it`);
+      }
+      if (!state.terminal && !state.resumable) {
+        throw new DelegationError("invalid_target", `Delegated Session ${state.label} (${sessionId}) has no live host or saved conversation to resume`);
+      }
+      expectedProvider = state.provider;
+    } else {
+      const installed = await this.controller.providers();
+      if (!provider || !installed.includes(provider)) {
+        throw new DelegationError("invalid_provider", `Unknown or uninstalled provider: ${provider || "(none)"}`);
+      }
+    }
+
     const instruction = typeof payload.instruction === "string" ? payload.instruction : "";
     if (!instruction.trim()) throw new DelegationError("invalid_instruction", "A Delegation Run needs an instruction");
     const refs = normalizeQuoteRefs(payload.quotes);
@@ -580,8 +612,11 @@ export class AutonomousDelegation {
       this.chatCount -= 1;
       this.active -= 1;
     };
+    const request = sessionId
+      ? { sessionId, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) }
+      : { provider, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) };
     try {
-      pending = this.controller.dispatch({ provider, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) });
+      pending = this.controller.dispatch(request);
     } catch (error) {
       rollback();
       throw error;
@@ -590,13 +625,15 @@ export class AutonomousDelegation {
     // a run appended at exactly `before` is this call's own new Delegation Run.
     Promise.resolve(pending).catch((error) => this.#notice(`Autonomous Delegation Run failed to start: ${errorText(error)}`, "error"));
     const run = this.controller.runs[before];
-    if (this.controller.runs.length !== before + 1 || !run || run.provider !== provider) {
+    const matched = sessionId ? run?.sessionId === sessionId : run?.provider === expectedProvider;
+    if (this.controller.runs.length !== before + 1 || !run || !matched) {
       rollback();
       throw new DelegationError("failed", "The Delegation Run could not be created");
     }
     this.admitted.set(run.id, { settled: false });
+    if (!sessionId && run.sessionId) this.ownedSessions.add(run.sessionId);
     // Background work: never await cold host startup or run completion here.
-    return { runId: run.id, provider, label: run.label, status: "starting" };
+    return { runId: run.id, sessionId: run.sessionId, provider: run.provider, label: run.label, status: "starting" };
   }
 
   #reject(code, reason) {
@@ -666,6 +703,30 @@ export class AutonomousDelegation {
       if (QUOTABLE.has(run.status) && (run.result || run.error)) return run;
     }
     return null;
+  }
+
+  // Read-only, zero quota: autonomous-created, open, unpromoted sessions in this Chat.
+  listSessions() {
+    const sessions = [];
+    const runs = this.controller.runs ?? [];
+    for (const sessionId of this.ownedSessions) {
+      const state = this.controller.sessionState?.(sessionId) ?? null;
+      if (!state || state.status !== "open" || state.promoted) continue;
+      if (!state.terminal && !state.resumable) continue;
+      const mine = runs.filter((run) => run.sessionId === sessionId);
+      const latest = mine.at(-1) ?? null;
+      const busy = mine.some((run) => !terminal(run.status));
+      sessions.push({
+        sessionId,
+        provider: state.provider,
+        label: state.label,
+        busy,
+        turns: mine.length,
+        lastStatus: latest?.status ?? null,
+        preview: previewText(latest?.result || latest?.error || latest?.text || ""),
+      });
+    }
+    return { sessions };
   }
 
   // Read-only, zero quota: bounded metadata and short previews only.

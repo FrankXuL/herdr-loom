@@ -6,6 +6,8 @@
 //
 // Usage:
 //   herdr-delegate dispatch --provider <provider> --instruction <text> [--quote <ref> ...]
+//   herdr-delegate dispatch --session <sessionId> --instruction <text> [--quote <ref> ...]
+//   herdr-delegate list-sessions
 //   herdr-delegate list-quotes
 //
 // Environment (injected only into a top-level Chat's primary host):
@@ -29,6 +31,7 @@ const ERROR_EXIT = {
   delegation_disabled: EXIT.disabled,
   unauthorized: EXIT.disabled,
   invalid_target: EXIT.invalid,
+  session_busy: EXIT.invalid,
   invalid_provider: EXIT.invalid,
   invalid_instruction: EXIT.invalid,
   invalid_quote: EXIT.invalid,
@@ -51,7 +54,12 @@ function fail(code, message, extra = {}) {
 
 function usage(message) {
   fail("invalid_instruction", message);
-  process.stderr.write("herdr-delegate dispatch --provider <provider> --instruction <text> [--quote <ref> ...]\nherdr-delegate list-quotes\n");
+  process.stderr.write(
+    "herdr-delegate dispatch --provider <provider> --instruction <text> [--quote <ref> ...]\n"
+    + "herdr-delegate dispatch --session <sessionId> --instruction <text> [--quote <ref> ...]\n"
+    + "herdr-delegate list-sessions\n"
+    + "herdr-delegate list-quotes\n",
+  );
 }
 
 function parseDispatch(argv) {
@@ -74,6 +82,7 @@ function parseDispatch(argv) {
       case "--instruction": payload.instruction = value(); break;
       case "--quote": payload.quotes.push(value()); break;
       case "--quotes": payload.quotes.push(...value().split(",").filter(Boolean)); break;
+      case "--session":
       case "--session-id": payload.sessionId = value(); break;
       case "--kind": payload.kind = value(); break;
       case "--timeout": payload.timeout = Number(value()); break;
@@ -105,10 +114,10 @@ async function writeAtomic(file, text) {
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || command === "--help" || command === "help") {
-    usage("herdr-delegate needs a subcommand: dispatch or list-quotes");
+    usage("herdr-delegate needs a subcommand: dispatch, list-sessions, or list-quotes");
     return;
   }
-  if (command !== "dispatch" && command !== "list-quotes") {
+  if (command !== "dispatch" && command !== "list-quotes" && command !== "list-sessions") {
     usage(`Unknown herdr-delegate subcommand: ${command}`);
     return;
   }

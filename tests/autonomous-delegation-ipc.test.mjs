@@ -59,7 +59,8 @@ test("dispatch returns a synchronous non-blocking acceptance and starts a fresh 
   assert.equal(accepted.body.label, "codex #1");
   assert.equal(accepted.body.status, "starting");
   assert.match(accepted.body.runId, /^c-/);
-  assert.equal("sessionId" in accepted.body, false, "the response never leaks a sessionId");
+  assert.match(accepted.body.sessionId, /^s-/);
+  assert.equal(accepted.body.sessionId, h.controller.runs[0].sessionId);
   assert.equal(h.controller.runs.length, 1);
   assert.equal(h.controller.runs[0].provider, "codex");
   assert.equal(h.controller.runs[0].text, "Write the missing regression test");
@@ -74,18 +75,83 @@ test("dispatch returns a synchronous non-blocking acceptance and starts a fresh 
   assert.deepEqual(Object.keys(manifest.runs[0]).sort(), ["anchorItemId", "error", "id", "label", "provider", "result", "sessionClosed", "sessionId", "status", "text", "ts"].sort());
 });
 
-test("sessionId and kind: session are hard-rejected before any run exists", async (t) => {
-  const h = await createAutonomousFixture(t);
-  await h.auto.enable();
-  startLoop(h.auto, t);
-  const byId = await cli(["dispatch", "--provider", "codex", "--instruction", "Hi", "--session-id", "s-12345678"], h.env);
-  assert.equal(byId.code, 2);
-  assert.equal(byId.body.error.code, "invalid_target");
-  const byKind = await cli(["dispatch", "--provider", "codex", "--instruction", "Hi", "--kind", "session"], h.env);
-  assert.equal(byKind.code, 2);
-  assert.equal(byKind.body.error.code, "invalid_target");
-  assert.equal(h.controller.runs.length, 0);
-  assert.equal(h.adapter.started.length, 0);
+test("autonomous continuation allows idle unpromoted autonomous sessions and rejects manual, busy, promoted, closed, or foreign sessions", async (t) => {
+  const h = await createAutonomousFixture(t, { settings: { autoDelegation: { maxPerTurn: 5, maxConcurrent: 2, maxPerChat: 10 } } });
+  await enable(h, t);
+
+  // Unknown, missing sessionId, and conflicting flags fail closed before any run exists.
+  const unknown = await cli(["dispatch", "--session", "s-unknown", "--instruction", "Hi"], h.env);
+  assert.equal(unknown.code, 2);
+  assert.equal(unknown.body.error.code, "invalid_target");
+  const missingId = await cli(["dispatch", "--kind", "session", "--instruction", "Hi"], h.env);
+  assert.equal(missingId.code, 2);
+  assert.equal(missingId.body.error.code, "invalid_target");
+  const both = await cli(["dispatch", "--provider", "codex", "--session", "s-12345678", "--instruction", "Hi"], h.env);
+  assert.equal(both.code, 2);
+  assert.equal(both.body.error.code, "invalid_target");
+
+  // User-created manual @agent session is never writable by autonomous delegation.
+  const manual = await h.controller.dispatch({ provider: "codex", text: "Manual task", images: [] });
+  h.adapter.channel(manual.sessionId)({ status: "completed", result: "Manual done" }, manual.id);
+  const hitManual = await cli(["dispatch", "--session", manual.sessionId, "--instruction", "Hijack manual"], h.env);
+  assert.equal(hitManual.code, 2);
+  assert.equal(hitManual.body.error.code, "invalid_target");
+  assert.equal((await h.auto.budget()).perChat, 0, "rejections burn zero budget");
+
+  // Start an autonomous session: while running it appears busy and rejects continuation (no steer conflict).
+  const first = await cli(["dispatch", "--provider", "codex", "--instruction", "First pass"], h.env);
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  const sid = first.body.sessionId;
+  const listedBusy = await cli(["list-sessions"], h.env);
+  assert.equal(listedBusy.code, 0);
+  assert.equal(listedBusy.body.sessions.length, 1, "list-sessions excludes manual sessions");
+  assert.equal(listedBusy.body.sessions[0].sessionId, sid);
+  assert.equal(listedBusy.body.sessions[0].busy, true);
+
+  const whileBusy = await cli(["dispatch", "--session", sid, "--instruction", "Too early"], h.env);
+  assert.equal(whileBusy.code, 2);
+  assert.equal(whileBusy.body.error.code, "session_busy");
+  assert.equal((await h.auto.budget()).perChat, 1, "session_busy burns zero extra budget");
+
+  // Settle first run: now continuation succeeds on the same warm host & sessionId.
+  h.adapter.channel(sid)({ status: "completed", result: "First answer" }, first.body.runId);
+  const listedIdle = await cli(["list-sessions"], h.env);
+  assert.equal(listedIdle.code, 0);
+  assert.equal(listedIdle.body.sessions[0].busy, false);
+  assert.equal(listedIdle.body.sessions[0].lastStatus, "completed");
+
+  const second = await cli(["dispatch", "--session", sid, "--instruction", "Fix review items"], h.env);
+  assert.equal(second.code, 0, second.stdout + second.stderr);
+  assert.equal(second.body.sessionId, sid);
+  assert.equal(second.body.provider, "codex");
+  assert.notEqual(second.body.runId, first.body.runId);
+  assert.equal(h.adapter.started.length, 2, "continuing reuses the warm autonomous host instead of launching another");
+  assert.equal((await h.auto.budget()).perChat, 2, "continuing consumes autonomous budget");
+
+  // Settle second run, promote the session: promoted sessions can no longer be continued autonomously.
+  h.adapter.channel(sid)({ status: "completed", result: "Fixed" }, second.body.runId);
+  h.controller.markPromoted(sid);
+  const afterPromote = await cli(["dispatch", "--session", sid, "--instruction", "After tab"], h.env);
+  assert.equal(afterPromote.code, 2);
+  assert.equal(afterPromote.body.error.code, "invalid_target");
+  assert.deepEqual((await cli(["list-sessions"], h.env)).body.sessions, []);
+
+  // Another autonomous session: closing or switching primary session scope blocks continuation.
+  const other = await cli(["dispatch", "--provider", "claude", "--instruction", "Audit"], h.env);
+  assert.equal(other.code, 0, other.stdout + other.stderr);
+  h.adapter.channel(other.body.sessionId)({ status: "completed", result: "Audited" }, other.body.runId);
+  await h.controller.closeSession(other.body.sessionId);
+  const afterClose = await cli(["dispatch", "--session", other.body.sessionId, "--instruction", "More"], h.env);
+  assert.equal(afterClose.code, 2);
+  assert.equal(afterClose.body.error.code, "invalid_target");
+
+  const scoped = await cli(["dispatch", "--provider", "claude", "--instruction", "Scope test"], h.env);
+  assert.equal(scoped.code, 0, scoped.stdout + scoped.stderr);
+  h.adapter.channel(scoped.body.sessionId)({ status: "completed", result: "Done" }, scoped.body.runId);
+  await h.auto.sessionChanged();
+  const afterScope = await cli(["dispatch", "--session", scoped.body.sessionId, "--instruction", "Leak"], h.env);
+  assert.equal(afterScope.code, 2);
+  assert.equal(afterScope.body.error.code, "invalid_target");
 });
 
 test("an unknown or uninstalled provider is hard-rejected before any run exists", async (t) => {

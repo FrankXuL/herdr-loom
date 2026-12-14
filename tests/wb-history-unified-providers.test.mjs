@@ -49,6 +49,36 @@ test("MyFlicker path helpers canonicalize cwd aliases and return alternate app-l
   }
 });
 
+test("MyFlicker custom-title keys resolve customTitle before custom_title, meta, and row title", async () => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-myflicker-title-priority-"));
+  try {
+    const cwd = join(home, "priority project");
+    await mkdir(cwd);
+    const normalizedCwd = await realpath(cwd);
+    const project = myflickerProjectDir(normalizedCwd, { home, rootDir: ".myflicker/projects", configHome: null });
+    const top = join(project, `${uuid}.jsonl`);
+    const snake = join(project, "99999999-2222-3333-4444-555555555555.jsonl");
+    await Promise.all([mkdirFor(top), mkdirFor(snake)]);
+    await writeFile(top, [
+      line({ type: "message", role: "user", text: "Priority", cwd: normalizedCwd, timestamp: "2026-12-09T10:00:00.000Z" }),
+      line({ type: "custom-title", customTitle: "Top customTitle", custom_title: "Snake custom_title", meta: { customTitle: "Meta customTitle", generatedTitle: "Meta generatedTitle" }, title: "Row title" }),
+      "",
+    ].join("\n"));
+    await writeFile(snake, [
+      line({ type: "message", role: "user", text: "Snake", cwd: normalizedCwd, timestamp: "2026-12-09T11:00:00.000Z" }),
+      line({ type: "custom-title", custom_title: "Snake custom_title", meta: { customTitle: "Meta customTitle", generatedTitle: "Meta generatedTitle" }, title: "Row title" }),
+      "",
+    ].join("\n"));
+
+    const sessions = await listSessions({ cwd, provider: "myflicker", home, env: { TAKUMI_CONFIG_HOME: null }, runCommand: failAgy });
+    const byId = new Map(sessions.map((session) => [session.id, session.title]));
+    assert.equal(byId.get(uuid), "Top customTitle", "customTitle wins over custom_title, meta, and title");
+    assert.equal(byId.get("99999999-2222-3333-4444-555555555555"), "Snake custom_title", "custom_title wins over meta.generatedTitle");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("MyFlicker history finds cwd-scoped JSONL sessions, ignores lock files, and previews turns", async () => {
   const home = await mkdtemp(join(tmpdir(), "wb-history-myflicker-"));
   try {

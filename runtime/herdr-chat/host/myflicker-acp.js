@@ -29,9 +29,6 @@ import { pathToFileURL } from "node:url";
 
 const DRIVER = "myflicker-jsonl";
 const SUMMARY_BYTE_CAP = 512 * 1024;
-// Renames append a `custom-title` row at the end of the transcript, so the last
-// title is read from a bounded tail window instead of the first 512 KB.
-const TITLE_TAIL_BYTES = 16 * 1024;
 const ALL_SCOPE_FILE_CAP = 4000;
 const METHOD_NOT_FOUND = -32601;
 const RENAME_CLI_TIMEOUT_MS = 30000;
@@ -382,74 +379,59 @@ function contentText(value) {
 /** The title a transcript row carries: an explicit `custom-title` row, else any title key. */
 function titleFromRow(row) {
   if (!row || typeof row !== "object") return null;
-  if (row?.type === "custom-title") return text(row.meta?.generatedTitle) ?? text(row.customTitle ?? row.custom_title ?? row.title);
+  if (row?.type === "custom-title") {
+    const meta = row.meta && typeof row.meta === "object" ? row.meta : {};
+    return text(row.customTitle ?? row.custom_title ?? meta.customTitle ?? meta.generatedTitle ?? row.title);
+  }
   return text(row.title ?? row.customTitle ?? row.custom_title);
 }
 
 /**
- * The last title in the transcript's tail. A rename appends a `custom-title`
- * row, so a later row always wins over the title a session started with.
+ * Read the summary from the whole transcript stream. Titles are read until EOF:
+ * a rename can be appended anywhere (including just past the byte cap), and the
+ * last `custom-title` row is the current name. Past `SUMMARY_BYTE_CAP` only
+ * lines that contain a `custom-title` row are parsed, so a long transcript never
+ * costs a full JSON parse while no rename is missed. A generic row `title` can
+ * never overwrite a title that came from a `custom-title` row.
  */
-async function lastTailTitle(file, size) {
-  const from = Math.max(0, size - TITLE_TAIL_BYTES);
-  const handle = await open(file, "r");
-  try {
-    const buffer = Buffer.alloc(size - from);
-    await handle.read(buffer, 0, buffer.length, from);
-    const lines = buffer.toString("utf8").split("\n");
-    // Reading mid-file: the first chunk is the rest of a row, not a row.
-    if (from > 0) lines.shift();
-    let title = null;
-    for (const line of lines) {
-      let row;
-      try { row = JSON.parse(line); } catch { continue; }
-      const candidate = titleFromRow(row);
-      if (candidate) title = candidate;
-    }
-    return title;
-  } finally {
-    await handle.close();
-  }
-}
-
 async function readTranscriptSummary(file) {
   const summary = { title: null, firstMessage: "", cwd: null };
   let bytes = 0;
+  let customTitleSeen = false;
   let stream;
   try {
     stream = createReadStream(file, { encoding: "utf8" });
     const lines = createInterface({ input: stream, crlfDelay: Infinity });
     for await (const line of lines) {
       bytes += line.length + 1;
-      if (bytes > SUMMARY_BYTE_CAP) break;
+      const afterCap = bytes > SUMMARY_BYTE_CAP;
+      if (afterCap && !line.includes('"custom-title"')) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       if (!row || typeof row !== "object") continue;
-      if (!summary.cwd && typeof row.cwd === "string" && row.cwd) summary.cwd = row.cwd;
+      if (!afterCap) {
+        if (!summary.cwd && typeof row.cwd === "string" && row.cwd) summary.cwd = row.cwd;
+        if (!summary.firstMessage && row.type === "message" && row.role === "user"
+          && row.isMeta !== true && row.isCompactSummary !== true) {
+          const raw = typeof row.text === "string" ? row.text : contentText(row.content);
+          summary.firstMessage = stripInjectedContext(raw);
+        }
+      }
       // Keep scanning for titles: the last `custom-title` row is the current one.
       if (row.type === "custom-title") {
         const title = titleFromRow(row);
-        if (title) summary.title = title;
-      } else if (!summary.title) {
+        if (title) {
+          summary.title = title;
+          customTitleSeen = true;
+        }
+      } else if (!afterCap && !customTitleSeen && !summary.title) {
         summary.title = titleFromRow(row);
       }
-      if (!summary.firstMessage && row.type === "message" && row.role === "user"
-        && row.isMeta !== true && row.isCompactSummary !== true) {
-        const raw = typeof row.text === "string" ? row.text : contentText(row.content);
-        summary.firstMessage = stripInjectedContext(raw);
-      }
-      if (summary.title && summary.firstMessage) break;
     }
   } catch {
     return summary;
   } finally {
     stream?.destroy();
-  }
-  // The head scan stopped early (or at the cap): appended titles live after it.
-  const size = (await stat(file).catch(() => null))?.size ?? 0;
-  if (size > bytes) {
-    const title = await lastTailTitle(file, size).catch(() => null);
-    if (title) summary.title = title;
   }
   return summary;
 }

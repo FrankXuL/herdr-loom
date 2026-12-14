@@ -433,7 +433,8 @@ async function readMyFlicker(file, retain) {
     // The last `custom-title` row is the current name: a generated title can be
     // followed by a rename, so every such row is read, not only the first.
     if (row.type === "custom-title") {
-      const candidate = object(row.meta)?.generatedTitle ?? row.customTitle ?? row.custom_title ?? row.title;
+      const meta = object(row.meta);
+      const candidate = row.customTitle ?? row.custom_title ?? meta?.customTitle ?? meta?.generatedTitle ?? row.title;
       if (typeof candidate === "string" && candidate.trim()) title = candidate.trim();
     } else if (!title) title = row.title ?? row.customTitle ?? row.custom_title ?? null;
     const rowUpdatedAt = timestamp(row.timestamp ?? row.occurredAt);

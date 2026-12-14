@@ -470,6 +470,85 @@ test("a renamed session keeps the newest title in /resume, after its generated o
   });
 });
 
+test("a rename between long conversation blocks is read for /resume", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-mid-rename-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-mid-rename-cwd-"));
+  const projectDir = join(home, ".myflicker", "projects", myflickerProjectSlug(cwd));
+  await mkdir(projectDir, { recursive: true });
+  // Enough rows to fill at least `minBytes`, so where the rename sits on disk is
+  // a property of the transcript rather than of one row's length.
+  const conversation = (from, minBytes) => {
+    const rows = [];
+    let bytes = 0;
+    for (let index = from; bytes < minBytes; index += 1) {
+      const row = JSON.stringify({
+        type: "message",
+        role: index % 2 === 0 ? "user" : "assistant",
+        text: `turn ${index} ${"x".repeat(400)}`,
+        cwd,
+      });
+      rows.push(row);
+      bytes += row.length + 1;
+    }
+    return rows;
+  };
+  // A generated title, ~10 KB of conversation, a rename, then more than the old
+  // 16 KB tail window of later conversation: only a full stream scan sees it.
+  const head = conversation(1, 10_000);
+  const tail = conversation(100_000, 40_000);
+  assert.ok(tail.join("\n").length > 32 * 1024, "later conversation is longer than the old 16 KB tail window");
+  await writeFile(join(projectDir, "mid-rename.jsonl"), [
+    JSON.stringify({ type: "message", role: "user", text: "Long question", cwd }),
+    JSON.stringify({ type: "custom-title", meta: { generatedTitle: "Generated title" } }),
+    ...head,
+    JSON.stringify({ type: "custom-title", customTitle: "Mid-stream rename", meta: { customTitle: "Mid-stream rename" } }),
+    ...tail,
+  ].join("\n") + "\n");
+
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, "Mid-stream rename", "a rename in the middle of the transcript is the current name");
+  });
+});
+
+test("a later non-custom row title never overwrites a real rename", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-tool-title-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-tool-title-cwd-"));
+  const projectDir = join(home, ".myflicker", "projects", myflickerProjectSlug(cwd));
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(join(projectDir, "tool-title.jsonl"), [
+    JSON.stringify({ type: "message", role: "user", text: "Rename then a tool", cwd }),
+    JSON.stringify({ type: "custom-title", meta: { generatedTitle: "Generated title" } }),
+    JSON.stringify({ type: "custom-title", customTitle: "Real rename", meta: { customTitle: "Real rename" } }),
+    JSON.stringify({ type: "event", title: "Unrelated tool title", cwd }),
+  ].join("\n") + "\n");
+
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    await state.adapter.start(null, state.host);
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, "Real rename", "a generic row title never replaces an explicit custom-title");
+  });
+});
+
 test("a title appended past the summary byte cap is still read for /resume", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-tail-home-"));
   const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-tail-cwd-"));

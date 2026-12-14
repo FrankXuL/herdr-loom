@@ -293,6 +293,18 @@ test("control switches are refused while the agent is working", () => {
   assert.equal(flashes.length, 3);
 });
 
+test("a clone in flight blocks context window and Provider Runtime switches", () => {
+  const { chat, calls, flashes, opened, cx } = chatFixture({ caps: cloneCaps() });
+  chat.cloningSession = true;
+  chat.control("chip:runtime", cx);
+  chat.clientCommand("context-window", "400000", cx);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(opened, []);
+  assert.equal(flashes.length, 2);
+  assert.match(flashes[0], /cloning this session/i);
+  assert.match(flashes[1], /cloning this session/i);
+});
+
 test("a switch already in flight is reported instead of starting another", () => {
   const { chat, calls, flashes, cx } = chatFixture();
   chat.switchingControl = { kind: "providerRuntime", value: "codex", label: "Codex" };

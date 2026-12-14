@@ -1732,6 +1732,10 @@ export default class HerdrChat extends View {
   // A control switch must never queue as a follow-up while the agent works:
   // it flashes instead, so nothing lands in the timeline.
   guardControlSwitch(title, cx) {
+    if (this.cloningSession) {
+      this.flash("Still cloning this session… wait for it before switching", cx);
+      return false;
+    }
     if (this.switchingControl) {
       const active = this.switchingControl.kind === "contextWindow" ? "context window" : "Provider Runtime";
       this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx);

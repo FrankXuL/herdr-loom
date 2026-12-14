@@ -1,6 +1,6 @@
-# Herdr Quartz
+# Herdr Loom
 
-A multi-project workbench layout and native agent chat experience for Herdr, supporting a primary conversation alongside background delegations to other agents.
+A multi-project workbench layout (installed under the `quartz` layout ID) and native agent chat experience for Herdr, supporting a primary conversation alongside background delegations to other agents.
 
 ## Language
 

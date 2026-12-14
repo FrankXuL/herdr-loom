@@ -1,7 +1,7 @@
 # Issue tracker: GitHub
 
 Issues, specs, and wayfinder maps for this repo live as GitHub issues in
-**FrankXuL/herdr-quartz**. Use the `gh` CLI for all operations; run it inside this clone so it
+**FrankXuL/herdr-loom**. Use the `gh` CLI for all operations; run it inside this clone so it
 infers the repo.
 
 ## Conventions

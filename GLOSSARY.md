@@ -23,3 +23,7 @@ _Avoid_: Subtask, Dispatch, Delegation card
 **Quote Chip**:
 An explicit context reference attached to an outgoing message so a Primary Agent reply can be handed to a Delegation Run, or a Delegation Run's result can be brought back to the Primary Agent.
 _Avoid_: Context attachment, Reference pill, Handoff block
+
+**Provider Runtime**:
+An internal execution backend selected inside a Primary Agent's Chat without changing the Chat's owning Primary Agent or dispatching a Delegated Session.
+_Avoid_: Harness, Sub-agent, Provider switch

@@ -593,10 +593,20 @@ export async function readConfig() {
   const cfg = await readJson(`${appHome()}/mods/${MOD}/config.json`);
   const mine = await readJson(settingsPath());
   const list = (v) => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v ? [v] : null);
+  const records = await providerRegistryReady();
+  const resolveInstalled = (id, command) => {
+    if (typeof command !== "string" || !command) return null;
+    const record = records.find((provider) => provider.id === id);
+    const name = command.split(/[\\/]/).pop();
+    if (!record || name !== record.command) return command;
+    const resolved = record.resolvedCommand;
+    return typeof resolved === "string" && resolved ? resolved : command;
+  };
   const agent = (id) => {
     const a = mine[id] && typeof mine[id] === "object" ? mine[id] : {};
+    const configured = typeof a.command === "string" && a.command ? a.command : null;
     return {
-      command: typeof a.command === "string" && a.command ? a.command : typeof cfg[id] === "string" ? cfg[id] : null,
+      command: configured ?? resolveInstalled(id, typeof cfg[id] === "string" ? cfg[id] : null),
       args: list(a.args) ?? [],
       env: { ...(mine.env ?? {}), ...(a.env ?? {}) },
       tui: list(a.tui),

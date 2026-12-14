@@ -211,6 +211,45 @@ test("native provider aliases and configured commands both contribute installed 
   assert.deepEqual(await adapter.installedProviders(), ["pi", "claude"]);
 });
 
+test("readConfig resolves a stored provider command name to the executable the registry finds now", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    registryRecords: [{ id: "codex", label: "Codex", command: "codex", installed: true, resolvedCommand: "/opt/homebrew/bin/codex" }],
+  });
+
+  assert.equal((await runtime.readConfig()).agent("codex").command, "/opt/homebrew/bin/codex");
+});
+
+test("readConfig moves an install-recorded path to the executable the registry finds now", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "/opt/homebrew/Caskroom/codex/0.174.0/bin/codex" }),
+    registryRecords: [{ id: "codex", label: "Codex", command: "codex", installed: true, resolvedCommand: "/opt/homebrew/bin/codex" }],
+  });
+
+  assert.equal((await runtime.readConfig()).agent("codex").command, "/opt/homebrew/bin/codex");
+});
+
+test("readConfig keeps explicit paths, custom command names, and unresolvable names as written", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex", claude: "claude" }),
+    settings: { codex: { command: "/custom/bin/codex", args: ["--fast"] } },
+    registryRecords: [
+      { id: "codex", label: "Codex", command: "codex", installed: true, resolvedCommand: "/opt/homebrew/bin/codex" },
+      { id: "claude", label: "Claude Code", command: "claude", installed: false, resolvedCommand: null },
+    ],
+  });
+  const cfg = await runtime.readConfig();
+  assert.equal(cfg.agent("codex").command, "/custom/bin/codex");
+  assert.deepEqual(cfg.agent("codex").args, ["--fast"]);
+  assert.equal(cfg.agent("claude").command, "claude");
+
+  const custom = loadRuntime({
+    config: config({ codex: "codex-from-config" }),
+    registryRecords: [{ id: "codex", label: "Codex", command: "codex", installed: true, resolvedCommand: "/opt/homebrew/bin/codex" }],
+  });
+  assert.equal((await custom.readConfig()).agent("codex").command, "codex-from-config");
+});
+
 test("the first delegated provider list waits for Registry and honors id, app, command, and installed fallbacks", async (t) => {
   const appHome = await mkdtemp(path.join(os.tmpdir(), "herdr-delegated-providers-"));
   t.after(() => rm(appHome, { recursive: true, force: true }));

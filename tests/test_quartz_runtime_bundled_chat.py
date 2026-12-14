@@ -61,6 +61,7 @@ class BundledChatRuntimeTests(unittest.TestCase):
             self.assertEqual(config["channel"], "quartz")
             self.assertEqual(config["build"], "test-build")
             self.assertEqual(config["host"], str(runtime_dir / "bin" / "herdr-chat-host"))
+            self.assertEqual(config["agy"], "agy")
             self.assertTrue((app_home / "mods" / "chat-menu" / "menu-base.js").is_file())
 
 

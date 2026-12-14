@@ -717,13 +717,17 @@ def _install_chat(
     source = repo_root / "runtime" / "herdr-chat"
     node, hc = _chat_requirements()
     _, providers = _install_provider_registry(repo_root / "runtime" / "providers", app_home, node)
-    agents = {
-        provider["id"]: provider["resolvedCommand"]
-        for provider in providers
-        if provider.get("installed") is True
-        and isinstance(provider.get("id"), str)
-        and isinstance(provider.get("resolvedCommand"), str)
-    }
+    agents = {}
+    for provider in providers:
+        if provider.get("installed") is not True:
+            continue
+        provider_id, command = provider.get("id"), provider.get("command")
+        resolved = provider.get("resolvedCommand")
+        if not isinstance(provider_id, str) or not isinstance(command, str) or not command:
+            continue
+        env_name = provider.get("commandEnv")
+        override = os.environ.get(env_name) if isinstance(env_name, str) else None
+        agents[provider_id] = resolved if isinstance(override, str) and override.strip() and isinstance(resolved, str) else command
     runtime = _chat_runtime(source, data_home)
     plan = _prepare_chat_mods(repo_root, app_home, stage_parent, runtime, node, hc, agents, app)
     return plan

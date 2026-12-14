@@ -2253,11 +2253,55 @@ export default class HerdrChat extends View {
     if (!sessionId) return;
     cx.spawn(async (cx) => {
       try {
+        // A card whose session already lives in its own tab focuses that tab
+        // (reopening it on the same conversation when it was closed), instead
+        // of attaching a second Peek view to the same host.
+        const state = this.delegation?.sessionState(sessionId);
+        if (state?.promoted) {
+          // The tab that already shows this session wins: focusing it never
+          // starts a second host for the same chat id.
+          let open = null;
+          try {
+            open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === sessionId
+              && x.props?.subagent && panes().some((p) => p.pane === x.pane));
+          } catch {}
+          if (open) {
+            run("tab.select", { id: open.tab });
+            run("pane.focus", { pane: open.pane });
+            this.lastPeek = { chat: sessionId, terminal: open.props.subagent };
+            return;
+          }
+          // Its tab was closed, but the paneless host may still run: attach a
+          // new tab to it instead of launching another one.
+          const entry = await readRegistry(sessionId);
+          const host = registeredHost(entry);
+          if (host) {
+            await this.openDelegationTab({
+              chat: sessionId,
+              terminal: host.address,
+              provider: state.provider ?? entry?.provider ?? null,
+              label: state.label,
+            });
+            this.lastPeek = { chat: sessionId, terminal: host.address };
+            return;
+          }
+          // Both the tab and its host are gone: relaunch the saved conversation.
+          this.flash("Reopening Delegated Session…", cx);
+          const opened = await this.delegation.reopenPromoted(sessionId);
+          if (!opened.ok) {
+            this.flash(this.delegationOpenError(opened.reason), cx);
+            return;
+          }
+          await this.openDelegationTab(opened);
+          this.lastPeek = opened;
+          return;
+        }
+        // Relaunching a cold session takes a moment: say so before the wait.
+        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
         const target = await this.delegation?.peek(sessionId);
         if (!target?.terminal) {
           this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
-            : target?.reason === "promoted" ? "That Delegated Session already lives in its own tab"
-              : "That Delegated Session isn't running yet", cx);
+            : "That Delegated Session isn't running yet", cx);
           return;
         }
         const cwd = this.cwd ?? this.store.state.cwd;
@@ -2276,6 +2320,13 @@ export default class HerdrChat extends View {
     });
   }
 
+  delegationOpenError(reason) {
+    return reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
+      : reason === "starting" ? "That Delegated Session is still starting"
+        : reason === "failed" ? "That Delegated Session's host didn't start"
+          : "That Delegated Session can't open as a tab";
+  }
+
   // Open as Tab from a Delegation Run card. DelegationController.promote marks
   // the session promoted first, so the parent Chat's close never ends it. A
   // restored cold session is relaunched on its saved session file first.
@@ -2283,6 +2334,8 @@ export default class HerdrChat extends View {
     if (!sessionId) return;
     cx.spawn(async (cx) => {
       try {
+        const state = this.delegation?.sessionState(sessionId);
+        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
         const opened = await this.delegation.promote(sessionId);
         if (!opened.ok) {
           this.flash(opened.reason === "starting" ? "That Delegated Session is still starting"

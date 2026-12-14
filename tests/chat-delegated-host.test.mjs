@@ -16,21 +16,29 @@ const [connectionSource, storeSource, utilSource, delegationSource] = await Prom
 ]);
 const { DelegationController } = new Function("randomUUID", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID);
 
-function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, registryRecords = null, registryGate = null, onRegistryStart = null } = {}) {
+function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null } = {}) {
   const files = new Map([
     [`${appHome}/mods/chat/config.json`, JSON.stringify(config)],
     [`${appHome}/data/herdr-chat/settings.json`, JSON.stringify(settings)],
   ]);
+  const pendingEntries = registryEntries ? [...registryEntries] : null;
   const started = [];
   const links = [];
   const registryCalls = [];
   const records = registryRecords ?? providerStatuses({ appHome }).map((provider) => ({ ...provider, installed: false, resolvedCommand: null }));
   const registryCache = new Map();
   const clock = { value: 1_000 };
+  let lastAddress = null;
   const link = new FakeLink();
   const readTextFile = async (path) => {
     if (files.has(path)) return files.get(path);
-    if (path.includes("/chats/")) return JSON.stringify({ chat: path.split("/").at(-1).replace(/\.json$/, ""), pid: 41, port: 4171, token: "secret" });
+    if (path.includes("/chats/")) {
+      if (pendingEntries) return pendingEntries.length ? JSON.stringify(pendingEntries.shift()) : null;
+      return JSON.stringify({
+        chat: path.split("/").at(-1).replace(/\.json$/, ""),
+        pid: 41, port: 4171, token: "secret", terminal: lastAddress, startedAt: clock.value,
+      });
+    }
     return null;
   };
   const exec = async (command, args) => {
@@ -56,12 +64,14 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
     "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
-    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, Connection, NotTaken, readConfig };`,
+    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig };`,
   )(
     () => appHome,
     async (args) => {
       started.push(args);
-      return hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
+      const result = hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
+      try { lastAddress = JSON.parse(result.stdout).address ?? lastAddress; } catch {}
+      return result;
     },
     async () => {
       knownAgentsCalls += 1;
@@ -1008,10 +1018,153 @@ test("a delegated host that says bye while blocked leaves its card nothing to an
   assert.equal(run.waiting, null);
   assert.equal(controller.sessionState(run.sessionId).dialog, null);
   assert.equal(controller.sessionState(run.sessionId).waiting, null);
+  assert.equal(controller.sessionState(run.sessionId).terminal, null,
+    "the dead host's address is forgotten, so the card can no longer point at it");
   await assert.rejects(controller.answer(run.sessionId, { choice: "allow" }), /not waiting for approval/);
 
-  const closing = controller.close();
-  await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
-  runtime.link.respond(request(runtime.link, "shutdown").id);
-  await closing;
+  await controller.close();
+  assert.equal(runtime.link.sent.some((record) => record.t === "req" && record.op === "shutdown"), false,
+    "a host that already said bye needs no graceful shutdown request");
+});
+
+test("a stale chats/<id>.json never becomes the host just launched", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntries: [
+      { chat: "chat-stale", pid: 40, port: 4000, token: "old", terminal: "t-old", startedAt: 1 },
+      ...Array.from({ length: 8 }, () => (
+        { chat: "chat-stale", pid: 41, port: 4171, token: "new", terminal: "t-parent child", startedAt: 2 }
+      )),
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+  const host = await adapter.startHost({ id: "chat-stale", provider: "codex", label: "codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-parent child", "the new terminal's entry wins over the leftover one");
+  assert.equal(runtime.started.length, 1, "only one host was launched");
+  host.close();
+});
+
+test("a host that never writes an entry naming its new terminal is refused", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntries: [
+      { chat: "chat-ghost", pid: 40, port: 4000, token: "old", terminal: "t-old", startedAt: 1 },
+      { chat: "chat-ghost", pid: 40, port: 4000, token: "old", startedAt: 1 },
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+  await assert.rejects(
+    adapter.startHost({ id: "chat-ghost", provider: "codex", label: "codex #1", onUpdate() {} }),
+    /did not become ready/,
+    "an entry that neither names the terminal nor is fresh enough is not this host",
+  );
+  assert.ok(runtime.started.some((args) => args[0] === "kill"), "the refused terminal is killed");
+});
+
+test("a host reports itself alive until it says bye", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  assert.equal(host.isAlive(), true);
+
+  runtime.link.push([{ t: "bye", reason: "host shutdown" }]);
+  await until(() => !host.isAlive(), "the host's exit to be observed");
+});
+
+test("a very fast answer completes a Delegation Run without an observed working frame", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  const sending = host.send({ runId: "run-fast", text: "Answer immediately" });
+  await until(() => request(runtime.link, "send"), "the fast send request");
+
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send").id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "idle" }, upsert: [
+      { id: "assistant-fast", kind: "assistant", text: "Already done", streaming: false, ts: 2 },
+    ] },
+  ]);
+  assert.deepEqual(await sending, { disposition: "started" });
+  await until(() => updates.some(([id, update]) => id === "run-fast" && update.status === "completed"),
+    "a final answer without a busy frame to complete the run");
+  assert.equal(updates.find(([id, update]) => id === "run-fast" && update.status === "completed")[1].result,
+    "Already done");
+  host.close();
+});
+
+test("a turn started from the Peek dialog is announced as a new Delegation Run", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-peek", kind: "user", source: "composer", text: "Continue from Peek", ts: 10 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"),
+    "the Peek-started turn to be announced");
+  const start = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1];
+  assert.equal(start.text, "Continue from Peek");
+  assert.equal(start.progress, "Working");
+  const runId = start.runId;
+
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "assistant-peek", kind: "assistant", text: "Reading src/main.js", streaming: true, ts: 11 },
+  ]);
+  runtime.link.patch(3, { phase: "idle" }, [
+    { id: "assistant-peek", kind: "assistant", text: "The Peek answer", streaming: false, ts: 12 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status === "completed"),
+    "the Peek turn to settle on its own answer");
+  assert.equal(updates.find(([id, update]) => id === runId && update.status === "completed")[1].result,
+    "The Peek answer");
+  assert.equal(runtime.link.sent.some((record) => record.t === "req" && record.op === "send"), false,
+    "a Peek turn is not sent through the delegated controller again");
+  host.close();
+});
+
+test("an older registry entry without a terminal is accepted only when it is fresh", async () => {
+  const entry = { chat: "chat-legacy", pid: 42, port: 4271, token: "legacy", startedAt: 1_000 };
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntries: Array.from({ length: 8 }, () => ({ ...entry })),
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+  const host = await adapter.startHost({ id: "chat-legacy", provider: "codex", label: "codex #1", onUpdate() {} });
+  assert.equal(host.address, "t-parent child");
+  host.close();
+});
+
+test("Peek-started turns settle as failed on error, stopped on abort, and pick up late user text", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  // Busy frame arrives before the echoed user item; error assistant fails the run.
+  runtime.link.patch(1, { phase: "working" }, []);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "first Peek turn");
+  const errRunId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "user-late", kind: "user", source: "composer", text: "Late prompt from Peek", ts: 10 },
+  ]);
+  runtime.link.patch(3, { phase: "idle" }, [
+    { id: "assistant-err", kind: "assistant", text: "", streaming: false, stopReason: "error", error: "Rate limited", ts: 11 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === errRunId && update.status === "failed"), "Peek error settlement");
+  assert.equal(updates.find(([id, update]) => id === errRunId && update.text)?.[1].text, "Late prompt from Peek");
+  assert.equal(updates.find(([id, update]) => id === errRunId && update.status === "failed")[1].error, "Rate limited");
+
+  // Aborted turn inside Peek settles as stopped rather than completed.
+  runtime.link.patch(4, { phase: "working" }, [
+    { id: "user-abort", kind: "user", source: "composer", text: "Cancel me", ts: 12 },
+  ]);
+  await until(() => updates.filter(([id, update]) => id === null && update.externalTurn === "start").length === 2, "second Peek turn");
+  const abortRunId = updates.filter(([id, update]) => id === null && update.externalTurn === "start")[1][1].runId;
+  runtime.link.patch(5, { phase: "idle" }, [
+    { id: "assistant-abort", kind: "assistant", text: "Partial", streaming: false, stopReason: "aborted", ts: 13 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === abortRunId && update.status === "stopped"), "Peek abort settlement");
+  host.close();
 });

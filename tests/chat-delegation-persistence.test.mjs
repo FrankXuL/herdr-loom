@@ -209,7 +209,7 @@ test("an interrupted run is shown as stopped, never stuck on running, and still 
   await controller.close();
 });
 
-test("timeline restoration respects each run's anchor, and falls back to time without one", async () => {
+test("timeline restoration anchors a session's single card at its first run, showing the newest run", async () => {
   const items = [
     { id: "u1", kind: "user", ts: 100, text: "first" },
     { id: "a1", kind: "assistant", ts: 200, text: "reply" },
@@ -222,15 +222,20 @@ test("timeline restoration respects each run's anchor, and falls back to time wi
     { id: "r3", ts: 350, sessionId: "s1", provider: "codex", label: "codex #1", text: "by time", status: "completed", anchorItemId: null },
   ];
   const rows = buildRows(items, { phase: "idle", dialog: null }, runs);
-  assert.deepEqual(rows.map((r) => r.id), ["u1", "a1", "r1", "r2", "u2", "r3", "a2"],
-    "anchored runs sit right behind their Primary Agent item, in dispatch order");
+  assert.deepEqual(rows.map((r) => r.id), ["u1", "a1", "r1", "u2", "a2"],
+    "one Delegated Session is one card, anchored where its first run was dispatched");
+  const card = rows.find((r) => r.id === "r1");
+  assert.equal(card.kind, "delegation");
+  assert.equal(card.run.id, "r3", "the card shows the newest Delegation Run");
+  assert.equal(card.turns, 3, "and counts the session's turns");
 
   const fallback = buildRows(items, { phase: "idle", dialog: null }, [
     { ...runs[0], anchorItemId: "it-gone" },
     runs[2],
   ]);
-  assert.deepEqual(fallback.map((r) => r.id), ["u1", "a1", "r1", "u2", "r3", "a2"],
-    "an anchor the current items lost falls back to the timestamp order");
+  assert.deepEqual(fallback.map((r) => r.id), ["u1", "a1", "r1", "u2", "a2"],
+    "an anchor the current items lost falls back to the first run's timestamp order");
+  assert.equal(fallback.find((r) => r.id === "r1").turns, 2);
 });
 
 test("a restored cold session lazily relaunches on its saved native session file", async (t) => {

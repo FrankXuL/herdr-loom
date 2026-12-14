@@ -374,7 +374,7 @@ const cardsModule = new Function(
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
 ) (
   fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}/${amount}`, (s) => s, String, String, fakeElement,
-  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, word) => `${n} ${word}`,
+  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
   () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
@@ -476,11 +476,19 @@ test("a card offers Peek and Open as Tab, and drops Open as Tab once promoted or
   assert.deepEqual(promoted, [["s-1", cx]], "Open as Tab targets the Delegated Session, not one run");
 
   const inTab = allNodes(render(run, context({ promoted: true, terminal: "t-child" })));
-  assert.equal(inTab.some((node) => node._id === "delegation-tab-run-d"), false, "an already promoted session offers no second tab");
+  const openTab = inTab.find((node) => node._id === "delegation-tab-run-d");
+  assert.ok(openTab?.onClick, "an already promoted session offers Open tab, not a second promotion");
+  assert.match(allText(openTab), /Open tab/);
+  peeked.length = 0;
+  openTab.onClick({}, cx);
+  assert.deepEqual(peeked, [["s-1", cx]], "Open tab focuses the tab that owns the session");
+  assert.equal(inTab.some((node) => node._id === "delegation-peek-run-d"), false,
+    "a promoted card points at its tab instead of opening a second Peek");
   assert.equal(inTab.some((node) => node._id === "delegation-promoted-run-d"), true, "the card says the session lives in a tab now");
   assert.equal(inTab.some((node) => node._id === "delegation-close-run-d"), false,
     "and offers no Close that would end the tab it now lives in");
   assert.equal(warm.some((node) => node._id === "delegation-close-run-d"), true, "an unpromoted card still closes its session");
+  assert.match(allText(warm.find((node) => node._id === "delegation-tab-run-d")), /↗ Tab/);
 
   const cold = allNodes(render(run, context({ promoted: false, terminal: null })));
   assert.equal(cold.some((node) => node._id === "delegation-tab-run-d"), false);

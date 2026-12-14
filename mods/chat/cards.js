@@ -612,20 +612,25 @@ function detailText(value) {
   return value == null ? "" : JSON.stringify(value, null, 2);
 }
 
-// A dispatched run keeps a compact timeline card; its final output is folded
-// until opened, and Stop always targets this run id alone. A run whose host
-// blocks on a permission request highlights and answers Allow / Deny in place;
-// any other question, and the full history, opens in the Peek dialog.
+// A dispatched run keeps a compact timeline card; one Delegated Session owns a
+// single card in the parent timeline, so the row carries its newest run. The
+// card's final output is folded until opened (remembered per session), and Stop
+// always targets the shown run alone. A run whose host blocks on a permission
+// request highlights and answers Allow / Deny in place; any other question, and
+// the full history, opens in the Peek dialog.
 export function delegation(r, c) {
   const run = r.run;
   const t = c.t;
-  const openKey = `delegation:${run.id}`;
+  const turns = Number(r.turns ?? 1);
+  const openKey = run.sessionId ? `delegation:${run.sessionId}` : `delegation:${run.id}`;
   const open = c.expanded.has(openKey);
   const active = run.status === "starting" || run.status === "running";
   const hasDetail = run.result != null || run.error != null;
   const progress = progressText(run.progress);
-  const dialog = run.dialog ?? null;
-  const waiting = dialog ? null : run.waiting ?? null;
+  // The row is the whole Delegated Session: its approval may belong to the
+  // running turn even when the newest turn is a queued follow-up.
+  const dialog = r.dialog ?? run.dialog ?? null;
+  const waiting = dialog ? null : r.waiting ?? run.waiting ?? null;
   const blocked = Boolean(dialog || waiting);
   const status = blocked ? "Needs you" : DELEGATION_STATUS[run.status] ?? run.status ?? "Queued";
   const statusColor = blocked ? t.blocked : run.status === "failed" ? t.ansi1 : active ? t.working : run.status === "stopped" ? t.dim : t.ansi2;
@@ -648,12 +653,16 @@ export function delegation(r, c) {
       .on_click((_e, cx) => c.peekDelegation?.(run.sessionId, cx)))
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
+    .when(turns > 1, (e) => e.child(div().id(`delegation-turns-${run.id}`).flex_none().text_size(10.5).text_color(t.dim).child(plural(turns, "turn"))))
     .child(div().flex_none().text_size(11.5).text_color(statusColor).child(status))
     .when(promoted, (e) => e.child(div().id(`delegation-promoted-${run.id}`).flex_none().text_size(10.5).text_color(t.dim).child("in a tab")))
     .when(quotable, (e) => e.child(h_flex().id(`delegation-quote-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover)).tooltip("Quote this result back into the composer")
       .child("Quote back").on_click((_e, cx) => { cx.stop_propagation(); c.quoteDelegation(run, cx); })))
-    .when(peekable, (e) => e.child(h_flex().id(`delegation-peek-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+    .when(promoted, (e) => e.child(h_flex().id(`delegation-tab-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Open this Delegated Session in the Chat tab that owns it")
+      .child("Open tab").on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })))
+    .when(peekable && !promoted, (e) => e.child(h_flex().id(`delegation-peek-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Open this Delegated Session's full history in Peek")
       .child("Peek").on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })))
     .when(promotable, (e) => e.child(h_flex().id(`delegation-tab-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)

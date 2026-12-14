@@ -74,7 +74,7 @@ function isPromptItem(item, run) {
 }
 
 function runError(run, stateError, fallback) {
-  return run.assistantError || (typeof stateError === "string" && stateError.trim() ? stateError : null) || run.lastError || fallback;
+  return run?.assistantError || (typeof stateError === "string" && stateError.trim() ? stateError : null) || run?.lastError || fallback;
 }
 
 /**
@@ -85,7 +85,7 @@ function runError(run, stateError, fallback) {
  * `shutdown()` asks the host to end itself (ADR-0001: the adapter owns host
  * lifecycle).
  */
-class DelegatedHost {
+export class DelegatedHost {
   constructor({ cx, connection, onUpdate }) {
     this.cx = cx;
     this.connection = connection;
@@ -100,6 +100,139 @@ class DelegatedHost {
     this.lastBusy = false;
     this.dialogKey = null;
     this.sessionFile = undefined;
+    this.exited = false;
+    // A Peek dialog can send into this very host without the parent Chat
+    // dispatching anything. `knownItemIds` notices such a new user turn, and
+    // `external` tracks it until its answer lands so the parent card follows it.
+    this.knownItemIds = null;
+    this.external = null;
+  }
+
+  isAlive() {
+    return !this.closed && !this.exited;
+  }
+
+  #markExited() {
+    if (this.exited) return;
+    this.exited = true;
+    this.onUpdate?.({ hostExited: true }, null);
+  }
+
+  // The final assistant answer produced after a send boundary (or since a Peek
+  // turn started): what a card quotes back once its turn ends.
+  #finalAnswer(baseIds) {
+    return [...this.store.items].reverse().find((item) => item.kind === "assistant"
+      && !item.streaming && item.stopReason !== "error" && item.stopReason !== "aborted"
+      && (!baseIds || !baseIds.has(item.id)));
+  }
+
+  // Any settled assistant item after the boundary, including an error row: the
+  // wire-level evidence that a turn ended even when no busy frame was seen.
+  #hasFinal(baseIds) {
+    return this.store.items.some((item) => item.kind === "assistant"
+      && !item.streaming && (!baseIds || !baseIds.has(item.id)));
+  }
+
+  // Whether a Delegation Run this Chat dispatched is still in flight. A Peek
+  // turn only becomes a new card when nothing the parent Chat sent is running.
+  #activeRun() {
+    return this.runs.some((run) => !run.terminal && !run.rejection);
+  }
+
+  // The person continued this Delegated Session from its Peek dialog instead of
+  // the parent Chat. Track that turn as a new Delegation Run so the existing
+  // card follows Completed → Working → Needs you / Completed in place.
+  #startExternal(fresh, becameBusy) {
+    if (this.external || !this.isAlive() || this.shutdownRequested || this.#activeRun()) return;
+    const user = fresh.find((item) => item.kind === "user" && ["composer", "external", "queued"].includes(item.source));
+    if (!user && !becameBusy) return;
+    this.externalSeq = (this.externalSeq ?? 0) + 1;
+    const runId = `x-${Date.now().toString(36)}-${this.externalSeq}`;
+    this.external = {
+      runId,
+      // A settled assistant from an earlier turn must not mark this one done;
+      // a streaming placeholder emitted beside the user message still may.
+      baseIds: new Set(this.store.items.filter((item) => item.kind === "assistant" && !item.streaming).map((item) => item.id)),
+      text: String(user?.text ?? ""),
+      sawWorking: false,
+      sawFinal: false,
+      finalText: null,
+      aborted: false,
+      error: null,
+      lastProgress: null,
+      completionPending: false,
+    };
+    this.onUpdate?.({ externalTurn: "start", runId, text: this.external.text, progress: progressOf(this.store) }, null);
+  }
+
+  #trackExternal(busy, upserts = []) {
+    const turn = this.external;
+    if (!turn) return;
+    if (busy) turn.sawWorking = true;
+    // A Peek turn can hit `working` before its user item lands: adopt the
+    // prompt as soon as it does, so the parent card's summary is never blank.
+    if (!turn.text) {
+      const prompt = upserts.find((item) => item.kind === "user"
+        && ["composer", "external", "queued"].includes(item.source) && String(item.text ?? "").trim());
+      if (prompt) {
+        turn.text = String(prompt.text);
+        this.onUpdate?.({ text: turn.text }, turn.runId);
+      }
+    }
+    // Errors and aborts settle the turn as such, never as a successful answer.
+    for (const item of upserts) {
+      if (item.kind === "assistant" && turn.baseIds.has(item.id)) continue;
+      if (item.kind === "notice" && item.level === "error") {
+        turn.error = item.text || "The delegated agent reported an error";
+      }
+      if (item.kind === "assistant" && item.stopReason === "error") {
+        const detail = typeof item.error === "string" && item.error.trim() ? item.error.trim() : null;
+        turn.error = detail || turn.error || "The delegated agent failed during its turn";
+      }
+      if (item.kind === "assistant" && item.stopReason === "aborted") turn.aborted = true;
+    }
+    const final = this.#finalAnswer(turn.baseIds);
+    if (final) {
+      turn.sawFinal = true;
+      turn.finalText = final.text ?? null;
+    } else if (this.#hasFinal(turn.baseIds)) {
+      turn.sawFinal = true;
+    }
+    const progress = progressOf(this.store);
+    if (progress !== turn.lastProgress && (busy || this.store.state.dialog)) {
+      turn.lastProgress = progress;
+      this.onUpdate?.({ progress }, turn.runId);
+    }
+    if (busy || this.stopRequested || turn.completionPending) return;
+    if (this.store.state.phase !== "idle" || !(turn.sawWorking || turn.sawFinal)) return;
+    turn.completionPending = true;
+    this.cx.spawn(async (cx) => {
+      await cx.sleep(50);
+      if (this.external !== turn) return;
+      this.#finishExternal("completed");
+    });
+  }
+
+  #finishExternal(status, error = null) {
+    const turn = this.external;
+    if (!turn) return;
+    this.external = null;
+    if (status === "completed") {
+      if (turn.error) {
+        status = "failed";
+        error = turn.error;
+      } else if (turn.aborted) {
+        status = "stopped";
+      }
+    }
+    if (status === "completed") {
+      const final = turn.finalText ?? this.#finalAnswer(turn.baseIds)?.text ?? null;
+      this.onUpdate?.({ status: "completed", result: final }, turn.runId);
+    } else if (status === "failed") {
+      this.onUpdate?.({ status: "failed", error: error ?? "The delegated agent failed during its turn" }, turn.runId);
+    } else {
+      this.onUpdate?.({ status: "stopped" }, turn.runId);
+    }
   }
 
   #emit(run, update) {
@@ -149,6 +282,8 @@ class DelegatedHost {
         if (run.accepted) this.finish(run, "stopped", null);
         else this.rejectSend(run, new Error("The delegated host exited before accepting the prompt"));
       }
+      if (this.external) this.#finishExternal("stopped");
+      this.#markExited();
       return;
     }
     if (rec.t !== "snapshot" && rec.t !== "patch") return;
@@ -159,6 +294,10 @@ class DelegatedHost {
     const phase = this.store.state.phase;
     const busy = phase === "working" || phase === "compacting";
     const becameBusy = busy && !this.lastBusy;
+    const firstItems = this.knownItemIds === null;
+    const fresh = firstItems ? [] : this.store.items.filter((item) => !this.knownItemIds.has(item.id));
+    this.knownItemIds ??= new Set();
+    for (const item of this.store.items) this.knownItemIds.add(item.id);
 
     for (const run of this.runs) {
       if (run.terminal || !run.baseIds) continue;
@@ -212,6 +351,8 @@ class DelegatedHost {
 
     this.lastBusy = busy;
     this.maybeFinish(beforePhase);
+    this.#startExternal(fresh, becameBusy);
+    this.#trackExternal(busy, upserts);
     for (const run of this.runs) {
       if (run.completionPending && run.accepted) this.queueFinish(run);
       if (run.accepted && !run.terminal) this.updateProgress(run);
@@ -236,14 +377,20 @@ class DelegatedHost {
     const busy = phase === "working" || phase === "compacting";
     for (const run of this.runs) {
       // A queued follow-up has not started yet: the current turn is not its own.
-      if (!run.terminal && !run.rejection && !run.queued && busy) run.sawWorking = true;
+      if (run.terminal || run.rejection || run.queued) continue;
+      if (busy) run.sawWorking = true;
+      // A provider can answer so quickly that no busy frame is observed. Its
+      // settled assistant item is the evidence that this turn finished.
+      if (run.started && run.baseIds && this.#hasFinal(run.baseIds)) run.sawFinal = true;
     }
     if (phase === "error" || this.store.state.error) {
+      const error = runError(null, this.store.state.error, "The delegated agent failed to start");
+      if (this.external) this.#finishExternal("failed", error);
       for (const run of this.runs) {
         if (run.terminal || run.rejection) continue;
-        const error = runError(run, this.store.state.error, "The delegated agent failed to start");
-        if (run.accepted) this.finish(run, "failed", error);
-        else this.rejectSend(run, new Error(error));
+        const detail = runError(run, this.store.state.error, "The delegated agent failed to start");
+        if (run.accepted) this.finish(run, "failed", detail);
+        else this.rejectSend(run, new Error(detail));
       }
       return;
     }
@@ -253,6 +400,8 @@ class DelegatedHost {
         if (run.accepted) this.finish(run, "failed", runError(run, null, "The delegated agent exited before completing its turn"));
         else this.rejectSend(run, new Error(runError(run, null, "The delegated agent exited before accepting the prompt")));
       }
+      if (this.external) this.#finishExternal("failed", "The delegated agent exited before completing its turn");
+      this.#markExited();
       return;
     }
     if (busy || this.stopRequested) return;
@@ -260,7 +409,7 @@ class DelegatedHost {
       for (const run of this.runs) {
         if (run.terminal || run.rejection || run.queued) continue;
         if (run.accepted) {
-          if (run.sawWorking && !run.completionPending) {
+          if ((run.sawWorking || run.sawFinal) && !run.completionPending) {
             run.completionPending = true;
             this.queueFinish(run);
           }
@@ -340,6 +489,9 @@ class DelegatedHost {
     }
     run.started = true;
     this.acceptPending(run);
+    // The provider can finish before this acknowledgement is observed: judge
+    // the already-settled turn now instead of leaving the card on Working.
+    if (run.accepted && !run.terminal) this.maybeFinish(this.store.state.phase);
     if (run.completionPending) this.queueFinish(run);
     else if (run.accepted && !run.terminal) this.updateProgress(run);
   }
@@ -400,6 +552,8 @@ class DelegatedHost {
   async stop() {
     if (this.stopPromise) return this.stopPromise;
     this.stopRequested = true;
+    // Stopping a Peek-started turn: never let its late answer complete the card.
+    this.external = null;
     this.stopPromise = this.connection.req("abort", {}, { timeout: 30000 }).then((result) => {
       for (const run of this.runs) {
         if (run.terminal) continue;
@@ -423,6 +577,7 @@ class DelegatedHost {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shutdownPromise = (async () => {
       this.shutdownRequested = true;
+      if (this.external) this.#finishExternal("stopped");
       for (const run of this.runs) {
         if (run.terminal) continue;
         if (run.accepted) this.finish(run, "stopped", null);
@@ -445,15 +600,25 @@ class DelegatedHost {
   }
 
   connectionChanged() {
+    const status = this.connection.status;
     for (const run of this.runs) {
       if (run.terminal || this.stopRequested) continue;
-      if (this.connection.status === "reconnecting" && !run.accepted) this.rejectSend(run, new Error("The delegated host disconnected before accepting the prompt"));
-      else if (this.connection.status === "stopped" && run.accepted) this.finish(run, "stopped", null);
-      else if (this.connection.status === "failed" && run.accepted) this.finish(run, "failed", this.connection.error || "The delegated host failed");
-      else if (this.connection.status === "stopped" || this.connection.status === "failed") {
+      if (status === "reconnecting" && !run.accepted) this.rejectSend(run, new Error("The delegated host disconnected before accepting the prompt"));
+      else if (status === "stopped" && run.accepted) this.finish(run, "stopped", null);
+      else if (status === "failed" && run.accepted) this.finish(run, "failed", this.connection.error || "The delegated host failed");
+      else if (status === "stopped" || status === "failed") {
         this.rejectSend(run, new Error(this.connection.error || "The delegated host stopped before accepting the prompt"));
       }
     }
+    if (status !== "stopped" && status !== "failed") return;
+    // Before the first successful welcome a fresh host can look `stopped`
+    // (terminals() lags a moment behind hc run): that is not an exit.
+    if (!(this.connection.connects > 0)) return;
+    if (this.external) {
+      this.#finishExternal(status === "failed" ? "failed" : "stopped",
+        this.connection.error || "The delegated host stopped during its turn");
+    }
+    this.#markExited();
   }
 
   close() {
@@ -508,20 +673,31 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
       ...(agent.command ? [`--${provider}`, agent.command] : []),
       ...(agent.args.length ? ["--", ...agent.args] : []),
     ];
+    const startedAt = Date.now();
     const started = await hc(args);
     if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
     let terminal;
     try { terminal = JSON.parse(started.stdout).address; } catch {}
     if (!terminal) throw new Error("hc run returned no delegated terminal address");
 
-    const startedAt = Date.now();
+    // A stale chats/<id>.json from a host that already died must never be read as
+    // this new host: the registry entry has to name the terminal just launched
+    // (or, for an older host without one, be written no earlier than the start).
+    const fresh = (candidate) => {
+      if (!candidate?.pid || !candidate?.port || !candidate?.token) return false;
+      if (candidate.chat && candidate.chat !== id) return false;
+      if (candidate.terminal) return candidate.terminal === terminal;
+      const at = Number(candidate.startedAt);
+      return Number.isFinite(at) && at >= startedAt;
+    };
     let entry = null;
     while (Date.now() - startedAt < DELEGATION_START_MS) {
       entry = await readRegistry(id);
-      if (entry?.pid && entry?.port && entry?.token) break;
+      if (fresh(entry)) break;
+      entry = null;
       await cx.sleep(100);
     }
-    if (!entry?.pid || !entry?.port || !entry?.token) {
+    if (!entry) {
       await hc(["kill", terminal]).catch(() => {});
       throw new Error("delegated host did not become ready");
     }
@@ -568,6 +744,11 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
         stop: () => host.stop(),
         close: () => host.close(),
         shutdown,
+        // Whether this host can still take a Delegation Run: its client is open,
+        // it has not said bye, and its terminal still runs it (herdr-core keeps a
+        // terminal address around as a login shell after a restart).
+        isAlive: () => host.isAlive()
+          && !terminals().some((t) => t.address === terminal && t.state !== "live"),
       };
     } catch (error) {
       host.close();

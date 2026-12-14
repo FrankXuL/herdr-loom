@@ -616,3 +616,158 @@ test("installed providers are cached across targets and retried after a failure"
   await controller.targets();
   assert.equal(calls, 2, "a successful provider lookup is reused across @ menu updates");
 });
+
+test("a host that exits is forgotten and the next Peek relaunches on the saved session file", async () => {
+  const hosts = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ sessionFile, onUpdate }) => {
+      const host = {
+        address: `t-${hosts.length + 1}`,
+        alive: true,
+        sessionFile,
+        onUpdate,
+        sent: [],
+        async send(payload) { host.sent.push(payload); },
+        async stop() {},
+        async shutdown() {},
+        close() {},
+        isAlive() { return host.alive; },
+      };
+      hosts.push(host);
+      return host;
+    },
+  });
+
+  const run = await controller.dispatch({ provider: "codex", text: "First", images: [] });
+  hosts[0].onUpdate({ sessionFile: "/native/delegated.jsonl" }, null);
+  hosts[0].onUpdate({
+    dialog: {
+      id: "dlg-1", method: "permission", title: "Run this?",
+      choices: [{ id: "allow", kind: "allow", label: "Allow" }, { id: "deny", kind: "deny", label: "Deny" }],
+    },
+  }, null);
+  assert.ok(run.dialog, "the card is blocked on the warm host");
+
+  hosts[0].alive = false;
+  assert.equal(controller.sessionState(run.sessionId).terminal, null,
+    "a dead host's address is never reported, so the card cannot point at it");
+
+  const peeked = await controller.peek(run.sessionId);
+  assert.deepEqual(hosts.map(({ sessionFile }) => sessionFile), [null, "/native/delegated.jsonl"],
+    "Peek relaunches the host on the saved native session file");
+  assert.equal(peeked.terminal, "t-2");
+  assert.equal(run.dialog, null, "the dead host's approval is cleared, nothing can answer it");
+  assert.equal(controller.sessionState(run.sessionId).terminal, "t-2");
+
+  hosts[1].onUpdate({ hostExited: true }, null);
+  assert.equal(controller.sessionState(run.sessionId).terminal, null);
+  await controller.close();
+});
+
+test("a Peek-started turn is recorded as a new Delegation Run of the same session", async () => {
+  const sent = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    now: () => 100,
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return { address: "t-1", async send(payload) { sent.push(payload); }, async stop() {}, close() {}, isAlive: () => true };
+    },
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "Do the first task", images: [] });
+  update({ status: "completed", result: "First answer" }, first.id);
+  assert.equal(controller.runs.length, 1);
+
+  update({ externalTurn: "start", runId: "x-1", text: "Continue in Peek", progress: "Working" }, null);
+  assert.equal(controller.runs.length, 2, "the Peek turn becomes its own Delegation Run");
+  const turn = controller.runs[1];
+  assert.equal(turn.sessionId, first.sessionId, "and belongs to the same Delegated Session");
+  assert.equal(turn.status, "running");
+  assert.equal(turn.text, "Continue in Peek");
+  assert.equal(first.status, "completed", "the previous turn's history card stays completed");
+
+  update({ progress: { text: "Reading src/main.js" } }, "x-1");
+  assert.deepEqual(turn.progress, { text: "Reading src/main.js" });
+  update({ status: "completed", result: "Second answer" }, "x-1");
+  assert.equal(turn.status, "completed");
+  assert.equal(turn.result, "Second answer");
+  assert.deepEqual(sent.map(({ text }) => text), ["Do the first task"],
+    "a Peek turn must not be sent through this controller's own dispatch path");
+
+  await controller.close();
+});
+
+test("a promoted session reports its saved file and can be reopened after its tab's host is gone", async () => {
+  const hosts = [];
+  const opened = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    openTab: async (target) => opened.push(target),
+    startHost: async ({ sessionFile, onUpdate }) => {
+      const host = {
+        address: `t-${hosts.length + 1}`,
+        alive: true,
+        sessionFile,
+        onUpdate,
+        async send() {},
+        async stop() {},
+        async shutdown() {},
+        close() {},
+        isAlive() { return host.alive; },
+      };
+      hosts.push(host);
+      return host;
+    },
+  });
+
+  const run = await controller.dispatch({ provider: "codex", text: "Grow up", images: [] });
+  hosts[0].onUpdate({ sessionFile: "/native/grown.jsonl" }, null);
+  const promoted = await controller.promote(run.sessionId);
+  assert.equal(promoted.ok, true);
+  const peeked = await controller.peek(run.sessionId);
+  assert.deepEqual(peeked, {
+    chat: run.sessionId, provider: "codex", terminal: "t-1", label: "codex #1",
+    sessionFile: "/native/grown.jsonl", reason: "promoted",
+  }, "Peek on a promoted session points at the tab's host and saved file");
+  assert.deepEqual(await controller.reopenPromoted(run.sessionId), {
+    ok: true, chat: run.sessionId, terminal: "t-1", provider: "codex", label: "codex #1",
+  }, "a live tab host is reused");
+
+  hosts[0].alive = false;
+  const reopened = await controller.reopenPromoted(run.sessionId);
+  assert.equal(reopened.ok, true);
+  assert.equal(reopened.terminal, "t-2");
+  assert.deepEqual(hosts.map(({ sessionFile }) => sessionFile), [null, "/native/grown.jsonl"],
+    "a closed tab's dead host is relaunched on the saved conversation");
+  assert.equal(opened.length, 1, "reopening never promotes twice; the caller focuses the tab");
+  await controller.close();
+});
+
+test("an external Peek turn inherits the first run anchor, notifies once on start, and accepts late text", async () => {
+  let update;
+  let changes = 0;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return { address: "t-1", async send() {}, async stop() {}, async shutdown() {}, close() {} };
+    },
+    onChange: () => { changes += 1; },
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "Initial", images: [], anchorItemId: "anchor-1" });
+  update({ status: "completed", result: "Done" }, first.id);
+
+  const beforeChanges = changes;
+  update({ externalTurn: "start", runId: "x-late", text: "", progress: "Working" }, null);
+  assert.equal(changes - beforeChanges, 1, "starting an external turn notifies once");
+  const external = controller.runs.at(-1);
+  assert.equal(external.anchorItemId, "anchor-1", "inherits the session's first run anchor");
+
+  update({ text: "Late Peek prompt" }, "x-late");
+  assert.equal(external.text, "Late Peek prompt");
+  await controller.close();
+});

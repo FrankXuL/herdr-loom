@@ -232,6 +232,36 @@ export class DelegationController {
     return Boolean(session.restored) && !session.host && !session.starting && !session.sessionFile;
   }
 
+  // The warm host of a session, dropping it when its client or terminal already
+  // went away: a dead address must never be handed to Peek or a prompt.
+  #aliveHost(session) {
+    const host = session?.host;
+    if (!host) return null;
+    if (host.isAlive?.() === false) {
+      this.#hostGone(session);
+      return null;
+    }
+    return host;
+  }
+
+  // A host exited on its own (bye, exited phase, lost connection): forget every
+  // handle into it so Peek / promotion / the next run lazily relaunch a fresh
+  // host on the session's saved native session file. Stale approvals go too.
+  #hostGone(session) {
+    if (!session || session.retired || session.status !== "open") return;
+    session.host = null;
+    session.starting = null;
+    session.dialog = null;
+    session.waiting = null;
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (!run) continue;
+      run.dialog = null;
+      run.waiting = null;
+    }
+    this.onChange(this.runs);
+  }
+
   // The leading `@` targets: existing Delegated Sessions first, then installed
   // providers that each start a new one.
   async targets() {
@@ -252,6 +282,7 @@ export class DelegationController {
   sessionState(id) {
     const session = this.sessions.get(id);
     if (!session) return null;
+    const host = session.host && session.host.isAlive?.() !== false ? session.host : null;
     return {
       id: session.id,
       provider: session.provider,
@@ -260,9 +291,10 @@ export class DelegationController {
       promoted: session.promoted,
       sessionFile: session.sessionFile ?? null,
       resumable: session.status === "open" && !session.promoted && Boolean(session.sessionFile),
-      terminal: session.host?.address ?? null,
-      dialog: session.dialog,
-      waiting: session.waiting,
+      terminal: host?.address ?? null,
+      // Approvals belong to a live host: without one nothing can answer them.
+      dialog: host ? session.dialog : null,
+      waiting: host ? session.waiting : null,
     };
   }
 
@@ -272,10 +304,19 @@ export class DelegationController {
   async peek(id) {
     const session = this.sessions.get(id);
     if (!session || session.status !== "open") return null;
-    // A promoted session lives in its own Chat tab, which owns its host: this
-    // controller must never start a second host for the same chat.
-    if (session.promoted) return { chat: session.id, provider: session.provider, terminal: null, reason: "promoted" };
-    if (!session.host) {
+    // A promoted session lives in its own Chat tab, which owns its host. Peek
+    // only reports where that conversation is so the caller can focus it.
+    if (session.promoted) {
+      return {
+        chat: session.id,
+        provider: session.provider,
+        terminal: this.#aliveHost(session)?.address ?? null,
+        label: session.label,
+        sessionFile: session.sessionFile ?? null,
+        reason: "promoted",
+      };
+    }
+    if (!this.#aliveHost(session)) {
       if (!session.sessionFile) return { chat: session.id, provider: session.provider, terminal: null, reason: "unresumable" };
       try {
         await this.#hostFor(session);
@@ -285,7 +326,8 @@ export class DelegationController {
       // The card now has a live terminal: let it and the sidebar redraw.
       this.onChange(this.runs);
     }
-    return { chat: session.id, provider: session.provider, terminal: session.host?.address ?? null };
+    const terminal = this.#aliveHost(session)?.address ?? null;
+    return { chat: session.id, provider: session.provider, terminal };
   }
 
   // Answer the permission request a Delegated Session's host blocks on, over the
@@ -314,7 +356,7 @@ export class DelegationController {
     const session = this.sessions.get(id);
     if (!session || session.status !== "open") return { ok: false, reason: "closed" };
     if (session.promoted) return { ok: false, reason: "promoted" };
-    if (!session.host) {
+    if (!this.#aliveHost(session)) {
       if (!session.sessionFile) return { ok: false, reason: "unresumable" };
       try {
         await this.#hostFor(session);
@@ -322,7 +364,7 @@ export class DelegationController {
         return { ok: false, reason: "failed" };
       }
     }
-    const terminal = session.host?.address ?? null;
+    const terminal = this.#aliveHost(session)?.address ?? null;
     if (!terminal) return { ok: false, reason: "starting" };
     const wasPromoted = session.promoted;
     session.promoted = true;
@@ -337,6 +379,29 @@ export class DelegationController {
       throw error;
     }
     return { ok: true, chat: session.id, terminal, provider: session.provider };
+  }
+
+  // Reopen a promoted Delegated Session's tab. The tab is usually still there
+  // (or its pansless host still runs); if the tab was closed and the host with
+  // it, this relaunches one host on the saved native session file so the tab
+  // opens onto the same conversation again.
+  async reopenPromoted(id) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "open") return { ok: false, reason: "closed" };
+    if (!session.promoted) return { ok: false, reason: "unpromoted" };
+    let host = this.#aliveHost(session);
+    if (!host) {
+      if (!session.sessionFile) return { ok: false, reason: "unresumable" };
+      try {
+        host = await this.#hostFor(session);
+      } catch {
+        return { ok: false, reason: "failed" };
+      }
+      this.onChange(this.runs);
+    }
+    const terminal = host.address ?? null;
+    if (!terminal) return { ok: false, reason: "starting" };
+    return { ok: true, chat: session.id, terminal, provider: session.provider, label: session.label };
   }
 
   #newSession(provider) {
@@ -359,7 +424,7 @@ export class DelegationController {
 
   #hostFor(session) {
     if (session.retired) return Promise.reject(abortError("The Delegated Session is hibernating with its Chat"));
-    if (session.host) return Promise.resolve(session.host);
+    if (this.#aliveHost(session)) return Promise.resolve(session.host);
     if (session.starting) return session.starting;
     if (this.closed) return Promise.reject(new Error("Delegation controller is closed"));
     const starting = session.starting = (async () => {
@@ -488,13 +553,47 @@ export class DelegationController {
 
   #applyUpdate(session, update = {}, runId = null) {
     if (session.retired) return; // its scope left memory; its host is going away
+    // The host went away: no card may keep pointing at its dead address or ask
+    // an approval nobody can answer any more.
+    if (update.hostExited) this.#hostGone(session);
     // The delegated host reports the agent's own native session file as soon as
     // its snapshot carries one: it is what a later cold relaunch resumes.
     if (Object.hasOwn(update, "sessionFile")) this.#setSessionFile(session, update.sessionFile);
     if (Object.hasOwn(update, "dialog")) this.#setDialog(session, update.dialog);
-    const run = runId ? this.runById.get(runId) : this.#latestRun(session);
+    // A turn the person started in the Peek dialog: the parent Chat's card for
+    // this session records it as a new Delegation Run, so its state follows.
+    // Its text, progress and terminal are taken once here; no second pass.
+    if (update.externalTurn === "start") {
+      this.#startExternalRun(session, update);
+      return;
+    }
+    const run = (runId && this.runById.get(runId)) || (update.runId && this.runById.get(update.runId)) || this.#latestRun(session);
     if (!run) return;
     this.#updateRun(run, update);
+  }
+
+  // Track a Peek-started turn exactly like a dispatched one: the session's card
+  // moves Completed → Working again, and its result becomes the new Quote back.
+  #startExternalRun(session, update) {
+    const id = typeof update.runId === "string" && update.runId ? update.runId : `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    const existing = this.runById.get(id);
+    if (existing) return existing;
+    const first = session.runIds.length ? this.runById.get(session.runIds[0]) : null;
+    const run = {
+      id, ts: this.now(), sessionId: session.id, provider: session.provider, label: session.label,
+      text: String(update.text ?? ""), images: [], mode: "auto", status: "running",
+      progress: update.progress ?? null, result: null, error: null,
+      // The card stays where the session's first run was dispatched.
+      anchorItemId: first?.anchorItemId ?? null,
+      terminal: session.host?.address ?? null, dialog: null, waiting: null, sessionClosed: false,
+      stopRequested: false, stopPromise: null, external: true,
+    };
+    this.runs.push(run);
+    this.runById.set(id, run);
+    session.runIds.push(id);
+    this.onChange(this.runs);
+    this.#persist();
+    return run;
   }
 
   #setSessionFile(session, sessionFile) {
@@ -563,6 +662,13 @@ export class DelegationController {
     if (TERMINAL.has(run.status)) return;
     let changed = false;
     let durable = false;
+    // A Peek turn can start (working) before its user item arrives: adopt the
+    // prompt text once it does so the card's summary stops being blank.
+    if (Object.hasOwn(update, "text") && !run.text) {
+      run.text = String(update.text ?? "");
+      changed = true;
+      durable = true;
+    }
     if (Object.hasOwn(update, "progress")) {
       run.progress = update.progress;
       changed = true;

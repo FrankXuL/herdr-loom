@@ -121,7 +121,7 @@ const cardsModule = new Function(
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
 ) (
   fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (s) => s, String, String, fakeElement,
-  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, word) => `${n} ${word}`,
+  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
   () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
@@ -209,4 +209,60 @@ test("each Delegation Run card of one session gets its own Close element id", ()
 
   assert.deepEqual(ids(first), ["delegation-close-run-1"], "Close ids are unique per Delegation Run, not shared by session");
   assert.deepEqual(ids(second), ["delegation-close-run-2"]);
+});
+
+test("one Delegated Session folds all its turns into a single card showing the newest run", () => {
+  const rows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "first" },
+    { id: "a1", kind: "assistant", ts: 3, text: "reply" },
+    { id: "u2", kind: "user", ts: 9, text: "later" },
+  ], state(), [
+    { id: "r1", ts: 4, sessionId: "s-1", provider: "codex", label: "codex #1", text: "First task", status: "completed", result: "one", anchorItemId: "a1" },
+    { id: "r2", ts: 10, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Second task", status: "running", anchorItemId: null },
+    { id: "r3", ts: 11, sessionId: "s-2", provider: "claude", label: "claude #1", text: "Other session", status: "completed", result: "other", anchorItemId: null },
+  ]);
+
+  assert.deepEqual(rows.map((row) => row.id), ["u1", "a1", "r1", "u2", "r3"],
+    "the session card stays at the first run's anchor; a second session keeps its own card");
+  const card = rows.find((row) => row.id === "r1");
+  assert.equal(card.kind, "delegation");
+  assert.equal(card.run.id, "r2", "the folded card carries the newest turn");
+  assert.equal(card.run.status, "running");
+  assert.equal(card.turns, 2, "and counts the session's turns");
+  assert.equal(rows.find((row) => row.id === "r3").turns, 1);
+});
+
+test("the folded session card shows its turn count and remembers Show result per session", () => {
+  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", raised: "#f4f4f4", input: "#ccc", solid: "#111", solid_foreground: "#fff" };
+  const toggled = [];
+  const run = {
+    id: "run-2", sessionId: "s-1", provider: "codex", label: "codex #1",
+    text: "Second task", status: "completed", result: "the newest answer",
+  };
+  const context = { t, expanded: new Set(), toggle: (key) => toggled.push(key), stopDelegation() {}, closeDelegation() {}, quoteDelegation() {} };
+  const element = renderDelegation({ id: "run-1", kind: "delegation", run, turns: 2 }, context);
+  assert.match(allText(element), /2 turns/);
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-turns-run-2"), true);
+
+  const toggle = allNodes(element).find((node) => node._id === "delegation-result-toggle-run-2");
+  assert.ok(toggle?.onClick, "the newest turn's result can be expanded");
+  toggle.onClick({}, { stop_propagation() {} });
+  assert.deepEqual(toggled, ["delegation:s-1"], "Show result is remembered by session, not by turn");
+
+  const expanded = renderDelegation({ id: "run-1", kind: "delegation", run, turns: 2 },
+    { ...context, expanded: new Set(["delegation:s-1"]) });
+  assert.match(allText(expanded), /the newest answer/);
+});
+
+test("the folded session card carries an approval served by an older running turn", () => {
+  const dialog = { id: "dlg-1", title: "Run this command?", message: "", choices: [{ id: "allow", kind: "allow", label: "Allow" }] };
+  const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }], state("working"), [
+    { id: "r1", ts: 2, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Run it", status: "running", dialog },
+    { id: "r2", ts: 3, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Then this", status: "starting" },
+  ]);
+
+  const card = rows.find((row) => row.id === "r1");
+  assert.equal(card.run.id, "r2", "the card still shows the newest turn");
+  assert.deepEqual(card.dialog, dialog, "and the session's approval, whichever turn carries it");
+  assert.equal(card.turns, 2);
 });

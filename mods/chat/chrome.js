@@ -94,6 +94,20 @@ export function footerControls(v, t, { width }) {
       .child(icon("shield", 12.5)).when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label))).child(chevron()));
     drawn.push("permission");
   }
+  // Autonomous delegation (ADR-0004): a top-level Chat only. The tooltip carries
+  // the on/off state and the remaining per-Chat budget for the active window.
+  const auto = v.autoDelegateInfo?.();
+  if (auto) {
+    const label = auto.enabled ? `Auto ${auto.remaining}` : "Auto";
+    left.push(chipEl("chip-auto-delegate", t, {
+      tip: `Autonomous delegation ${auto.enabled ? "on" : "off"} · ${auto.remaining}/${auto.max} runs left in this Chat · /auto-delegate`,
+      onClick: (_e, cx) => v.control("chip:autoDelegate", cx),
+      active: auto.enabled,
+    }).when(tiny, (e) => e.px(6))
+      .child(icon("bot", 12.5))
+      .when(!tiny, (e) => e.child(label)));
+    drawn.push("autoDelegate");
+  }
   const serviceTierW = serviceTierChip
     ? small ? 12 + 12.5 + 2
       : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11

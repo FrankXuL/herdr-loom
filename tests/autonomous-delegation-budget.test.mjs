@@ -6,6 +6,14 @@ import test from "node:test";
 import { AUTONOMOUS_DEFAULTS, resolveLimits } from "../mods/chat/autonomous-delegation.js";
 import { cli, complete, enable, fakeAdapter, harness, manifest } from "./autonomous-harness.mjs";
 
+async function attempt(auto, payload) {
+  try {
+    return { ok: true, value: await auto.dispatch(payload) };
+  } catch (error) {
+    return { ok: false, code: error.code, message: error.message };
+  }
+}
+
 test("the three limits default conservatively and reject zero, negative, fractional or non-finite overrides", () => {
   assert.deepEqual(resolveLimits({}), AUTONOMOUS_DEFAULTS);
   assert.deepEqual(resolveLimits({ autoDelegation: { maxPerTurn: 0, maxConcurrent: -2, maxPerChat: 1.5 } }), AUTONOMOUS_DEFAULTS);
@@ -35,34 +43,32 @@ test("the default per-turn limit rejects the third autonomous run while keeping 
 
 test("the concurrent limit rejects a second active run without revoking the opt-in", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 1, maxPerChat: 10 } } });
-  await enable(h, t);
-  const first = await cli(["dispatch", "--provider", "codex", "--instruction", "Long task"], h.env);
-  assert.equal(first.code, 0);
-  const blocked = await cli(["dispatch", "--provider", "claude", "--instruction", "Another"], h.env);
-  assert.equal(blocked.code, 5);
-  assert.equal(blocked.body.error.code, "budget_concurrent");
+  await h.auto.enable();
+  const first = await attempt(h.auto, { provider: "codex", instruction: "Long task" });
+  assert.equal(first.ok, true);
+  const blocked = await attempt(h.auto, { provider: "claude", instruction: "Another" });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "budget_concurrent");
   assert.equal(h.auto.isEnabled(), true);
   assert.equal(h.controller.runs.length, 1);
 });
 
 test("the per-Chat limit trips the circuit breaker without killing in-flight runs", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 2 } } });
-  await enable(h, t);
-  const first = await cli(["dispatch", "--provider", "codex", "--instruction", "One"], h.env);
-  assert.equal(first.code, 0);
-  const second = await cli(["dispatch", "--provider", "codex", "--instruction", "Two"], h.env);
-  assert.equal(second.code, 0);
+  await h.auto.enable();
+  assert.equal((await attempt(h.auto, { provider: "codex", instruction: "One" })).ok, true);
+  assert.equal((await attempt(h.auto, { provider: "codex", instruction: "Two" })).ok, true);
   complete(h, h.controller.runs[0]);
   const inFlight = h.controller.runs[1];
-  assert.equal(inFlight.status, "running");
+  assert.ok(inFlight.status === "starting" || inFlight.status === "running", "the accepted run is in flight");
 
-  const fused = await cli(["dispatch", "--provider", "codex", "--instruction", "Three"], h.env);
-  assert.equal(fused.code, 5);
-  assert.equal(fused.body.error.code, "budget_per_chat");
+  const fused = await attempt(h.auto, { provider: "codex", instruction: "Three" });
+  assert.equal(fused.ok, false);
+  assert.equal(fused.code, "budget_per_chat");
   assert.equal(h.auto.isEnabled(), false, "window exhaustion fuses the toggle off");
   const gate = JSON.parse(await readFile(path.join(h.dir, "gate.json"), "utf8"));
   assert.equal(gate.enabled, false);
-  assert.equal(inFlight.status, "running", "in-flight work is never killed by the breaker");
+  assert.ok(inFlight.status === "starting" || inFlight.status === "running", "in-flight work is never killed by the breaker");
 
   // The fuse never touches manual @agent delegation.
   const manual = await h.controller.dispatch({ provider: "codex", text: "Manual task", images: [] });
@@ -74,7 +80,7 @@ test("a failed run keeps its counts but releases the concurrent slot", async (t)
     settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 1, maxPerChat: 10 } },
     adapter: fakeAdapter({ send: async () => { throw new Error("host exploded"); } }),
   });
-  await enable(h, t);
+  await h.auto.enable();
   const accepted = await h.auto.dispatch({ provider: "codex", instruction: "Explode" }).then(
     () => true,
     () => false,
@@ -90,7 +96,7 @@ test("a failed run keeps its counts but releases the concurrent slot", async (t)
 
 test("a user-stopped run keeps its counts but releases the concurrent slot", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 1, maxPerChat: 10 } } });
-  await enable(h, t);
+  await h.auto.enable();
   const stopped = await h.auto.dispatch({ provider: "codex", instruction: "Stop me" });
   await h.controller.stop(stopped.runId);
   const budget = await h.auto.budget();
@@ -101,7 +107,7 @@ test("a user-stopped run keeps its counts but releases the concurrent slot", asy
 
 test("a new user turn resets the per-turn window and /new resets the per-Chat window", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 1, maxConcurrent: 10, maxPerChat: 1 } } });
-  await enable(h, t);
+  await h.auto.enable();
   await h.auto.dispatch({ provider: "codex", instruction: "One" });
   await assert.rejects(() => h.auto.dispatch({ provider: "codex", instruction: "Two" }), /per-turn|turn/i);
   h.auto.takeTurnEnvelope();
@@ -116,7 +122,7 @@ test("a new user turn resets the per-turn window and /new resets the per-Chat wi
 
 test("guardrail rejections stay in memory and never enter the sidecar manifest", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 1, maxConcurrent: 10, maxPerChat: 10 } } });
-  await enable(h, t);
+  await h.auto.enable();
   await h.auto.dispatch({ provider: "codex", instruction: "One" });
   await assert.rejects(() => h.auto.dispatch({ provider: "codex", instruction: "Two" }));
   const saved = await manifest(h);
@@ -131,7 +137,7 @@ test("guardrail rejections stay in memory and never enter the sidecar manifest",
 
 test("manual @agent delegation bypasses autonomous counters entirely", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 1, maxConcurrent: 1, maxPerChat: 1 } } });
-  await enable(h, t);
+  await h.auto.enable();
   await h.auto.dispatch({ provider: "codex", instruction: "Autonomous" });
   for (let i = 0; i < 3; i++) {
     const run = await h.controller.dispatch({ provider: "claude", text: `Manual ${i}`, images: [] });

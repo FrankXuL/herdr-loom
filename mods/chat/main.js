@@ -28,7 +28,7 @@
 import { View, div, Background, PathBuilder } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, InputState, Input } from "gpui-base";
-import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, readTextFile, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow, writeTextFile } from "herdr";
+import { agents, appHome, closeOverlay, focused, hc, home, nextCommand, notify, openOverlay, panes, props, readTextFile, run, settings, setShared, shared, spaces, terminals, theme, updates, watchFolder, window as appWindow, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
@@ -37,7 +37,7 @@ import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
-import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE } from "./autonomous-delegation.js";
+import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { PLATFORM } from "./platform.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
@@ -119,6 +119,13 @@ function autonomousIo() {
 
 // herdr-delegate ships beside herdr-chat-host in the bundled runtime.
 const delegateCliPath = () => `${stateDir()}/quartz/bin/herdr-delegate${PLATFORM.win ? ".mjs" : ""}`;
+
+// A timeline item with any client directive envelope folded away.
+function visibleItem(item) {
+  return typeof item.text === "string" && item.text.includes("[[herdr:auto-delegate:")
+    ? { ...item, text: stripClientEnvelopes(item.text) }
+    : item;
+}
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -514,6 +521,7 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
+    if (this.autonomous?.isEnabled() && !this.autonomous.looping) this.runAutonomousWatch(cx);
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.applyZoom();
     if (this.store.loaded && !this.sub) this.renameTab();
@@ -1010,6 +1018,7 @@ export default class HerdrChat extends View {
       const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
       if (file !== this.primarySessionFile) {
         this.primarySessionFile = file;
+        this.autonomous?.resetChatWindow();
         cx.spawn(async (cx) => {
           try {
             await this.delegation.setPrimarySession(file);
@@ -1086,8 +1095,9 @@ export default class HerdrChat extends View {
   toComposer(text, images = [], quotes = []) {
     // Text the host hands back may still carry the structured Quote Chip blocks
     // of a rejected send: they return to the tray, never as raw markup in the input.
-    const parsed = typeof text === "string" && text.includes(QUOTE_HEADER) ? parseQuotedMessage(text) : null;
-    const body = parsed?.quotes.length ? parsed.instruction : text;
+    const visible = typeof text === "string" ? stripClientEnvelopes(text) : text;
+    const parsed = typeof visible === "string" && visible.includes(QUOTE_HEADER) ? parseQuotedMessage(visible) : null;
+    const body = parsed?.quotes.length ? parsed.instruction : visible;
     const now = this.composer.value.replace(/\s+$/, "");
     if (body) this.composer.set(now.trim() ? `${now}\n\n${body}` : body);
     for (const im of images) this.composer.addChip(im.path, { size: im.size ?? null });
@@ -1118,7 +1128,7 @@ export default class HerdrChat extends View {
     const instruction = this.composer.message().replace(/\s+$/, "");
     // Attached Quote Chips travel as structured context beside the instruction.
     // The guard keeps the plain-send path free of the quote assembler.
-    const text = (draft.quotes.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
+    let text = (draft.quotes.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
     const images = draft.images.map((c) => c.path);
     if (!text.trim() && !images.length) return;
     const m = /^\/(\S+)\s*([\s\S]*)$/.exec(instruction.trim());
@@ -1136,6 +1146,13 @@ export default class HerdrChat extends View {
         this.clientCommand(m[1], m[2].trim(), cx);
         return;
       }
+    }
+    // A new user message to the Primary Agent resets the per-turn window and
+    // carries the one-time activation/revocation directive when pending.
+    if (this.autonomous) {
+      this.autonomous.syncRuns(this.delegation?.runs);
+      const envelope = this.autonomous.takeTurnEnvelope();
+      if (envelope) text = `${envelope}\n\n${text}`;
     }
     this.composer.clear();
     this.timeline.toBottom();
@@ -1281,6 +1298,13 @@ export default class HerdrChat extends View {
       if (selected) return this.fire("set_service_tier", { tier: selected.id }, cx);
       return this.flash(`Unsupported service tier "${value}"`, cx);
     }
+    if (name === "auto-delegate") {
+      if (!this.autonomous) return;
+      const value = rest.trim().toLowerCase();
+      if (value && value !== "on" && value !== "off") return this.flash("Usage: /auto-delegate [on|off]", cx);
+      const on = value === "on" || (!value && !this.autonomous.isEnabled());
+      return this.toggleAutoDelegation(on, cx);
+    }
     if (name === "resume") return this.openSessionsPicker(cx);
     if (name === "fork") return this.openForkPicker(cx);
     if (name === "transcript") return this.showTranscript(cx);
@@ -1415,6 +1439,7 @@ export default class HerdrChat extends View {
   commandList() {
     const base = this.store.state.commands ?? [];
     const extras = this.chatControlCommands();
+    if (this.autonomous) extras.push({ name: "auto-delegate", description: "Toggle autonomous delegation for this Chat", source: "builtin", handler: "client", args: "[on|off]" });
     if (!extras.length) return base;
     const known = new Set(base.map((c) => c.name));
     return [...base, ...extras.filter((c) => !known.has(c.name))];
@@ -2001,7 +2026,7 @@ export default class HerdrChat extends View {
 
   toggle(id, cx) {
     if (id.startsWith("g-")) {
-      const r = buildRows(this.store.items, this.store.state, this.delegation?.runs ?? []).find((x) => x.id === id);
+      const r = buildRows(this.timelineItems(), this.store.state, this.timelineRuns()).find((x) => x.id === id);
       const now = this.groups.get(id) ?? (r ? defaultOpen(r) : false);
       this.groups.set(id, !now);
       this.animateGroup(id, now ? "close" : "open", cx);
@@ -2232,7 +2257,7 @@ export default class HerdrChat extends View {
   // Quote Chips returned to the tray instead of their raw blocks.
   editResend(it, cx) {
     const env = /^\s*<hc from="[^"]*"[^>]*>([\s\S]*?)<\/hc>\s*$/.exec(it.text ?? "");
-    const typed = env ? env[1] : typedText(it);
+    const typed = stripClientEnvelopes(env ? env[1] : typedText(it));
     const parsed = typed.includes(QUOTE_HEADER) ? parseQuotedMessage(typed) : null;
     this.composer.set(parsed?.quotes.length ? parsed.instruction : typed);
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
@@ -2358,6 +2383,7 @@ export default class HerdrChat extends View {
       case "chip:permission": return this.openModePicker(cx);
       case "chip:context": return this.openContextWindowPicker(cx);
       case "chip:runtime": return this.openProviderRuntimePicker(cx);
+      case "chip:autoDelegate": return this.toggleAutoDelegation(!this.autonomous?.isEnabled(), cx);
       case "handoff:return": return this.returnToChat(cx);
       case "handoff:show": return this.showHandoff(cx);
       case "handoff:close": return this.closeTui(cx);
@@ -2483,8 +2509,55 @@ export default class HerdrChat extends View {
     });
   }
 
+  // The timeline as drawn: client directive envelopes are folded away before a
+  // card sees the text, and in-memory notices (autonomous delegation warnings)
+  // sit at the end. Neither is persisted to the sidecar nor injected into the
+  // Primary Agent's history.
+  timelineItems() {
+    const items = this.store.items.map((item) => visibleItem(item));
+    const notices = this.autonomous?.timelineNotices() ?? [];
+    return notices.length ? [...items, ...notices] : items;
+  }
+
+  timelineRuns() {
+    return (this.delegation?.runs ?? []).map((run) => (typeof run.text === "string" && run.text.includes("[[herdr:auto-delegate:")
+      ? { ...run, text: stripClientEnvelopes(run.text) }
+      : run));
+  }
+
   chatRows() {
-    return space(buildRows(this.store.items, this.store.state, this.delegation?.runs ?? []));
+    const items = typeof this.timelineItems === "function" ? this.timelineItems() : this.store.items;
+    const runs = typeof this.timelineRuns === "function" ? this.timelineRuns() : (this.delegation?.runs ?? []);
+    return space(buildRows(items, this.store.state, runs));
+  }
+
+  // The opt-in surface for this view: null on Peek overlays and promoted Chat
+  // tabs (they carry `sub`), so structural depth stays 1.
+  autoDelegateInfo() {
+    return this.autonomous ? this.autonomous.snapshot() : null;
+  }
+
+  runAutonomousWatch(cx) {
+    if (!this.autonomous) return;
+    this.autonomous.run({ watchFolder: (dir) => watchFolder(dir), sleep: (ms) => cx.sleep(ms) });
+  }
+
+  async toggleAutoDelegation(on, cx) {
+    if (!this.autonomous) return;
+    if (on) {
+      const result = await this.autonomous.enable();
+      if (!result.ok) {
+        this.flash(`Autonomous delegation needs delegation rules at ${result.path}`, cx);
+        return;
+      }
+      this.runAutonomousWatch(cx);
+      this.flash("Autonomous delegation on · rules apply to later turns", cx);
+    } else {
+      await this.autonomous.disable();
+      this.flash("Autonomous delegation off", cx);
+    }
+    this.debug.mark();
+    cx.notify();
   }
 
   openChatFind(cx) {
@@ -2873,7 +2946,7 @@ export default class HerdrChat extends View {
     const me = this.myPane();
     const m = this.composer.menu;
     // Built here too, not taken from the last render: a window that isn't drawn (locked screen) doesn't render.
-    const rows = buildRows(this.store.items, s, this.delegation?.runs ?? []);
+    const rows = buildRows(this.timelineItems(), s, this.timelineRuns());
     const group = (r) => {
       const open = this.groups.get(r.id) ?? defaultOpen(r);
       return { items: r.items.map((x) => x.id), open, cards: groupCards(r, open, rows.children).map((x) => x.id) };
@@ -2904,6 +2977,8 @@ export default class HerdrChat extends View {
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, status, kind, provider, label, text, images }) => ({ id, status, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
       delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed }) => ({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed, ...(sessionId ? { session: this.delegation.sessionState(sessionId) } : {}) })),
       delegationScope: this.delegation ? { ready: this.delegation.scopeReady, sessionFile: this.delegation.primarySessionFile } : null,
+      autoDelegation: this.autonomous ? this.autonomous.snapshot() : null,
+      autoDelegateNotices: this.autonomous?.timelineNotices().length ?? 0,
       lastPeek: this.lastPeek ?? null,
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, count: m.items.length,
         items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.kind === "provider" ? x.label : x.name)) } : null,

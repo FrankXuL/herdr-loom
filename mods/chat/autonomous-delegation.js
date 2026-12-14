@@ -172,6 +172,7 @@ export class AutonomousDelegation {
     this.admitted = new Map();
     this.notices = [];
     this.providers = [];
+    this.lastLimits = { ...AUTONOMOUS_DEFAULTS };
     this.seen = new Set();
     this.watch = null;
     this.stopped = false;
@@ -224,7 +225,21 @@ export class AutonomousDelegation {
   }
 
   async limits() {
-    return resolveLimits(await this.settings());
+    this.lastLimits = resolveLimits(await this.settings());
+    return this.lastLimits;
+  }
+
+  // A synchronous view for the footer: no settings I/O per frame.
+  snapshot() {
+    const limits = this.lastLimits;
+    return {
+      enabled: this.enabled,
+      remaining: Math.max(0, limits.maxPerChat - this.chatCount),
+      max: limits.maxPerChat,
+      perTurn: this.turnCount,
+      concurrent: this.active,
+      perChat: this.chatCount,
+    };
   }
 
   async budget() {
@@ -258,6 +273,7 @@ export class AutonomousDelegation {
       return { ok: false, code: "skill_missing", path: this.skillPath, enabled: false };
     }
     this.providers = await this.controller.providers().catch(() => this.providers);
+    await this.limits();
     this.enabled = true;
     this.pendingActivation = { skill };
     this.pendingRevocation = false;

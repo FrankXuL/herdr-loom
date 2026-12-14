@@ -35,10 +35,7 @@ export function realIo() {
 }
 
 export function tempDir(t, prefix) {
-  return mkdtemp(path.join(os.tmpdir(), prefix)).then((dir) => {
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    return dir;
-  });
+  return mkdtemp(path.join(os.tmpdir(), prefix)).then((dir) => dir);
 }
 
 // A host that reports exactly what it is asked to: an address, the native
@@ -132,6 +129,11 @@ export async function harness(t, {
   });
   await auto.ready;
   const env = await auto.env();
+  t.after(async () => {
+    auto.stop();
+    await persist.close().catch(() => {});
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   return { root, stateDir, dir, skillPath, persist, adapter, controller, auto, env, changes, notices };
 }
 

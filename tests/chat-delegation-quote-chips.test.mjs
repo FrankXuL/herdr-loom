@@ -12,6 +12,7 @@ import {
   quoteChipFromReply,
   quoteChipLabel,
 } from "../mods/chat/delegation.js";
+import { stripClientEnvelopes } from "../mods/chat/autonomous-delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
@@ -236,7 +237,7 @@ test("a failed send restores the instruction and every attached Quote Chip", asy
     message: (error) => error?.message ?? String(error),
     composeOutgoingMessage,
   });
-  const toComposer = extractMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", { QUOTE_HEADER, parseQuotedMessage });
+  const toComposer = extractMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", { QUOTE_HEADER, parseQuotedMessage, stripClientEnvelopes });
   const composer = makeComposer();
   const reply = quoteChipFromReply({ id: "a1", text: "Plan body" });
   composer.addQuote(reply);

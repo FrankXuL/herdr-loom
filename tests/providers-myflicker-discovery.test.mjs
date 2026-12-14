@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
-import { getProvider, resolveProviderCommand } from "../runtime/providers/registry.mjs";
+import { getProvider, providerStatuses, resolveProviderCommand } from "../runtime/providers/registry.mjs";
 import { loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
 
 async function executable(file) {
@@ -134,5 +134,25 @@ test("discovery replaces only a stale install command, never a configured settin
     const configured = await loadProviderFactories({ appHome });
     const preserved = configured.myflicker.create({ cwd: home, args: [], command: "/configured/myflicker" });
     assert.equal(preserved.opts.command, "/configured/myflicker");
+  });
+});
+
+test("a1d9647-style command-name install records resolve to the discovered executable", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "quartz-myflicker-named-install-"));
+  const appHome = join(home, "app");
+  const installed = await executable(join(home, ".myflicker", "bin", "myflicker"));
+  const installFile = join(appHome, "mods", "chat", "config.json");
+  await mkdir(join(appHome, "mods", "chat"), { recursive: true });
+  await writeFile(installFile, JSON.stringify({ myflicker: "myflicker" }));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const record = providerStatuses({ appHome: join(home, "empty-app"), env: { PATH: "" }, home }).find((item) => item.id === "myflicker");
+  assert.equal(record.command, "myflicker");
+  assert.equal(record.resolvedCommand, installed, "the registry record exposes the discovered 2.x path");
+
+  await withHome(home, async () => {
+    const factories = await loadProviderFactories({ appHome });
+    const adapter = factories.myflicker.create({ cwd: home, args: [], command: "myflicker" });
+    assert.equal(adapter.opts.command, installed, "the host resolves the recorded command name at start");
   });
 });

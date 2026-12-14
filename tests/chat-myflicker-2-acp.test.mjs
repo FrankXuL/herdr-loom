@@ -1,11 +1,43 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 import { AcpAdapter } from "../runtime/herdr-chat/host/acp-adapter.js";
 import { myflickerProjectSlug } from "../runtime/providers/history-paths.mjs";
+
+const mainSource = await readFile(new URL("../runtime/herdr-chat/host/main.js", import.meta.url), "utf8");
+
+function sourceBlock(marker, terminator = "\n}") {
+  const start = mainSource.indexOf(marker);
+  assert.ok(start >= 0, `missing ${marker}`);
+  const end = mainSource.indexOf(terminator, start);
+  assert.ok(end > start, `unterminated ${marker}`);
+  return mainSource.slice(start, end + terminator.length);
+}
+
+const hostConstant = (name) => {
+  const value = new RegExp(`var ${name} = (\\d+);`).exec(mainSource)?.[1];
+  assert.ok(value !== undefined, `missing ${name}`);
+  return Number(value);
+};
+
+const hostWorld = vm.runInNewContext([
+  sourceBlock("function realDir("),
+  sourceBlock("function search("),
+  sourceBlock("var SessionCatalog = class {", "\n};"),
+  sourceBlock("var Chat = class {", "\n};"),
+  "({ Chat, SessionCatalog });",
+].join("\n"), {
+  realpathSync,
+  setTimeout,
+  setImmediate,
+  ANSWER_WITHIN_MS: hostConstant("ANSWER_WITHIN_MS"),
+  SLICE_MS: hostConstant("SLICE_MS"),
+});
 
 const fixture = String.raw`
 import { appendFileSync } from "node:fs";
@@ -62,8 +94,10 @@ lines.on("line", (line) => {
     record({ method, params });
     const caps = mode === "myflicker-2"
       ? { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { fork: {}, resume: {} } }
-      : { loadSession: true };
-    send({ id, result: { protocolVersion: 1, agentInfo: { name: "myflicker", version: mode === "myflicker-2" ? "2.0.44" : "0.5.1" }, agentCapabilities: caps } });
+      : mode === "myflicker-051"
+        ? { loadSession: true, sessionCapabilities: { list: {}, fork: {}, resume: {} } }
+        : { loadSession: true };
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: "myflicker", version: mode === "myflicker-2" ? "2.0.44" : mode === "myflicker-051" ? "0.5.1" : "0.5.1" }, agentCapabilities: caps } });
     return;
   }
   if (method === "session/new") {
@@ -110,7 +144,7 @@ lines.on("line", (line) => {
   }
   if (method === "session/list") {
     record({ method, params });
-    if (mode === "legacy-list") {
+    if (mode === "legacy-list" || mode === "myflicker-051") {
       send({ id, result: { sessions: [{ sessionId: "acp-session", title: "ACP chat", updatedAt: "2026-12-02T00:00:00Z", cwd: "/work" }] } });
       return;
     }
@@ -290,5 +324,119 @@ test("MyFlicker 0.5.x without ACP contextWindow falls back to local modelContext
     await state.adapter.start(null, state.host);
     assert.equal(state.adapter.contextWindow, 777_000);
     assert.equal(state.adapter.modelInfo().contextWindow, 777_000);
+  });
+});
+
+test("MyFlicker 0.5.1 with a declared list capability keeps transcript paths and ACP session/list", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-051-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-051-cwd-"));
+  const state = await makeAgent("myflicker-051", { cwd, home });
+  const transcript = join(state.directory, "legacy-session-7.jsonl");
+  await writeFile(transcript, "{}\n");
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    const started = await state.adapter.start(transcript, state.host);
+    assert.equal(started.hasHistory, true, "0.5.1 still resumes by absolute transcript");
+    const load = (await records(state.capture)).find((entry) => entry.method === "session/load");
+    assert.equal(load.params.sessionId, transcript, "0.5.1 session/load keeps the absolute transcript path");
+    assert.deepEqual(state.events.findLast((event) => event.type === "session")?.file, transcript);
+
+    const listed = await state.adapter.sessions.list("cwd");
+    assert.equal(listed[0].name, "ACP chat");
+    assert.equal((await records(state.capture)).some((entry) => entry.method === "session/list"), true);
+  });
+});
+
+test("local modelContextWindows honors TAKUMI_CONFIG_HOME before the home config", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-takumi-home-"));
+  const takumi = await mkdtemp(join(tmpdir(), "herdr-myflicker-takumi-config-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-takumi-cwd-"));
+  await mkdir(join(home, ".myflicker"), { recursive: true });
+  await writeFile(join(home, ".myflicker", "config.json"), JSON.stringify({ modelContextWindows: { "model-a": 777_000 } }));
+  await writeFile(join(takumi, "config.json"), JSON.stringify({ modelContextWindows: { "model-a": 888_000 } }));
+  const state = await makeAgent("legacy-context-fallback", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(takumi, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    process.env.TAKUMI_CONFIG_HOME = takumi;
+    try {
+      await state.adapter.start(null, state.host);
+      assert.equal(state.adapter.modelInfo().contextWindow, 888_000, "TAKUMI_CONFIG_HOME wins over ~/.myflicker");
+    } finally {
+      delete process.env.TAKUMI_CONFIG_HOME;
+    }
+    await state.adapter.newSession();
+    assert.equal(state.adapter.contextWindow, 777_000, "without TAKUMI_CONFIG_HOME the home config is used");
+  });
+});
+
+test("the real Chat host holds MyFlicker 2.x contextWindow and lists local sessions through its catalog", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-host-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-host-cwd-"));
+  const projectDir = join(home, ".myflicker", "projects", myflickerProjectSlug(cwd));
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(join(projectDir, "host-session.jsonl"), [
+    JSON.stringify({ type: "message", role: "user", text: "Host seam question", cwd }),
+    JSON.stringify({ type: "custom-title", meta: { generatedTitle: "Host seam chat" } }),
+  ].join("\n"));
+
+  const state = await makeAgent("myflicker-2", { cwd, home });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    const chatState = { model: null, usage: null };
+    const chat = {
+      adapter: state.adapter,
+      state: chatState,
+      statsBusy: false,
+      statsAgain: false,
+      set(patch) { Object.assign(chatState, patch); },
+      refreshStats: hostWorld.Chat.prototype.refreshStats,
+    };
+    state.host.emit = (event) => {
+      state.events.push(event);
+      if (event.type === "model" || event.type === "usage_update") hostWorld.Chat.prototype.onEvent.call(chat, event);
+    };
+
+    await state.adapter.start(null, state.host);
+    assert.equal(chatState.model?.contextWindow, 1_000_000, "Chat holds the initial contextWindow immediately");
+
+    chat.refreshStats();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(JSON.parse(JSON.stringify(chatState.usage)), {
+      contextTokens: null,
+      contextWindow: 1_000_000,
+      percent: null,
+      cost: null,
+    });
+
+    await state.adapter.setModel("myflicker", "model-b");
+    assert.equal(chatState.model?.contextWindow, 400_000, "Chat follows a model switch");
+    chat.refreshStats();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(chatState.usage?.contextWindow, 400_000, "usage refreshes with the new window");
+
+    const catalog = new hostWorld.SessionCatalog(state.adapter.sessions, cwd, () => cwd);
+    const listed = await hostWorld.Chat.prototype.sessions.call({ catalog }, { scope: "cwd" });
+    assert.equal(listed.sessions.length, 1);
+    assert.equal(listed.sessions[0].name, "Host seam chat");
+    assert.equal(listed.sessions[0].here, true);
   });
 });

@@ -21,6 +21,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 
 const DRIVER = "myflicker-jsonl";
 const SUMMARY_BYTE_CAP = 512 * 1024;
@@ -78,21 +79,46 @@ function rememberModelMeta(adapter, models) {
   }
 }
 
-let historyPathsPromise = null;
-function historyPathsModule() {
-  historyPathsPromise ??= (async () => {
-    const candidates = [
-      new URL("../../providers/history-paths.mjs", import.meta.url),
-      new URL("../../../quartz/providers/history-paths.mjs", import.meta.url),
-    ];
-    for (const candidate of candidates) {
-      try {
-        if (statSync(candidate).isFile()) return import(candidate.href);
-      } catch {}
-    }
-    throw new Error("cannot resolve the shared history-paths module");
-  })();
-  return historyPathsPromise;
+function defaultAppHome(env = process.env) {
+  return env.HERDR_APP_HOME || join(homedir(), ".config", "herdr-app");
+}
+
+function appHomeFromArgs(argv = process.argv.slice(2)) {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") break;
+    if (arg.startsWith("--app-home=")) return arg.slice("--app-home=".length);
+    if (arg === "--app-home" && typeof argv[index + 1] === "string" && argv[index + 1] !== "--") return argv[index + 1];
+  }
+  return undefined;
+}
+
+/** Where the shared history-path resolver lives: the source tree, else <appHome>/data/quartz/providers. */
+export function resolveHistoryPathsModuleUrl({ appHome, argv = process.argv.slice(2), env = process.env } = {}) {
+  const source = new URL("../../providers/history-paths.mjs", import.meta.url);
+  try {
+    if (statSync(source).isFile()) return source;
+  } catch {}
+  const root = appHome ?? appHomeFromArgs(argv) ?? defaultAppHome(env);
+  const installed = pathToFileURL(join(root, "data", "quartz", "providers", "history-paths.mjs"));
+  try {
+    if (statSync(installed).isFile()) return installed;
+  } catch {}
+  return null;
+}
+
+const historyPathsModules = new Map();
+
+export function historyPathsModule(options = {}) {
+  const url = resolveHistoryPathsModuleUrl(options);
+  if (!url) return Promise.reject(new Error("cannot resolve the shared history-paths module"));
+  const cached = historyPathsModules.get(url.href);
+  if (cached) return cached;
+  const loading = import(url.href).then((module) => {
+    historyPathsModules.set(url.href, module);
+    return module;
+  });
+  return loading;
 }
 
 function historyOptions(adapter) {
@@ -108,11 +134,17 @@ function historyOptions(adapter) {
   };
 }
 
+function myflickerConfigFile() {
+  const configHome = process.env.TAKUMI_CONFIG_HOME;
+  if (typeof configHome === "string" && configHome.trim()) return join(configHome, "config.json");
+  return join(homedir(), ".myflicker", "config.json");
+}
+
 function localModelContextWindow(modelId) {
   if (!modelId) return null;
   let config;
   try {
-    config = JSON.parse(readFileSync(join(homedir(), ".myflicker", "config.json"), "utf8"));
+    config = JSON.parse(readFileSync(myflickerConfigFile(), "utf8"));
   } catch {
     return null;
   }
@@ -253,8 +285,11 @@ export const myflickerAcpExtension = {
   initialize(adapter, initialized) {
     const state = stateFor(adapter);
     const capabilities = initialized?.agentCapabilities?.sessionCapabilities;
-    state.modern = Boolean(capabilities && typeof capabilities === "object");
-    state.listUnsupported = state.modern && !capabilities.list;
+    // 0.5.1 advertises list/fork/resume; 2.x drops `list` (returns -32601) and
+    // makes session/load take a session id instead of an absolute transcript.
+    const modern = Boolean(capabilities && typeof capabilities === "object" && !capabilities.list);
+    state.modern = modern;
+    state.listUnsupported = modern;
     state.modelMeta.clear();
   },
 

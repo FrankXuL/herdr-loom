@@ -16,3 +16,5 @@ Within a single Chat, `@agent` dispatches a background Delegation Run rather tha
 
 - The Primary Agent permanently owns the composer, footer controls (model, thinking, permission, usage), and default Enter/Stop behavior; newly created Delegated Sessions inherit their provider's defaults and can be tuned via the existing Peek dialog.
 - Background Delegation Runs do not block the parent Chat; each run appears chronologically as its own compact card at the bottom of the timeline, surfaces inline Allow/Deny controls when blocked on approval, and escalates full logs/complex prompts to Peek or a promoted Chat tab.
+
+> **Extension note**: [ADR-0004](0004-opt-in-autonomous-delegation-and-quote-chips.md) adds a strictly opt-in, client-gated exemption for Primary Agent-initiated Delegation Runs and outbound reference-resolved Quote Chips. This ADR remains `accepted` and governs the default baseline whenever a Chat's autonomous toggle is off, as well as the unconditional passive inbound boundary.

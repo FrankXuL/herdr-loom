@@ -334,7 +334,7 @@ export default class HerdrChat extends View {
         controller: this.delegation,
         store: this.store,
         io: autonomousIo(),
-        skillPath: `${stateDir()}/${AUTONOMOUS_SKILL_RELATIVE}`,
+        skillPath: `${home()}/${AUTONOMOUS_SKILL_RELATIVE}`,
         settings: async () => {
           try { return JSON.parse((await readTextFile(`${stateDir()}/settings.json`)) ?? "{}") ?? {}; } catch { return {}; }
         },
@@ -1659,7 +1659,14 @@ export default class HerdrChat extends View {
         const cur = this.store.state.model;
         const models = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
         const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
-          .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.name || m.id, detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`, current: cur && cur.provider === m.provider && cur.id === m.id, m }));
+          .map((m) => ({
+            value: `${m.provider}/${m.id}`,
+            label: m.name || m.id,
+            detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`,
+            ...(m.meta ? { meta: String(m.meta) } : {}),
+            current: cur && cur.provider === m.provider && cur.id === m.id,
+            m,
+          }));
         // One tab per provider, after All, so a model is picked from one account at a
         // time. In id order: the agent lists its models in no order the tabs can keep.
         const providers = [...new Set(models.map((m) => m.provider))].sort();
@@ -2621,11 +2628,11 @@ export default class HerdrChat extends View {
       if (on) {
         const result = await this.autonomous.enable();
         if (!result.ok) {
-          this.flash(`Autonomous delegation needs delegation rules at ${result.path}`, cx);
+          this.flash(result.message || "Could not enable autonomous delegation", cx);
           return;
         }
         this.runAutonomousWatch(cx);
-        this.flash("Autonomous delegation on · rules apply to later turns", cx);
+        this.flash("Autonomous delegation on · active for later turns", cx);
       } else {
         await this.autonomous.disable();
         this.flash("Autonomous delegation off", cx);

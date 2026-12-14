@@ -21,7 +21,7 @@ import {
 
 export const AUTONOMOUS_MAX_DEPTH = 1;
 export const AUTONOMOUS_DEFAULTS = { maxPerTurn: 2, maxConcurrent: 2, maxPerChat: 10 };
-export const AUTONOMOUS_SKILL_RELATIVE = "skills/agent-delegation/SKILL.md";
+export const AUTONOMOUS_SKILL_RELATIVE = ".agents/skills/agent-delegation/SKILL.md";
 export const GATE_FILE = "gate.json";
 export const ENVELOPE = {
   on: ["[[herdr:auto-delegate:on]]", "[[/herdr:auto-delegate:on]]"],
@@ -78,13 +78,14 @@ export function foldClientEnvelopes(text) {
   return typeof text === "string" && text.includes("[[herdr:auto-delegate:") ? stripClientEnvelopes(text) : text;
 }
 
-export function buildActivationEnvelope({ skill, providers = [], cli }) {
+export function buildActivationEnvelope({ skill = "", providers = [], cli }) {
   const installed = providers.length ? providers.join(", ") : "(none detected)";
-  return [
+  const guidance = String(skill ?? "").replace(/\s+$/, "");
+  const lines = [
     ENVELOPE.on[0],
     "Autonomous delegation is enabled for this Chat. It is an explicit opt-in exemption from the default manual-only delegation rule; the passive inbound boundary never changes.",
     "",
-    "Only dispatch a Delegation Run when the person's request matches the whitelist rules below. If nothing matches, stay silent and do not call the CLI. Never dispatch on your own initiative outside those rules.",
+    "Use your own judgement on whether, when, and which installed provider to delegate a background subtask to (for example, parallel independent work, a second opinion, or a provider better suited to a subtask). Handle straightforward requests directly without delegating unnecessarily.",
     "",
     `Local CLI (its absolute path is in $HERDR_CHAT_DELEGATE_CLI): ${cli}`,
     "- `\"$HERDR_CHAT_DELEGATE_CLI\" dispatch --provider <provider> --instruction \"<task>\" [--quote <ref> ...]` starts a fresh background Delegated Session and returns immediately.",
@@ -93,13 +94,18 @@ export function buildActivationEnvelope({ skill, providers = [], cli }) {
     "Manual `@agent` delegation, your Composer draft and Quote Chip tray are never touched by this bridge. Completed runs never return to you automatically.",
     "",
     `Installed providers: ${installed}`,
-    "",
-    "Whitelist rules (agent-delegation SKILL.md):",
-    "```markdown",
-    String(skill ?? "").replace(/\s+$/, ""),
-    "```",
-    ENVELOPE.on[1],
-  ].join("\n");
+  ];
+  if (guidance.trim()) {
+    lines.push(
+      "",
+      "Additional delegation guidance (SKILL.md):",
+      "```markdown",
+      guidance,
+      "```",
+    );
+  }
+  lines.push(ENVELOPE.on[1]);
+  return lines.join("\n");
 }
 
 export function buildRevocationEnvelope() {
@@ -286,20 +292,23 @@ export class AutonomousDelegation {
     };
   }
 
-  // Validate the managed policy skill, then turn on without restarting the
-  // primary host. The next user message carries the activation envelope.
+  async #readOptionalSkill() {
+    if (!this.skillPath) return "";
+    try {
+      const text = await this.io.read(this.skillPath);
+      return typeof text === "string" && text.trim() ? text : "";
+    } catch {
+      return "";
+    }
+  }
+
+  // Turn on without restarting the primary host. Built-in CLI instructions
+  // are always injected on the next user message; an optional global SKILL.md
+  // is appended as extra guidance if present.
   async enable() {
     if (this.enabled) return { ok: true, enabled: true };
     await this.ready;
-    let skill = null;
-    try {
-      skill = await this.io.read(this.skillPath);
-    } catch {
-      skill = null;
-    }
-    if (typeof skill !== "string" || !skill.trim()) {
-      return { ok: false, code: "skill_missing", path: this.skillPath, enabled: false };
-    }
+    const skill = await this.#readOptionalSkill();
     this.providers = await this.controller.providers().catch(() => this.providers);
     await this.#cliPath();
     await this.limits();
@@ -369,16 +378,14 @@ export class AutonomousDelegation {
 
   // The Primary Agent switched conversations (/new, /resume): budgets reset,
   // old warnings disappear, and an enabled Chat re-arms the activation envelope
-  // so the new conversation's Primary Agent receives the rules.
+  // so the new conversation's Primary Agent receives the capability prompt.
   async sessionChanged() {
     this.resetChatWindow();
     this.notices = [];
     if (this.enabled) {
-      const skill = await this.io.read(this.skillPath).catch(() => null);
-      if (typeof skill === "string" && skill.trim()) {
-        this.pendingActivation = { skill };
-        this.pendingRevocation = false;
-      }
+      const skill = await this.#readOptionalSkill();
+      this.pendingActivation = { skill };
+      this.pendingRevocation = false;
     }
     this.onChange();
   }

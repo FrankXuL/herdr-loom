@@ -188,15 +188,30 @@ test("CLI parsing accepts --flag=value and instructions that start with dashes",
   }
 });
 
-test("enabling refuses to turn on when the managed SKILL.md is missing or empty", async (t) => {
+test("enabling works without SKILL.md and appends optional global SKILL.md guidance when present", async (t) => {
   for (const skill of [null, "   \n"]) {
     const h = await createAutonomousFixture(t, { skill });
     const result = await h.auto.enable();
-    assert.equal(result.ok, false);
-    assert.equal(result.code, "skill_missing");
-    assert.equal(result.path, h.skillPath);
-    assert.equal(h.auto.isEnabled(), false);
+    assert.equal(result.ok, true);
+    assert.equal(h.auto.isEnabled(), true);
     const gate = JSON.parse(await readFile(path.join(h.dir, "gate.json"), "utf8"));
-    assert.equal(gate.enabled, false);
+    assert.equal(gate.enabled, true);
+
+    const envelope = h.auto.takeTurnEnvelope();
+    assert.match(envelope, /herdr-delegate/);
+    assert.match(envelope, /Installed providers: codex, claude/);
+    assert.doesNotMatch(envelope, /Additional delegation guidance/);
+
+    await h.auto.sessionChanged();
+    const rearmed = h.auto.takeTurnEnvelope();
+    assert.match(rearmed, /herdr-delegate/);
+    assert.doesNotMatch(rearmed, /Additional delegation guidance/);
   }
+
+  const withSkill = await createAutonomousFixture(t, { skill: "# Guidance\n\nPrefer codex for reviews.\n" });
+  const enabled = await withSkill.auto.enable();
+  assert.equal(enabled.ok, true);
+  const envelope = withSkill.auto.takeTurnEnvelope();
+  assert.match(envelope, /Additional delegation guidance \(SKILL\.md\):/);
+  assert.match(envelope, /Prefer codex for reviews\./);
 });

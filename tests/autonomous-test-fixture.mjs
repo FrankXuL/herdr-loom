@@ -88,7 +88,7 @@ export function startLoop(auto, t) {
 
 export async function createAutonomousFixture(t, {
   chatId = "c-auto",
-  skill = "# Rules\n\nDelegate independent test writing to codex.\n",
+  skill = null,
   settings = {},
   installedProviders = ["codex", "claude"],
   adapter = fakeAdapter(),
@@ -98,9 +98,11 @@ export async function createAutonomousFixture(t, {
   const root = await tempDir(t, "herdr-auto-");
   const stateDir = path.join(root, "herdr-chat");
   const dir = path.join(stateDir, "delegation-ipc", chatId);
-  const skillPath = path.join(stateDir, "skills", "agent-delegation", "SKILL.md");
-  await mkdir(path.dirname(skillPath), { recursive: true });
-  if (skill != null) await writeFile(skillPath, skill);
+  const skillPath = path.join(root, ".agents", "skills", "agent-delegation", "SKILL.md");
+  if (skill != null) {
+    await mkdir(path.dirname(skillPath), { recursive: true });
+    await writeFile(skillPath, skill);
+  }
   const sidecarDir = path.join(stateDir, "delegations");
   const persist = new DelegationSidecar({ chatId, dir: sidecarDir, io: realIo() });
   let auto = null;

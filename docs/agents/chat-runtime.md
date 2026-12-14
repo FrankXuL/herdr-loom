@@ -4,7 +4,7 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 
 ## Two-Root Directory Split
 
-- **User/app state root (`stateDir()` in `mods/chat/connection.js`)**: `<appHome>/data/herdr-chat/` (defaults to `~/.config/herdr-app/data/herdr-chat/`). Holds `settings.json`, `chats/<chatId>.json`, `delegations/` sidecars, `delegation-ipc/<chatId>/` mailboxes, and managed `skills/`.
+- **User/app state root (`stateDir()` in `mods/chat/connection.js`)**: `<appHome>/data/herdr-chat/` (defaults to `~/.config/herdr-app/data/herdr-chat/`). Holds `settings.json`, `chats/<chatId>.json`, `delegations/` sidecars, and `delegation-ipc/<chatId>/` mailboxes. Optional user delegation guidance lives at `~/.agents/skills/agent-delegation/SKILL.md` and is never required to enable `Auto`.
 - **Bundled runtime install root (`scripts/quartz_runtime.py`)**: `$XDG_DATA_HOME/herdr-chat/quartz/bin/` (for example `~/.local/share/herdr-chat/quartz/bin/`). Holds `herdr-chat-host` and `herdr-delegate` (`.mjs` on Windows).
 - `scripts/quartz_runtime.py` writes the installed paths into `<appHome>/mods/chat/config.json` (`host`, `delegate`, `node`, `hc`). Always read executable paths via `readConfig()` — never construct them under `stateDir()`.
 

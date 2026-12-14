@@ -186,12 +186,12 @@ test("toggleAutoDelegation crosses every await inside AsyncContext and never reu
   assert.equal(starts, 1);
   assert.match(flashes[0], /Autonomous delegation on/);
 
-  const missing = chatFixture({ autonomous: { ...autonomous, enable: async () => ({ ok: false, path: "/skills/agent-delegation/SKILL.md" }) } });
-  missing.flash = (text) => flashes.push(text);
-  missing.runAutonomousWatch = () => { starts += 1; };
-  missing.toggleAutoDelegation(true, syncCx);
+  const failed = chatFixture({ autonomous: { ...autonomous, enable: async () => ({ ok: false, message: "custom enable error" }) } });
+  failed.flash = (text) => flashes.push(text);
+  failed.runAutonomousWatch = () => { starts += 1; };
+  failed.toggleAutoDelegation(true, syncCx);
   await task;
-  assert.match(flashes.at(-1), /\/skills\/agent-delegation\/SKILL\.md/);
+  assert.equal(flashes.at(-1), "custom enable error");
   assert.equal(starts, 1, "a failed enable never starts the watch");
 });
 
@@ -322,5 +322,6 @@ test("activation and revocation envelopes are one-shot and their text uses the e
   assert.equal(h.auto.takeTurnEnvelope(), "");
   await h.auto.disable();
   assert.match(h.auto.takeTurnEnvelope(), /now disabled/);
-  assert.equal(stripClientEnvelopes(`${buildActivationEnvelope({ skill: "# Rules", providers: ["codex"], cli: "/bin/herdr-delegate" })}\n\nDo it`), "Do it");
+  assert.equal(stripClientEnvelopes(`${buildActivationEnvelope({ providers: ["codex"], cli: "/bin/herdr-delegate" })}\n\nDo it`), "Do it");
+  assert.equal(stripClientEnvelopes(`${buildActivationEnvelope({ skill: "# Guidance", providers: ["codex"], cli: "/bin/herdr-delegate" })}\n\nDo it`), "Do it");
 });

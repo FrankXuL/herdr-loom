@@ -65,6 +65,8 @@ class BundledChatRuntimeTests(unittest.TestCase):
             self.assertEqual(config["channel"], "quartz")
             self.assertEqual(config["build"], "test-build")
             self.assertEqual(config["host"], str(runtime_dir / "bin" / "herdr-chat-host"))
+            self.assertEqual(config["delegate"], str(runtime_dir / "bin" / "herdr-delegate"))
+            self.assertTrue(bool(stat.S_IMODE((runtime_dir / "bin" / os.path.basename(config["delegate"])).stat().st_mode) & 0o111))
             self.assertEqual(config["agy"], "agy")
             self.assertTrue((app_home / "mods" / "chat-menu" / "menu-base.js").is_file())
 

@@ -10,117 +10,11 @@ import { fileURLToPath } from "node:url";
 import { AutonomousDelegation } from "../mods/chat/autonomous-delegation.js";
 import { DelegationController } from "../mods/chat/delegation.js";
 import { DelegationSidecar, SIDECAR_VERSION } from "../mods/chat/sidecar.js";
+import { CLI, ROOT, cli, createAutonomousFixture, enable, manifest, realIo, startLoop } from "./autonomous-test-fixture.mjs";
 
-const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const CLI = path.join(ROOT, "runtime", "herdr-chat", "bin", "herdr-delegate.mjs");
-
-function realIo() {
-  return {
-    read: async (file) => {
-      try { return await readFile(file, "utf8"); } catch { return null; }
-    },
-    write: async (file, text) => {
-      await mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${randomUUID()}.tmp`;
-      await writeFile(tmp, text);
-      await rename(tmp, file);
-    },
-    list: async (dir) => {
-      try { return await readdir(dir); } catch { return []; }
-    },
-    unlink: async (file) => { await rm(file, { force: true }); },
-    mkdir: async (dir) => { await mkdir(dir, { recursive: true }); },
-  };
-}
-
-function tempDir(t, prefix) {
-  return mkdtemp(path.join(os.tmpdir(), prefix)).then((dir) => {
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    return dir;
-  });
-}
-
-function fakeAdapter() {
-  const channels = new Map();
-  const started = [];
-  return {
-    started,
-    channel: (id) => channels.get(id),
-    startHost: async ({ id, provider, label, onUpdate }) => {
-      started.push({ id, provider, label });
-      channels.set(id, onUpdate);
-      return {
-        address: `t-${id}`,
-        send: async () => ({ disposition: "started" }),
-        answer: async () => ({}),
-        stop: async () => ({}),
-        close() {},
-        shutdown: async () => {},
-      };
-    },
-  };
-}
-
-function cli(args, env) {
-  const started = Date.now();
-  return new Promise((resolve) => {
-    execFile(process.execPath, [CLI, ...args], { env: { ...process.env, ...env }, timeout: 20_000 }, (error, stdout, stderr) => {
-      let body = null;
-      try { body = JSON.parse(stdout.trim()); } catch {}
-      resolve({ code: error?.code ?? 0, body, stdout, stderr, ms: Date.now() - started });
-    });
-  });
-}
-
-function startLoop(auto, t) {
-  const loop = auto.run({
-    watchFolder: () => new Promise((resolve) => setTimeout(() => resolve([]), 20)),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  });
-  t.after(() => { auto.stop(); return loop.catch(() => {}); });
-  return loop;
-}
-
-async function harness(t, { skill = "# Rules\n\nDelegate independent test writing to codex.\n" } = {}) {
-  const root = await tempDir(t, "herdr-auto-");
-  const stateDir = path.join(root, "herdr-chat");
-  const dir = path.join(stateDir, "delegation-ipc", "c-auto");
-  const skillPath = path.join(stateDir, "skills", "agent-delegation", "SKILL.md");
-  await mkdir(path.dirname(skillPath), { recursive: true });
-  if (skill != null) await writeFile(skillPath, skill);
-  const sidecarDir = path.join(stateDir, "delegations");
-  const persist = new DelegationSidecar({ chatId: "c-auto", dir: sidecarDir, io: realIo() });
-  const adapter = fakeAdapter();
-  const controller = new DelegationController({
-    installedProviders: async () => ["codex", "claude"],
-    startHost: adapter.startHost,
-    now: () => 1_000,
-    persist,
-  });
-  await controller.setPrimarySession("/native/primary.jsonl");
-  const changes = [];
-  const notices = [];
-  const auto = new AutonomousDelegation({
-    chatId: "c-auto",
-    dir,
-    stateDir,
-    cli: CLI,
-    controller,
-    store: { items: [] },
-    io: realIo(),
-    skillPath,
-    settings: async () => ({}),
-    now: () => 2_000,
-    onChange: () => changes.push(true),
-    onNotice: (notice) => notices.push(notice),
-  });
-  await auto.ready;
-  const env = await auto.env();
-  return { root, stateDir, dir, skillPath, persist, adapter, controller, auto, env, changes, notices };
-}
 
 test("herdr-delegate fails fast locally while autonomous delegation is off and holds zero watches", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   let watches = 0;
   await h.auto.run({ watchFolder: () => { watches += 1; return Promise.resolve([]); } });
   assert.equal(watches, 0, "an off Chat never starts a folder watch");
@@ -132,7 +26,7 @@ test("herdr-delegate fails fast locally while autonomous delegation is off and h
 });
 
 test("depth-1: a process without the primary host environment cannot delegate", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   startLoop(h.auto, t);
   const missing = await cli(["dispatch", "--provider", "codex", "--instruction", "Write a test"], {
@@ -145,7 +39,7 @@ test("depth-1: a process without the primary host environment cannot delegate", 
 });
 
 test("a mismatched token is rejected without dispatching", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   startLoop(h.auto, t);
   const forged = await cli(["dispatch", "--provider", "codex", "--instruction", "Write a test"], { ...h.env, HERDR_CHAT_DELEGATE_TOKEN: "someone-else" });
@@ -155,7 +49,7 @@ test("a mismatched token is rejected without dispatching", async (t) => {
 });
 
 test("dispatch returns a synchronous non-blocking acceptance and starts a fresh provider-only Delegated Session", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   startLoop(h.auto, t);
   const accepted = await cli(["dispatch", "--provider", "codex", "--instruction", "Write the missing regression test"], h.env);
@@ -181,7 +75,7 @@ test("dispatch returns a synchronous non-blocking acceptance and starts a fresh 
 });
 
 test("sessionId and kind: session are hard-rejected before any run exists", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   startLoop(h.auto, t);
   const byId = await cli(["dispatch", "--provider", "codex", "--instruction", "Hi", "--session-id", "s-12345678"], h.env);
@@ -195,7 +89,7 @@ test("sessionId and kind: session are hard-rejected before any run exists", asyn
 });
 
 test("an unknown or uninstalled provider is hard-rejected before any run exists", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   startLoop(h.auto, t);
   const unknown = await cli(["dispatch", "--provider", "nope", "--instruction", "Hi"], h.env);
@@ -205,7 +99,7 @@ test("an unknown or uninstalled provider is hard-rejected before any run exists"
 });
 
 test("a mod reload adopts the live host's token while a fresh Chat still starts off", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   const gate = JSON.parse(await readFile(path.join(h.dir, "gate.json"), "utf8"));
   assert.equal(gate.enabled, true);
@@ -232,7 +126,7 @@ test("a mod reload adopts the live host's token while a fresh Chat still starts 
 });
 
 test("the poll fallback releases every pending folder watch", async (t) => {
-  const h = await harness(t);
+  const h = await createAutonomousFixture(t);
   await h.auto.enable();
   let cancelled = 0;
   const loop = h.auto.run({
@@ -249,9 +143,54 @@ test("the poll fallback releases every pending folder watch", async (t) => {
   assert.ok(cancelled >= 1, "a poll-fallback win cancels its watch instead of leaking it");
 });
 
+test("closing the Chat writes gate.json disabled and releases the watch", async (t) => {
+  const h = await createAutonomousFixture(t);
+  await enable(h, t);
+  await h.auto.shutdown();
+  const gate = JSON.parse(await readFile(path.join(h.dir, "gate.json"), "utf8"));
+  assert.equal(gate.enabled, false);
+  assert.equal(h.auto.isEnabled(), false);
+  const off = await cli(["dispatch", "--provider", "codex", "--instruction", "Late"], h.env);
+  assert.equal(off.body.error.code, "delegation_disabled", "a late CLI fails fast after shutdown");
+});
+
+test("autonomousIo retries a stale CAS write instead of swallowing it", async () => {
+  const main = await readFile(path.join(ROOT, "mods", "chat", "main.js"), "utf8");
+  const start = main.indexOf("function autonomousIo()");
+  const end = main.indexOf("\n}\n\n// A timeline item", start);
+  assert.ok(start >= 0 && end > start);
+  const makeIo = new Function("readTextFile", "writeTextFile", "fs",
+    `${main.slice(start, end)}\n}\nreturn autonomousIo;`);
+  let attempts = 0;
+  const writes = [];
+  const writeTextFile = async (path, text) => {
+    attempts += 1;
+    if (attempts <= 2) throw new Error("stale snapshot");
+    writes.push([path, text]);
+  };
+  const io = makeIo(async () => "old", writeTextFile, { mkdir: async () => {}, readdir: async () => [], unlink: async () => {} })();
+  await io.write("/x/gate.json", "new");
+  assert.equal(attempts, 3, "two CAS conflicts are retried, the third write lands");
+  assert.deepEqual(writes, [["/x/gate.json", "new"]]);
+});
+
+test("CLI parsing accepts --flag=value and instructions that start with dashes", async (t) => {
+  const h = await createAutonomousFixture(t, { settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
+  await enable(h, t);
+  for (const [args, expected] of [
+    [["dispatch", "--provider=codex", "--instruction=--edge case"], "--edge case"],
+    [["dispatch", "--provider", "codex", "--instruction", "---literal dashes"], "---literal dashes"],
+  ]) {
+    const result = await cli(args, h.env);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const run = h.controller.runs.at(-1);
+    assert.equal(run.text.replace(/\n\n--- Quote[\s\S]*$/, ""), expected);
+  }
+});
+
 test("enabling refuses to turn on when the managed SKILL.md is missing or empty", async (t) => {
   for (const skill of [null, "   \n"]) {
-    const h = await harness(t, { skill });
+    const h = await createAutonomousFixture(t, { skill });
     const result = await h.auto.enable();
     assert.equal(result.ok, false);
     assert.equal(result.code, "skill_missing");

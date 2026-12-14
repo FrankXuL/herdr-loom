@@ -612,7 +612,13 @@ export async function readConfig() {
       tui: list(a.tui),
     };
   };
-  return { host: cfg.host ?? null, node: cfg.node ?? null, hc: cfg.hc ?? null, version: cfg.version ?? null, build: cfg.build ?? null, installedAt: cfg.installedAt ?? null, agent };
+  const host = cfg.host ?? null;
+  // The install records the CLI explicitly; an older config.json falls back to
+  // the launcher beside the host, never to a guessed state-dir path.
+  const delegate = typeof cfg.delegate === "string" && cfg.delegate
+    ? cfg.delegate
+    : host ? host.replace(/herdr-chat-host(\.mjs)?$/, (_match, ext) => `herdr-delegate${ext ?? ""}`) : null;
+  return { host, delegate, node: cfg.node ?? null, hc: cfg.hc ?? null, version: cfg.version ?? null, build: cfg.build ?? null, installedAt: cfg.installedAt ?? null, agent };
 }
 
 export async function readRegistry(chat) {

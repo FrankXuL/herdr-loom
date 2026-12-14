@@ -608,6 +608,7 @@ def _prepare_chat_mods(
 
     config = {
         "host": str(runtime / "bin" / ("herdr-chat-host.mjs" if os.name == "nt" else "herdr-chat-host")),
+        "delegate": str(runtime / "bin" / ("herdr-delegate.mjs" if os.name == "nt" else "herdr-delegate")),
         "node": node,
         "hc": hc,
         "version": CHAT_VERSION,

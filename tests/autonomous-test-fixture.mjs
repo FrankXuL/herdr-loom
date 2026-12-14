@@ -1,4 +1,4 @@
-// Shared real-seam harness for the opt-in autonomous delegation tests: a real
+// Shared real-seam fixture for the opt-in autonomous delegation tests: a real
 // temporary IPC mailbox, the real Node CLI, the real DelegationController and
 // DelegationSidecar, and a fake host adapter that reports what it is told.
 import { execFile } from "node:child_process";
@@ -86,13 +86,14 @@ export function startLoop(auto, t) {
   return loop;
 }
 
-export async function harness(t, {
+export async function createAutonomousFixture(t, {
   chatId = "c-auto",
   skill = "# Rules\n\nDelegate independent test writing to codex.\n",
   settings = {},
   installedProviders = ["codex", "claude"],
   adapter = fakeAdapter(),
   store = { items: [] },
+  cli: cliOption = CLI,
 } = {}) {
   const root = await tempDir(t, "herdr-auto-");
   const stateDir = path.join(root, "herdr-chat");
@@ -117,7 +118,7 @@ export async function harness(t, {
     chatId,
     dir,
     stateDir,
-    cli: CLI,
+    cli: cliOption,
     controller,
     store,
     io: realIo(),

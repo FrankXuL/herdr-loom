@@ -58,12 +58,18 @@ function parseDispatch(argv) {
   const payload = { quotes: [] };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    // Only a missing token is an error: an instruction may itself start with
+    // `--` or `---`, and `--flag=value` carries its value inline.
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const name = eq > 2 ? arg.slice(0, eq) : arg;
+    const inline = eq > 2 ? arg.slice(eq + 1) : null;
     const value = () => {
+      if (inline != null) return inline;
       const next = argv[++i];
-      if (next == null || next.startsWith("--")) throw new Error(`${arg} needs a value`);
+      if (next == null) throw new Error(`${name} needs a value`);
       return next;
     };
-    switch (arg) {
+    switch (name) {
       case "--provider": payload.provider = value(); break;
       case "--instruction": payload.instruction = value(); break;
       case "--quote": payload.quotes.push(value()); break;
@@ -73,7 +79,7 @@ function parseDispatch(argv) {
       case "--timeout": payload.timeout = Number(value()); break;
       case "--help": payload.help = true; break;
       default:
-        if (arg.startsWith("--")) throw new Error(`Unknown option: ${arg}`);
+        if (name.startsWith("--")) throw new Error(`Unknown option: ${name}`);
         payload.instruction = payload.instruction ? `${payload.instruction} ${arg}` : arg;
     }
   }

@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { PREVIEW_MAX } from "../mods/chat/autonomous-delegation.js";
-import { cli, complete, enable, harness, ROOT } from "./autonomous-harness.mjs";
+import { cli, complete, enable, createAutonomousFixture, ROOT } from "./autonomous-test-fixture.mjs";
 
 function storeWith() {
   return {
@@ -17,7 +17,7 @@ function storeWith() {
 }
 
 test("list-quotes fails fast while off and for a forged token", async (t) => {
-  const h = await harness(t, { store: storeWith() });
+  const h = await createAutonomousFixture(t, { store: storeWith() });
   const off = await cli(["list-quotes"], h.env);
   assert.equal(off.code, 3);
   assert.equal(off.body.error.code, "delegation_disabled");
@@ -28,7 +28,7 @@ test("list-quotes fails fast while off and for a forged token", async (t) => {
 });
 
 test("list-quotes returns bounded metadata only, burns zero budget, and never creates a run", async (t) => {
-  const h = await harness(t, { store: storeWith() });
+  const h = await createAutonomousFixture(t, { store: storeWith() });
   await enable(h, t);
   const first = await h.auto.dispatch({ provider: "codex", instruction: "Do the work" });
   complete(h, h.controller.runs[0], "Delegation result ".repeat(20));
@@ -53,7 +53,7 @@ test("list-quotes returns bounded metadata only, burns zero budget, and never cr
 });
 
 test("last_reply resolves the newest finalized reply and travels as a real Quote Chip block", async (t) => {
-  const h = await harness(t, { store: storeWith() });
+  const h = await createAutonomousFixture(t, { store: storeWith() });
   await enable(h, t);
   const result = await cli(["dispatch", "--provider", "codex", "--instruction", "Write tests", "--quote", "last_reply"], h.env);
   assert.equal(result.code, 0, result.stdout + result.stderr);
@@ -65,7 +65,7 @@ test("last_reply resolves the newest finalized reply and travels as a real Quote
 });
 
 test("reply:<itemId> resolves a finalized reply and one unknown reference fails the whole dispatch closed with zero quota", async (t) => {
-  const h = await harness(t, { store: storeWith() });
+  const h = await createAutonomousFixture(t, { store: storeWith() });
   await enable(h, t);
   const byId = await cli(["dispatch", "--provider", "codex", "--instruction", "Use it", "--quote", "reply:a1"], h.env);
   assert.equal(byId.code, 0);
@@ -83,7 +83,7 @@ test("reply:<itemId> resolves a finalized reply and one unknown reference fails 
 });
 
 test("last_run and run:<runId> require a terminal run with output; a running run fails closed", async (t) => {
-  const h = await harness(t, { store: storeWith(), settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
+  const h = await createAutonomousFixture(t, { store: storeWith(), settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
   await enable(h, t);
   const completed = await h.auto.dispatch({ provider: "codex", instruction: "First" });
   complete(h, h.controller.runs[0], "First result body");
@@ -104,7 +104,7 @@ test("last_run and run:<runId> require a terminal run with output; a running run
 });
 
 test("Turn-1 has no last_reply, and inline agent-authored { label, text } payloads are rejected", async (t) => {
-  const h = await harness(t, { store: { items: [] } });
+  const h = await createAutonomousFixture(t, { store: { items: [] } });
   await enable(h, t);
   const empty = await cli(["dispatch", "--provider", "codex", "--instruction", "Start", "--quote", "last_reply"], h.env);
   assert.equal(empty.code, 2);
@@ -116,7 +116,7 @@ test("Turn-1 has no last_reply, and inline agent-authored { label, text } payloa
 });
 
 test("a user-stopped run is terminal but never quotable", async (t) => {
-  const h = await harness(t, { store: storeWith(), settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
+  const h = await createAutonomousFixture(t, { store: storeWith(), settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
   await enable(h, t);
   const stopped = await h.auto.dispatch({ provider: "codex", instruction: "Stop me" });
   await h.controller.stop(stopped.runId);

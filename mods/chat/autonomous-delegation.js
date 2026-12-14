@@ -65,7 +65,12 @@ function escapeRegExp(text) {
 export function stripClientEnvelopes(text) {
   const source = String(text ?? "");
   if (!source.includes("[[herdr:auto-delegate:")) return source;
-  return source.replace(envelopePattern("on"), "").replace(envelopePattern("off"), "").replace(/\n{3,}/g, "\n\n").trimStart();
+  return source
+    .replace(envelopePattern("on"), "")
+    .replace(envelopePattern("off"), "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimStart()
+    .trimEnd();
 }
 
 // The render-path form: leave ordinary strings untouched, fold only envelopes.
@@ -81,9 +86,9 @@ export function buildActivationEnvelope({ skill, providers = [], cli }) {
     "",
     "Only dispatch a Delegation Run when the person's request matches the whitelist rules below. If nothing matches, stay silent and do not call the CLI. Never dispatch on your own initiative outside those rules.",
     "",
-    `Local CLI: ${cli}`,
-    "- `herdr-delegate dispatch --provider <provider> --instruction \"<task>\" [--quote <ref> ...]` starts a fresh background Delegated Session and returns immediately.",
-    "- `herdr-delegate list-quotes` returns recent quotable references (bounded metadata, no full bodies).",
+    `Local CLI (its absolute path is in $HERDR_CHAT_DELEGATE_CLI): ${cli}`,
+    "- `\"$HERDR_CHAT_DELEGATE_CLI\" dispatch --provider <provider> --instruction \"<task>\" [--quote <ref> ...]` starts a fresh background Delegated Session and returns immediately.",
+    "- `\"$HERDR_CHAT_DELEGATE_CLI\" list-quotes` returns recent quotable references (bounded metadata, no full bodies).",
     "Quote references: `last_reply`, `last_run`, `reply:<itemId>`, `run:<runId>`. A request with any unresolved reference launches nothing.",
     "Manual `@agent` delegation, your Composer draft and Quote Chip tray are never touched by this bridge. Completed runs never return to you automatically.",
     "",
@@ -153,6 +158,7 @@ export class AutonomousDelegation {
     now = Date.now,
     onChange = () => {},
     onNotice = () => {},
+    log = () => {},
   }) {
     this.chatId = chatId;
     this.dir = dir;
@@ -170,6 +176,7 @@ export class AutonomousDelegation {
     this.now = now;
     this.onChange = onChange;
     this.onNotice = onNotice;
+    this.log = log;
 
     this.enabled = false;
     this.pendingActivation = null;
@@ -212,9 +219,20 @@ export class AutonomousDelegation {
 
   async #writeGate(enabled) {
     const text = JSON.stringify({ v: 1, chatId: this.chatId, token: this.token, enabled, updatedAt: this.now() }) + "\n";
-    try {
-      await this.io.write(this.gatePath, text);
-    } catch {}
+    // One serial chain for gate.json: enable/disable/startup never interleave.
+    this.gateWrite = (this.gateWrite ?? Promise.resolve()).catch(() => {}).then(async () => {
+      try {
+        await this.io.write(this.gatePath, text);
+      } catch (error) {
+        this.log(`autonomous delegation: could not write gate.json: ${errorText(error)}`);
+      }
+    });
+    await this.gateWrite;
+  }
+
+  async #cliPath() {
+    if (typeof this.cli === "function") this.cli = await this.cli();
+    return typeof this.cli === "string" ? this.cli : "";
   }
 
   async #clearStaleRequests() {
@@ -226,7 +244,8 @@ export class AutonomousDelegation {
 
   async env() {
     await this.ready;
-    return delegationEnv({ chatId: this.chatId, token: this.token, cli: this.cli, stateDir: this.stateDir });
+    const cli = await this.#cliPath();
+    return delegationEnv({ chatId: this.chatId, token: this.token, cli, stateDir: this.stateDir });
   }
 
   isEnabled() {
@@ -282,6 +301,7 @@ export class AutonomousDelegation {
       return { ok: false, code: "skill_missing", path: this.skillPath, enabled: false };
     }
     this.providers = await this.controller.providers().catch(() => this.providers);
+    await this.#cliPath();
     await this.limits();
     this.enabled = true;
     this.pendingActivation = { skill };
@@ -332,6 +352,59 @@ export class AutonomousDelegation {
       return buildRevocationEnvelope();
     }
     return "";
+  }
+
+  // A failed send must not swallow the one-shot directive: the send path
+  // snapshots, consumes, and restores on a NotTaken rejection.
+  checkpointEnvelope() {
+    return { activation: this.pendingActivation, revocation: this.pendingRevocation, turnCount: this.turnCount };
+  }
+
+  restoreEnvelope(snapshot) {
+    if (!snapshot) return;
+    this.pendingActivation = snapshot.activation;
+    this.pendingRevocation = snapshot.revocation;
+    this.turnCount = snapshot.turnCount;
+  }
+
+  // The Primary Agent switched conversations (/new, /resume): budgets reset,
+  // old warnings disappear, and an enabled Chat re-arms the activation envelope
+  // so the new conversation's Primary Agent receives the rules.
+  async sessionChanged() {
+    this.resetChatWindow();
+    this.notices = [];
+    if (this.enabled) {
+      const skill = await this.io.read(this.skillPath).catch(() => null);
+      if (typeof skill === "string" && skill.trim()) {
+        this.pendingActivation = { skill };
+        this.pendingRevocation = false;
+      }
+    }
+    this.onChange();
+  }
+
+  // DelegationController.setPrimarySession() retires the leaving scope and
+  // replaces controller.runs: admitted runs that no longer exist there can
+  // never reach a terminal transition, so release their concurrent slots.
+  reapRuns(runs = this.controller?.runs ?? []) {
+    if (!this.admitted.size) return;
+    const live = new Set(runs.map((run) => run.id));
+    let changed = false;
+    for (const [runId, info] of this.admitted) {
+      if (info.settled || live.has(runId)) continue;
+      info.settled = true;
+      this.active = Math.max(0, this.active - 1);
+      changed = true;
+    }
+    if (changed) this.onChange();
+  }
+
+  // Closing the Chat: stop watching and write gate.json disabled so a late CLI
+  // fails in milliseconds instead of hanging on its response timeout.
+  async shutdown() {
+    this.stop();
+    if (this.enabled) await this.disable({ reason: "shutdown" });
+    else await this.#writeGate(false);
   }
 
   timelineNotices() {
@@ -493,25 +566,29 @@ export class AutonomousDelegation {
     this.active += 1;
     const text = composeOutgoingMessage(instruction, chips);
     const anchorItemId = this.latestAnchor();
+    const before = this.controller.runs.length;
     let pending;
+    const rollback = () => {
+      this.turnCount -= 1;
+      this.chatCount -= 1;
+      this.active -= 1;
+    };
     try {
       pending = this.controller.dispatch({ provider, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) });
     } catch (error) {
-      this.turnCount -= 1;
-      this.chatCount -= 1;
-      this.active -= 1;
+      rollback();
       throw error;
     }
-    const run = this.controller.runs[this.controller.runs.length - 1];
-    if (!run || run.provider !== provider) {
-      this.turnCount -= 1;
-      this.chatCount -= 1;
-      this.active -= 1;
+    // A closed controller can reject asynchronously before appending a run: only
+    // a run appended at exactly `before` is this call's own new Delegation Run.
+    Promise.resolve(pending).catch((error) => this.#notice(`Autonomous Delegation Run failed to start: ${errorText(error)}`, "error"));
+    const run = this.controller.runs[before];
+    if (this.controller.runs.length !== before + 1 || !run || run.provider !== provider) {
+      rollback();
       throw new DelegationError("failed", "The Delegation Run could not be created");
     }
     this.admitted.set(run.id, { settled: false });
     // Background work: never await cold host startup or run completion here.
-    Promise.resolve(pending).catch((error) => this.#notice(`Autonomous Delegation Run ${run.label} failed to start: ${errorText(error)}`, "error"));
     return { runId: run.id, provider, label: run.label, status: "starting" };
   }
 

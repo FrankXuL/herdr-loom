@@ -1,110 +1,326 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import path from "node:path";
 import test from "node:test";
 
 import {
   ENVELOPE,
   buildActivationEnvelope,
   buildRevocationEnvelope,
+  delegationEnv,
   stripClientEnvelopes,
 } from "../mods/chat/autonomous-delegation.js";
-import { enable, harness, ROOT } from "./autonomous-harness.mjs";
+import { QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage } from "../mods/chat/delegation.js";
+import { createAutonomousFixture, enable, ROOT } from "./autonomous-test-fixture.mjs";
 
-const source = async (file) => readFile(path.join(ROOT, "mods", "chat", file), "utf8");
+const source = (file) => readFile(new URL(`mods/chat/${file}`, `file://${ROOT}/`), "utf8");
+const chromeSource = await source("chrome.js");
+const mainSource = await source("main.js");
 
-test("the activation envelope carries the skill, the CLI contract and installed providers; it folds to nothing on the timeline", () => {
-  const envelope = buildActivationEnvelope({
-    skill: "# Delegation rules\n\nUse codex for independent test writing.",
-    providers: ["codex", "claude"],
-    cli: "/app/data/herdr-chat/quartz/bin/herdr-delegate",
+function block(text, startMarker, endMarker) {
+  const start = text.indexOf(startMarker);
+  assert.ok(start >= 0, `expected source marker: ${startMarker}`);
+  const end = text.indexOf(endMarker, start + startMarker.length);
+  assert.ok(end > start, `expected source marker after ${startMarker}: ${endMarker}`);
+  return text.slice(start, end);
+}
+
+function boundMethod(text, signature, bindings) {
+  const start = text.indexOf(signature);
+  assert.ok(start >= 0, `expected method: ${signature}`);
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let end = -1;
+  for (let i = text.indexOf("{", start); i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > 0, `could not find the end of ${signature}`);
+  const name = /(?:async\s+)?([\w$]+)\s*\(/.exec(signature)?.[1];
+  return new Function(...Object.keys(bindings), `return ({ ${text.slice(start, end)} }).${name};`)(...Object.values(bindings));
+}
+
+class FakeElement {
+  constructor(kind = "element") { this.kind = kind; this.nodes = []; }
+  id(value) { this.idValue = value; return this; }
+  h(value) { this.height = value; return this; }
+  px(value) { this.paddingX = value; return this; }
+  gap(value) { this.gapValue = value; return this; }
+  items_center() { return this; }
+  rounded(value) { this.radius = value; return this; }
+  text_size(value) { this.textSize = value; return this; }
+  text_color(value) { this.color = value; return this; }
+  flex_none() { return this; }
+  flex_1() { return this; }
+  min_w(value) { this.minWidth = value; return this; }
+  max_w(value) { this.maxWidth = value; return this; }
+  truncate() { return this; }
+  overflow_hidden() { return this; }
+  cursor_pointer() { return this; }
+  hover(handler) { this.hoverHandler = handler; return this; }
+  on_click(handler) { this.clickHandler = handler; return this; }
+  tooltip(value) { this.tooltipText = value; return this; }
+  bg(value) { this.background = value; return this; }
+  child(value) { this.nodes.push(value); return this; }
+  children(values) { this.nodes.push(...values); return this; }
+  when(condition, render) { return condition ? render(this) : this; }
+}
+
+function footerFixture() {
+  const statusWidth = block(chromeSource, "const STATUS_MAX = 28;", "function ring(");
+  const chipHelpers = block(chromeSource, "function chipEl(", "function surface(");
+  const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
+    .replaceAll("export function", "function");
+  const makeElement = (kind) => () => new FakeElement(kind);
+  const icon = (name, size) => Object.assign(new FakeElement("icon"), { iconName: name, iconSize: size });
+  const providerIcon = (providerId, size) => Object.assign(new FakeElement("provider"), { providerId, size });
+  return new Function(
+    "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money",
+    "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "statusesPopover",
+    `${statusWidth}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
+  )(
+    makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
+      new: () => Object.assign(new FakeElement("popover"), {
+        anchor() { return this; }, open() { return this; }, on_open_change() { return this; }, trigger() { return this; }, content() { return this; },
+      }),
+    }, "chat",
+    () => "alpha", () => "", icon, () => "", providerIcon, () => "", () => "", () => ({}),
+    (text) => text, () => ({}), () => [], () => new FakeElement("statuses"),
+  );
+}
+
+function textIn(node) {
+  if (typeof node === "string") return node;
+  return node?.nodes?.map(textIn).join("") ?? "";
+}
+
+function chatFixture({ commands = [], autonomous = null, capabilities = null } = {}) {
+  const chatClass = block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump")
+    .replace("export default", "");
+  const Chat = new Function("View", "Picker", `${chatClass}\n}\nreturn HerdrChat;`)(class View {}, class Picker {});
+  const chat = new Chat();
+  chat.store = { state: { commands, capabilities, sessionFile: null } };
+  chat.autonomous = autonomous;
+  chat.composer = { value: "", chips: [], quotes: [], delegationTarget() { return null; }, message() { return this.value; }, clear() { this.value = ""; }, focus() {} };
+  chat.timeline = { toBottom() {} };
+  chat.debug = { mark() {} };
+  return chat;
+}
+
+const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", accent: "accent", border: "border", popover: "popover", raised: "raised", surface: "surface", background: "bg" };
+
+test("the footer chip really renders for a top-level Chat and disappears on Peek or a promoted tab", () => {
+  const { footerControls } = footerFixture();
+  const makeView = (auto) => ({
+    store: { state: { model: { name: "Codex" }, capabilities: { providerRuntime: { options: [{ id: "acp" }, { id: "api" }], current: "acp" }, contextWindow: { options: [{ size: 200_000 }, { size: 1_000_000 }], current: 200_000 } } } },
+    providerId: () => "codex",
+    providerName: () => "Codex",
+    autoDelegateInfo: () => auto,
+    control() {},
+    visibleStatuses: () => [],
+    hiddenStatuses: () => [],
   });
-  assert.ok(envelope.startsWith(ENVELOPE.on[0]));
-  assert.ok(envelope.endsWith(ENVELOPE.on[1]));
-  assert.match(envelope, /Use codex for independent test writing\./);
-  assert.match(envelope, /herdr-delegate dispatch/);
-  assert.match(envelope, /herdr-delegate list-quotes/);
-  assert.match(envelope, /Installed providers: codex, claude/);
-  assert.match(envelope, /never touch|never return|never changes/i);
 
-  const sent = `${envelope}\n\nWrite the missing test`;
-  assert.equal(stripClientEnvelopes(sent), "Write the missing test", "only the person's words remain visible");
+  for (const width of [600, 400, 250, 180]) {
+    const view = makeView({ enabled: true, remaining: 7, max: 10 });
+    const rendered = footerControls(view, theme, { width });
+    const chip = rendered.nodes.find((node) => node?.idValue === "chip-auto-delegate");
+    assert.ok(chip, `the top-level Chat shows its chip at ${width}px`);
+    assert.match(chip.tooltipText, /Autonomous delegation on/);
+    assert.match(chip.tooltipText, /7\/10 runs left in this Chat/);
+    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-runtime"), "MyFlicker runtime chip survives");
+    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-context"), "the context chip survives");
+    assert.equal(textIn(chip).includes("Auto 7"), width >= 250, "tiny tiers collapse to an icon");
+  }
+
+  const peek = makeView(null);
+  const peekRendered = footerControls(peek, theme, { width: 600 });
+  assert.equal(peekRendered.nodes.some((node) => node?.idValue === "chip-auto-delegate"), false, "Peek and promoted tabs never render the chip");
 });
 
-test("the revocation envelope folds cleanly and is brief", () => {
-  const envelope = buildRevocationEnvelope();
-  assert.ok(envelope.startsWith(ENVELOPE.off[0]));
-  assert.ok(envelope.endsWith(ENVELOPE.off[1]));
-  assert.match(envelope, /Do not invoke `herdr-delegate`/);
-  assert.equal(stripClientEnvelopes(`${envelope}\n\nSteer the plan`), "Steer the plan");
+test("clientCommand and commandList keep /auto-delegate beside /context-window and /runtime", () => {
+  const toggles = [];
+  const autonomous = { isEnabled: () => false, enable: async () => ({ ok: true }), disable: async () => ({ ok: true }) };
+  const chat = chatFixture({ autonomous, commands: [{ name: "new", source: "builtin", handler: "host" }] });
+  chat.store.state.capabilities = { providerRuntime: { options: [{ id: "a" }, { id: "b" }] }, contextWindow: { options: [{ size: 1 }, { size: 2 }] } };
+  chat.toggleAutoDelegation = (on) => toggles.push(on);
+  chat.flash = () => {};
+  chat.clientCommand("auto-delegate", "on", { spawn() {}, notify() {} });
+  chat.clientCommand("auto-delegate", "off", { spawn() {}, notify() {} });
+  chat.clientCommand("auto-delegate", "", { spawn() {}, notify() {} });
+  chat.clientCommand("auto-delegate", "maybe", { spawn() {}, notify() {} });
+  assert.deepEqual(toggles, [true, false, true], "bare /auto-delegate toggles the current state");
+
+  const names = chat.commandList().map((command) => command.name);
+  for (const name of ["new", "context-window", "runtime", "auto-delegate"]) assert.ok(names.includes(name), `${name} is offered`);
 });
 
-test("activation and revocation are one-shot; re-enabling cancels a queued revocation", async (t) => {
-  const h = await harness(t);
+test("toggleAutoDelegation crosses every await inside AsyncContext and never reuses the stale sync Context", async () => {
+  const flashes = [];
+  let starts = 0;
+  let task = null;
+  const autonomous = {
+    enable: async () => { await Promise.resolve(); return { ok: true }; },
+    disable: async () => { await Promise.resolve(); return { ok: true }; },
+    isEnabled: () => false,
+    run: async () => {},
+  };
+  const chat = chatFixture({ autonomous });
+  chat.flash = (text) => flashes.push(text);
+  chat.runAutonomousWatch = () => { starts += 1; };
+  const stale = () => { throw new Error("stale sync Context used after await"); };
+  const syncCx = {
+    spawn(fn) { task = fn({ notify() {}, sleep: async () => {}, timer: {} }); },
+    notify: stale, sleep: stale, write_to_clipboard: stale, timer: {},
+  };
+  chat.toggleAutoDelegation(true, syncCx);
+  await task;
+  assert.equal(starts, 1);
+  assert.match(flashes[0], /Autonomous delegation on/);
+
+  const missing = chatFixture({ autonomous: { ...autonomous, enable: async () => ({ ok: false, path: "/skills/agent-delegation/SKILL.md" }) } });
+  missing.flash = (text) => flashes.push(text);
+  missing.runAutonomousWatch = () => { starts += 1; };
+  missing.toggleAutoDelegation(true, syncCx);
+  await task;
+  assert.match(flashes.at(-1), /\/skills\/agent-delegation\/SKILL\.md/);
+  assert.equal(starts, 1, "a failed enable never starts the watch");
+});
+
+test("runAutonomousWatch uses only the AsyncContext after spawning", async () => {
+  let task = null;
+  const autonomous = { run: async () => { await Promise.resolve(); } };
+  const chat = chatFixture({ autonomous });
+  const stale = () => { throw new Error("stale sync Context used after await"); };
+  chat.runAutonomousWatch({ spawn(fn) { task = fn({ sleep: async () => {} }); }, sleep: stale, notify: stale });
+  await task;
+});
+
+function envelopeStub() {
+  const calls = [];
+  return {
+    calls,
+    syncRuns() {},
+    checkpointEnvelope() { calls.push("checkpoint"); return { activation: { skill: "rules" }, revocation: false, turnCount: 1 }; },
+    takeTurnEnvelope() { calls.push("take"); return `${ENVELOPE.on[0]}\nRULES\n${ENVELOPE.on[1]}`; },
+    restoreEnvelope(snapshot) { calls.push("restore"); this.restored = snapshot; },
+  };
+}
+
+function sendFixture({ commands = [], autonomous, reject }) {
+  const NotTaken = class NotTaken extends Error {};
+  const send = boundMethod(mainSource, "  send(cx, mode = \"auto\") {", {
+    NotTaken,
+    message: (error) => error?.message ?? String(error),
+    composeOutgoingMessage,
+  });
+  const sent = [];
+  let tasks = [];
+  const chat = chatFixture({ autonomous, commands });
+  chat.commandList = () => commands;
+  chat.flash = () => {};
+  chat.toComposer = () => {};
+  chat.req = async (op, args) => {
+    if (reject) throw new NotTaken("not taken");
+    sent.push([op, args]);
+  };
+  const cx = { spawn(fn) { tasks.push(fn({ notify() {} })); }, notify() {} };
+  return { chat, sent, run: async (value) => {
+    chat.composer.value = value;
+    send.call(chat, cx);
+    await Promise.all(tasks);
+    tasks = [];
+    return sent.at(-1)?.[1]?.text;
+  } };
+}
+
+test("send appends the envelope after ordinary and /skill bodies, skips host builtins, and restores on NotTaken", async () => {
+  const autonomous = envelopeStub();
+  const fixture = sendFixture({ autonomous });
+  assert.equal(await fixture.run("Explain the plan"), `Explain the plan\n\n${ENVELOPE.on[0]}\nRULES\n${ENVELOPE.on[1]}`);
+
+  const skill = sendFixture({ autonomous: envelopeStub(), commands: [{ name: "skill:review", source: "skill", handler: "host" }] });
+  const skillText = await skill.run("/skill:review check this");
+  assert.match(skillText, /^\/skill:review check this\n\n\[\[herdr:auto-delegate:on\]\]/, "the leading /skill stays first");
+
+  const builtin = sendFixture({ autonomous: envelopeStub(), commands: [{ name: "new", source: "builtin", handler: "host" }] });
+  assert.equal(await builtin.run("/new"), "/new");
+  assert.deepEqual(builtin.chat.autonomous.calls, [], "a host builtin never consumes the one-shot directive");
+
+  const failing = sendFixture({ autonomous: envelopeStub(), reject: true });
+  await failing.run("Retry me");
+  assert.deepEqual(failing.chat.autonomous.calls, ["checkpoint", "take", "restore"], "a rejected send restores the envelope for the retry");
+});
+
+test("edit-and-resend and failed-send restore fold the envelope out of the Composer", () => {
+  // editResend contains a regex literal the brace scanner would misread; slice
+  // it by its neighbouring method signature instead.
+  const editStart = mainSource.indexOf("  editResend(it, cx) {");
+  const editEnd = mainSource.indexOf("\n  enlarge(", editStart);
+  assert.ok(editStart >= 0 && editEnd > editStart);
+  const editSource = mainSource.slice(editStart, editEnd);
+  const editResend = new Function("stripClientEnvelopes", "parseQuotedMessage", "QUOTE_HEADER", "typedText",
+    `return ({ ${editSource.slice(0, editSource.lastIndexOf("}") + 1)} }).editResend;`)(stripClientEnvelopes, parseQuotedMessage, QUOTE_HEADER, (it) => it.text);
+  const toComposer = boundMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", {
+    stripClientEnvelopes, parseQuotedMessage, QUOTE_HEADER,
+  });
+  const message = `${ENVELOPE.on[0]}\nRULES\n${ENVELOPE.on[1]}\n\nShip it`;
+  const chat = { composer: { value: "", set(value) { this.value = value; }, addQuote() {}, addChip() {}, focus() {} }, debug: { mark() {} } };
+  editResend.call(chat, { id: "u1", text: message }, { notify() {} });
+  assert.equal(chat.composer.value, "Ship it");
+  chat.composer.value = "";
+  toComposer.call(chat, `Ship it\n\n${buildRevocationEnvelope()}`);
+  assert.equal(chat.composer.value, "Ship it");
+});
+
+test("only the primary host receives the bridge variables", async (t) => {
+  const h = await createAutonomousFixture(t);
   await enable(h, t);
-  const first = h.auto.takeTurnEnvelope();
-  assert.match(first, /Autonomous delegation is enabled/);
-  assert.equal(h.auto.takeTurnEnvelope(), "", "the envelope is never repeated within the enabled window");
+  const env = await h.auto.env();
+  assert.deepEqual(Object.keys(env).sort(), ["HERDR_CHAT_DELEGATE_CLI", "HERDR_CHAT_DELEGATE_DIR", "HERDR_CHAT_DELEGATE_TOKEN", "HERDR_CHAT_ID"]);
+  assert.equal(env.HERDR_CHAT_ID, "c-auto");
+  assert.match(env.HERDR_CHAT_DELEGATE_DIR, /delegation-ipc\/c-auto$/);
+  assert.deepEqual(delegationEnv({ chatId: "c", token: "t", cli: "/x/herdr-delegate", stateDir: "/s" }), {
+    HERDR_CHAT_ID: "c", HERDR_CHAT_DELEGATE_DIR: "/s/delegation-ipc/c", HERDR_CHAT_DELEGATE_TOKEN: "t", HERDR_CHAT_DELEGATE_CLI: "/x/herdr-delegate",
+  });
+  const connection = await source("connection.js");
+  const delegated = block(connection, "export function delegationAdapter(", "return { installedProviders: listProviders");
+  assert.doesNotMatch(delegated, /HERDR_CHAT_DELEGATE|delegationEnv/, "a Delegated Session host inherits no bridge variables");
+});
 
+test("the first session binding never resets and the CLI comes from the install config, not stateDir", async () => {
+  const connection = await source("connection.js");
+  assert.match(mainSource, /if \(previous !== null\) await this\.autonomous\?\.sessionChanged\(\);/);
+  assert.doesNotMatch(mainSource, /delegateCliPath|stateDir\(\)\/quartz\/bin\/herdr-delegate/);
+  assert.match(mainSource, /cli: async \(\) => \(await readConfig\(\)\)\.delegate/);
+  assert.match(connection, /const delegate = typeof cfg\.delegate === "string"/);
+  assert.ok(connection.includes("herdr-chat-host(\\.mjs)?$"), "the host launcher maps to its sibling delegate launcher");
+});
+
+test("an async-configured CLI lands in the host environment and the activation envelope", async (t) => {
+  const h = await createAutonomousFixture(t, { cli: async () => "/opt/herdr/bin/herdr-delegate" });
+  await enable(h, t);
+  const env = await h.auto.env();
+  assert.equal(env.HERDR_CHAT_DELEGATE_CLI, "/opt/herdr/bin/herdr-delegate");
+  assert.match(h.auto.takeTurnEnvelope(), /\/opt\/herdr\/bin\/herdr-delegate/);
+});
+
+test("activation and revocation envelopes are one-shot and their text uses the env-var CLI contract", async (t) => {
+  const h = await createAutonomousFixture(t);
+  await enable(h, t);
+  const activation = h.auto.takeTurnEnvelope();
+  assert.match(activation, /"\$HERDR_CHAT_DELEGATE_CLI" dispatch/);
+  assert.match(activation, /"\$HERDR_CHAT_DELEGATE_CLI" list-quotes/);
+  assert.equal(h.auto.takeTurnEnvelope(), "");
   await h.auto.disable();
-  const revoked = h.auto.takeTurnEnvelope();
-  assert.match(revoked, /now disabled/);
-
-  await h.auto.enable();
-  const reactivated = h.auto.takeTurnEnvelope();
-  assert.match(reactivated, /is enabled/, "a fresh enable replaces a queued revocation");
-  assert.doesNotMatch(reactivated, /now disabled/);
-});
-
-test("the footer chip is top-level only and shows state plus remaining per-Chat budget", async () => {
-  const main = await source("main.js");
-  const chrome = await source("chrome.js");
-  assert.match(main, /if \(!this\.sub\) \{[\s\S]*?this\.autonomous = new AutonomousDelegation\(/, "only a top-level Chat builds the coordinator");
-  assert.match(main, /autoDelegateInfo\(\) \{\s*return this\.autonomous \? this\.autonomous\.snapshot\(\) : null;/);
-  assert.match(chrome, /const auto = v\.autoDelegateInfo\?\.\(\);/);
-  assert.match(chrome, /chip-auto-delegate/);
-  assert.match(chrome, /Autonomous delegation \$\{auto\.enabled \? "on" : "off"\} · \$\{auto\.remaining\}\/\$\{auto\.max\} runs left in this Chat/);
-  assert.match(chrome, /const autoW = auto \? \(tiny \? 30 : 84\) : 0;/);
-  assert.match(chrome, /\+ contextW \+ autoW;/, "status room accounts for the new chip");
-  assert.match(main, /case "chip:autoDelegate": return this\.toggleAutoDelegation\(!this\.autonomous\?\.isEnabled\(\), cx\);/);
-});
-
-test("/auto-delegate toggles or sets on/off identically to the chip and is never offered off a top-level Chat", async () => {
-  const main = await source("main.js");
-  assert.match(main, /commandList\(\) \{[\s\S]*?if \(!this\.autonomous\) return host;[\s\S]*?name: "auto-delegate"/);
-  assert.match(main, /if \(name === "auto-delegate"\) \{[\s\S]*?if \(!this\.autonomous\) return;[\s\S]*?const value = rest\.trim\(\)\.toLowerCase\(\);[\s\S]*?const on = value === "on" \|\| \(!value && !this\.autonomous\.isEnabled\(\)\);[\s\S]*?this\.toggleAutoDelegation\(on, cx\);/);
-  assert.match(main, /Usage: \/auto-delegate \[on\|off\]/);
-});
-
-test("enabling from the UI names the expected managed skill path and stays off", async (t) => {
-  const main = await source("main.js");
-  assert.match(main, /Autonomous delegation needs delegation rules at \$\{result\.path\}/);
-  const h = await harness(t, { skill: null });
-  const result = await h.auto.enable();
-  assert.equal(result.ok, false);
-  assert.match(result.path, /skills\/agent-delegation\/SKILL\.md$/);
-  assert.equal(h.auto.isEnabled(), false);
-});
-
-test("user timeline cards, edit-and-resend and failed-send restore all strip the client envelopes", async () => {
-  const main = await source("main.js");
-  assert.match(main, /function visibleItem\(item\) \{[\s\S]*?foldClientEnvelopes\(item\.text\)/);
-  assert.match(main, /timelineItems\(\) \{[\s\S]*?this\.store\.items\.map\(\(item\) => visibleItem\(item\)\)/);
-  assert.match(main, /timelineRuns\(\) \{[\s\S]*?foldClientEnvelopes\(run\.text\)/);
-  assert.match(main, /const typed = stripClientEnvelopes\(env \? env\[1\] : typedText\(it\)\);/);
-  assert.match(main, /const visible = typeof text === "string" \? stripClientEnvelopes\(text\) : text;/);
-});
-
-test("the bridge lifetime follows the Chat and find sees the same folded items", async () => {
-  const main = await source("main.js");
-  assert.match(main, /this\.autonomous\?\.stop\(\);\s*\n\s*this\.delegation\?\.close\(\);/, "closing the Chat stops the folder watch");
-  assert.match(main, /hostEnv: async \(\) => \(\{ \.\.\.\(p\.hostEnv \?\? \{\}\), \.\.\.\(this\.autonomous \? await this\.autonomous\.env\(\) : \{\}\) \}\)/);
-  assert.doesNotMatch(main, /this\.conn\.o\.hostEnv =/, "the host env getter is passed to the Connection, never mutated after construction");
-  assert.match(main, /findMatches\(f\.input\.value\(\), this\.timelineItems\(\), rows, this\.full\)/);
-});
-
-test("a new user message carries the pending envelope while the Composer draft stays untouched", async () => {
-  const main = await source("main.js");
-  assert.match(main, /const envelope = this\.autonomous\.takeTurnEnvelope\(\);\s*\n\s*if \(envelope\) text = `\$\{envelope\}\\n\\n\$\{text\}`;/);
-  assert.doesNotMatch(main, /takeTurnEnvelope\(\)[\s\S]{0,120}?composer\.set\(/, "an envelope never mutates the Composer draft");
+  assert.match(h.auto.takeTurnEnvelope(), /now disabled/);
+  assert.equal(stripClientEnvelopes(`${buildActivationEnvelope({ skill: "# Rules", providers: ["codex"], cli: "/bin/herdr-delegate" })}\n\nDo it`), "Do it");
 });

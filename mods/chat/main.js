@@ -38,7 +38,6 @@ import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, regi
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, foldClientEnvelopes, stripClientEnvelopes } from "./autonomous-delegation.js";
-import { PLATFORM } from "./platform.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -106,8 +105,17 @@ function autonomousIo() {
       try { return await readTextFile(path); } catch { return null; }
     },
     write: async (path, text) => {
-      const current = await readTextFile(path).catch(() => null);
-      try { await writeTextFile(path, text, current); } catch {}
+      let last = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = await readTextFile(path).catch(() => null);
+        try {
+          await writeTextFile(path, text, current);
+          return;
+        } catch (error) {
+          last = error;
+        }
+      }
+      throw last ?? new Error(`could not write ${path}`);
     },
     list: async (dir) => {
       try { return await fs.readdir(dir); } catch { return []; }
@@ -116,9 +124,6 @@ function autonomousIo() {
     mkdir: async (dir) => { try { await fs.mkdir(dir, { recursive: true }); } catch {} },
   };
 }
-
-// herdr-delegate ships beside herdr-chat-host in the bundled runtime.
-const delegateCliPath = () => `${stateDir()}/quartz/bin/herdr-delegate${PLATFORM.win ? ".mjs" : ""}`;
 
 // A timeline item with any client directive envelope folded away.
 function visibleItem(item) {
@@ -324,7 +329,8 @@ export default class HerdrChat extends View {
         chatId: this.chat,
         dir: `${stateDir()}/delegation-ipc/${this.chat}`,
         stateDir: stateDir(),
-        cli: delegateCliPath(),
+        // Never guess from stateDir(): install records the CLI beside the host.
+        cli: async () => (await readConfig()).delegate,
         controller: this.delegation,
         store: this.store,
         io: autonomousIo(),
@@ -334,6 +340,7 @@ export default class HerdrChat extends View {
         },
         onChange: () => { this.debug?.mark(); cx.notify(); },
         onNotice: () => { this.debug?.mark(); cx.notify(); },
+        log: (text) => this.log(text),
       });
       // Only a top-level Chat's primary host receives the bridge: the Connection
       // getter above injects nothing for a delegated host, enforcing structural
@@ -1015,15 +1022,21 @@ export default class HerdrChat extends View {
     // leaving one, so two primary conversations never see each other's cards.
     if (this.delegation) {
       const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
-      if (file !== this.primarySessionFile) {
+      const previous = this.primarySessionFile;
+      if (file !== previous) {
         this.primarySessionFile = file;
-        this.autonomous?.resetChatWindow();
         cx.spawn(async (cx) => {
+          // The first binding (previous === null) is the same conversation
+          // continuing; only a real /new or /resume moves the window.
+          if (previous !== null) await this.autonomous?.sessionChanged();
           try {
             await this.delegation.setPrimarySession(file);
           } catch (e) {
             this.log(`delegations scope: ${message(e)}`);
           }
+          // Runs retired with the leaving scope can never reach a terminal
+          // transition: release their concurrent slots now.
+          this.autonomous?.reapRuns(this.delegation.runs);
           this.syncAgentScrolls();
           this.debug.mark();
           cx.notify();
@@ -1138,20 +1151,23 @@ export default class HerdrChat extends View {
       const quietNow = quiet(this.store.state, this.conn.hostTerminal()?.address);
       return this.flash(quietNow ? `Restarting on ${this.updater.label()}` : `Restarts on ${this.updater.label()} when ${this.providerName()} is done`, cx);
     }
-    if (m && !images.length) {
-      const cmd = this.commandList().find((c) => c.name === m[1]);
-      if (cmd?.handler === "client") {
-        this.composer.clear();
-        this.clientCommand(m[1], m[2].trim(), cx);
-        return;
-      }
+    const cmd = m && !images.length ? this.commandList().find((c) => c.name === m[1]) : null;
+    if (cmd?.handler === "client") {
+      this.composer.clear();
+      this.clientCommand(m[1], m[2].trim(), cx);
+      return;
     }
-    // A new user message to the Primary Agent resets the per-turn window and
-    // carries the one-time activation/revocation directive when pending.
-    if (this.autonomous) {
+    // A host builtin (/new, /compact) is not a conversation turn: never consume
+    // the one-shot directive on it. Ordinary and leading-/skill messages append
+    // the directive after the body, preserving the host's leading `/skill`
+    // parser, and restore it when the send is definitively not taken.
+    const hostBuiltin = Boolean(m && !images.length && cmd?.source === "builtin");
+    let envelopeSnapshot = null;
+    if (this.autonomous && !hostBuiltin) {
       this.autonomous.syncRuns(this.delegation?.runs);
+      envelopeSnapshot = this.autonomous.checkpointEnvelope();
       const envelope = this.autonomous.takeTurnEnvelope();
-      if (envelope) text = `${envelope}\n\n${text}`;
+      if (envelope) text = `${text}\n\n${envelope}`;
     }
     this.composer.clear();
     this.timeline.toBottom();
@@ -1163,6 +1179,7 @@ export default class HerdrChat extends View {
       try {
         await this.req("send", { text, ...(images.length ? { images } : {}), mode }, cx, { timeout: sendTimeout });
       } catch (e) {
+        if (e instanceof NotTaken) this.autonomous?.restoreEnvelope(envelopeSnapshot);
         this.toComposer(draft.text, draft.images, draft.quotes);
         this.editingQueued ??= editing;
         this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
@@ -2535,27 +2552,33 @@ export default class HerdrChat extends View {
     return this.autonomous ? this.autonomous.snapshot() : null;
   }
 
+  // Both entry points receive a synchronous GPUI Context. Cross every await
+  // inside cx.spawn() so only its AsyncContext is used afterwards.
   runAutonomousWatch(cx) {
     if (!this.autonomous) return;
-    this.autonomous.run({ watchFolder: (dir) => watchFolder(dir), sleep: (ms) => cx.sleep(ms) });
+    cx.spawn(async (cx) => {
+      await this.autonomous.run({ watchFolder: (dir) => watchFolder(dir), sleep: (ms) => cx.sleep(ms) });
+    });
   }
 
-  async toggleAutoDelegation(on, cx) {
+  toggleAutoDelegation(on, cx) {
     if (!this.autonomous) return;
-    if (on) {
-      const result = await this.autonomous.enable();
-      if (!result.ok) {
-        this.flash(`Autonomous delegation needs delegation rules at ${result.path}`, cx);
-        return;
+    cx.spawn(async (cx) => {
+      if (on) {
+        const result = await this.autonomous.enable();
+        if (!result.ok) {
+          this.flash(`Autonomous delegation needs delegation rules at ${result.path}`, cx);
+          return;
+        }
+        this.runAutonomousWatch(cx);
+        this.flash("Autonomous delegation on · rules apply to later turns", cx);
+      } else {
+        await this.autonomous.disable();
+        this.flash("Autonomous delegation off", cx);
       }
-      this.runAutonomousWatch(cx);
-      this.flash("Autonomous delegation on · rules apply to later turns", cx);
-    } else {
-      await this.autonomous.disable();
-      this.flash("Autonomous delegation off", cx);
-    }
-    this.debug.mark();
-    cx.notify();
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   openChatFind(cx) {
@@ -2856,7 +2879,7 @@ export default class HerdrChat extends View {
     if (this.viewer || this.termbar) return;
     this.contextPublisher?.close();
     owners.delete(this.uid);
-    this.autonomous?.stop();
+    this.autonomous?.shutdown?.().catch?.((error) => this.log(`autonomous delegation shutdown: ${error?.message ?? error}`));
     this.delegation?.close();
     this.groupScrolls.clear();
     this.agentStepsScrolls.clear();

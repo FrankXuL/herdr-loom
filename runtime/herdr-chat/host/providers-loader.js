@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { AcpAdapter } from "./acp-adapter.js";
+import { enhanceCodexAdapter } from "./codex-subagents.js";
 
 function defaultAppHome() {
   return process.env.HERDR_APP_HOME || join(homedir(), ".config", "herdr-app");
@@ -96,7 +97,7 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
           const adapter = hook.create({ ...opts, command: createCommand(opts.command) });
           adapter.id = provider.id;
           adapter.name = provider.label;
-          return adapter;
+          return provider.id === "codex" ? enhanceCodexAdapter(adapter) : adapter;
         },
         tuiSession: hook.tuiSession,
       };

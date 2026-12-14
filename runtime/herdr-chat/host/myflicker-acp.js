@@ -476,8 +476,7 @@ export const myflickerAcpExtension = {
         const option = adapter.configOption?.(configId);
         if (option) option.currentValue = value;
       }
-      this.sync?.(adapter);
-      adapter.applySessionMeta?.({ configOptions: adapter.configOptions });
+      adapter.applySessionMeta?.({ configOptions: adapter.configOptions, ...(result?.models ? { models: result.models } : {}) });
       return result;
     } catch (error) {
       adapter.configOptions = previous;
@@ -492,8 +491,14 @@ export const myflickerAcpExtension = {
 
   sync(adapter) {
     rememberModelMeta(adapter, []);
+    const previous = adapter.contextWindow;
     const contextWindow = contextWindowFromOptions(adapter);
-    if (contextWindow) adapter.contextWindow = contextWindow;
+    if (!contextWindow || contextWindow === previous) return;
+    adapter.contextWindow = contextWindow;
+    // The unmodified host recomputes `usage.contextWindow` and `usage.percent`
+    // from `usage()` on this event. Stay quiet until a window or live usage
+    // exists (an initial sync has nothing to refresh).
+    if (previous !== null || adapter.contextUsed !== null) adapter.emit?.({ type: "usage_update" });
   },
 
   supportsSessionList(adapter) {

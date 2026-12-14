@@ -1644,7 +1644,8 @@ export default class HerdrChat extends View {
   // it flashes instead, so nothing lands in the timeline.
   guardControlSwitch(title, cx) {
     if (this.switchingControl) {
-      this.flash(`Still switching the ${title.toLowerCase()} to ${this.switchingControl.label}…`, cx);
+      const active = this.switchingControl.kind === "contextWindow" ? "context window" : "Provider Runtime";
+      this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx);
       return false;
     }
     if (this.store.working()) {
@@ -1735,11 +1736,14 @@ export default class HerdrChat extends View {
     this.debug.mark();
     cx.notify();
     cx.spawn(async (cx) => {
-      const since = this.store.items.length;
+      // Notice ids, not list indexes: the switch itself removes items.
+      const known = new Set(this.store.items.map((it) => it.id));
       let failure = null;
       try {
-        await this.req("send", { text: `/${command} ${target.value}` }, cx, { timeout: 40_000 });
-        failure = await this.awaitControlSwitch(kind, target.value, since, cx);
+        // `external`: the host never hands this text back to the composer when
+        // it answers `pending` and the switch then fails.
+        await this.req("send", { text: `/${command} ${target.value}`, source: "external" }, cx, { timeout: 40_000 });
+        failure = await this.awaitControlSwitch(kind, target.value, known, cx);
       } catch (e) {
         failure = { message: message(e), visible: true };
       } finally {
@@ -1752,12 +1756,12 @@ export default class HerdrChat extends View {
     });
   }
 
-  async awaitControlSwitch(kind, value, since, cx) {
+  async awaitControlSwitch(kind, value, known, cx) {
     const deadline = Date.now() + 35_000;
     while (Date.now() < deadline) {
       const cap = this.caps()?.[kind];
       if (cap && String(cap.current) === String(value)) return null;
-      const notice = this.store.items.slice(since).find((it) => it.kind === "notice" && it.level === "error");
+      const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
       if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
       await cx.sleep(120);
     }

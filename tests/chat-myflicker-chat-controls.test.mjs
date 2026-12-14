@@ -27,8 +27,10 @@ const hostConstant = (name) => {
 
 const hostWorld = vm.runInNewContext([
   sourceBlock("function parseBuiltin("),
+  sourceBlock("function errText(", "\n}"),
   sourceBlock("var Chat = class {", "\n};"),
-  "({ Chat });",
+  sourceBlock("var AgentError = class extends Error {", "\n};"),
+  "({ Chat, AgentError });",
 ].join("\n"), {
   randomUUID,
   setTimeout,
@@ -118,6 +120,9 @@ lines.on("line", (line) => {
   if (method === "session/new") {
     record({ method, params });
     send({ id, result: { sessionId: "session-1", configOptions: initialOptions() } });
+    if (mode === "usage-seeded") {
+      send({ method: "session/update", params: { sessionId: "session-1", update: { sessionUpdate: "usage_update", used: 200000, size: 1000000 } } });
+    }
     return;
   }
   if (method === "session/set_config_option") {
@@ -314,44 +319,70 @@ test("a timed-out Provider Runtime switch keeps the previous backend and configO
   });
 });
 
+function hostChat(state) {
+  const timeline = {
+    items: [],
+    notices: [],
+    next: 1,
+    addUser(text) { const item = { id: `u${this.next++}`, kind: "user", text }; this.items.push(item); return item; },
+    remove(id) { const at = this.items.findIndex((item) => item.id === id); if (at < 0) return false; this.items.splice(at, 1); return true; },
+    addNotice(level, source, text) {
+      const item = { id: `n${this.next++}`, kind: "notice", level, source, text };
+      this.items.push(item);
+      this.notices.push(item);
+      return item.id;
+    },
+  };
+  const returned = [];
+  const chat = {
+    adapter: state.adapter,
+    timeline,
+    state: { phase: "idle", capabilities: structuredClone(state.adapter.capabilities), commands: [], usage: null, model: null },
+    runActive: false,
+    expectRun: 0,
+    activity: 0,
+    statsBusy: false,
+    statsAgain: false,
+    unconfirmed: new Map(),
+    held: [],
+    opts: {},
+    commandHint: null,
+    get busy() { return this.runActive || ["working", "compacting"].includes(this.state.phase); },
+    set(patch) { Object.assign(this.state, patch); },
+    menu: () => [],
+    terminalState() {},
+    schedule() {},
+    urgent() {},
+    clearCommandHint() { if (this.commandHint) clearTimeout(this.commandHint); this.commandHint = null; },
+    skillLead: () => null,
+    drainHeld() {},
+    publishQueue() {},
+    requireAgent: () => state.adapter,
+    send: hostWorld.Chat.prototype.send,
+    notice: hostWorld.Chat.prototype.notice,
+    refreshStats: hostWorld.Chat.prototype.refreshStats,
+    returnToComposer(text) { returned.push(text); },
+    toast() {},
+  };
+  state.host.emit = (event) => {
+    state.events.push(event);
+    if (["capabilities", "model", "usage_update"].includes(event.type)) hostWorld.Chat.prototype.onEvent.call(chat, event);
+  };
+  return { chat, timeline, returned };
+}
+
+async function waitFor(predicate, timeout = 4000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+}
+
 test("the real Chat host rolls its optimistic user entry back for a handled switch", async (t) => {
   await withAgent(t, "myflicker-2", async (state) => {
-    const timeline = {
-      items: [],
-      addUser(text) { const item = { id: `u${this.items.length + 1}`, kind: "user", text }; this.items.push(item); return item; },
-      remove(id) { const at = this.items.findIndex((item) => item.id === id); if (at < 0) return false; this.items.splice(at, 1); return true; },
-    };
-    const chat = {
-      adapter: state.adapter,
-      timeline,
-      state: { phase: "idle", capabilities: structuredClone(state.adapter.capabilities), commands: [] },
-      busy: false,
-      runActive: false,
-      expectRun: 0,
-      activity: 0,
-      unconfirmed: new Map(),
-      held: [],
-      opts: {},
-      commandHint: null,
-      set(patch) { Object.assign(this.state, patch); },
-      menu: () => [],
-      terminalState() {},
-      schedule() {},
-      urgent() {},
-      clearCommandHint() { if (this.commandHint) clearTimeout(this.commandHint); this.commandHint = null; },
-      skillLead: () => null,
-      drainHeld() {},
-      publishQueue() {},
-      requireAgent: () => state.adapter,
-      returnToComposer() {},
-      toast() {},
-      notice(level, text) { this.notices = [...(this.notices ?? []), { level, text }]; },
-    };
-    state.host.emit = (event) => {
-      state.events.push(event);
-      if (["capabilities", "model", "usage_update"].includes(event.type)) hostWorld.Chat.prototype.onEvent.call(chat, event);
-    };
-
+    const { chat, timeline, returned } = hostChat(state);
     await state.adapter.start(null, state.host);
     const disposition = await hostWorld.Chat.prototype.send.call(chat, { text: "/runtime Codex" });
 
@@ -360,6 +391,59 @@ test("the real Chat host rolls its optimistic user entry back for a handled swit
     assert.equal(chat.state.phase, "idle", "the host returns to idle");
     assert.equal(chat.state.capabilities.providerRuntime?.current, "codex");
     assert.equal(chat.state.capabilities.contextWindow?.current, 400_000);
-    assert.deepEqual(chat.notices ?? [], []);
+    assert.deepEqual(returned, []);
+    assert.deepEqual(timeline.notices, []);
+  });
+});
+
+test("the real Chat host recomputes usage when the context window changes", async (t) => {
+  await withAgent(t, "usage-seeded", async (state) => {
+    const { chat, timeline } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    assert.equal(await waitFor(() => chat.state.usage?.percent === 20), true, "the seeded usage_update arrives as 20%");
+    assert.deepEqual(JSON.parse(JSON.stringify(chat.state.usage)), {
+      contextTokens: 200_000,
+      contextWindow: 1_000_000,
+      percent: 20,
+      cost: null,
+    });
+
+    const disposition = await hostWorld.Chat.prototype.op.call(chat, "send", { text: "/context-window 400K", source: "external" });
+    assert.equal(disposition.disposition, "handled");
+    assert.equal(await waitFor(() => chat.state.usage?.percent === 50), true, "sync emits usage_update so the host recomputes the percent");
+    assert.deepEqual(JSON.parse(JSON.stringify(chat.state.usage)), {
+      contextTokens: 200_000,
+      contextWindow: 400_000,
+      percent: 50,
+      cost: null,
+    });
+    assert.deepEqual(timeline.items.filter((item) => item.kind === "user"), [], "the handled command leaves no user bubble");
+    assert.equal(state.adapter.contextUsed, 200_000);
+  });
+});
+
+test("a slow external switch timeout never returns the command to the composer", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "herdr-myflicker-slow-home-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-slow-cwd-"));
+  const state = await makeAgent("backend-hang", { cwd, home, configSwitchTimeouts: { providerRuntime: 2000 } });
+  t.after(async () => {
+    await state.adapter.dispose();
+    await rm(state.directory, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  await withHome(home, async () => {
+    const { chat, timeline, returned } = hostChat(state);
+    await state.adapter.start(null, state.host);
+    const answer = await hostWorld.Chat.prototype.op.call(chat, "send", { text: "/runtime Codex", source: "external" });
+    assert.equal(answer.disposition, "pending", "the host answers before the 2 s switch times out");
+
+    assert.equal(await waitFor(() => timeline.notices.some((notice) => notice.level === "error")), true, "the error notice lands");
+    assert.equal(timeline.notices.at(-1).text.includes("Provider Runtime could not switch to Codex"), true);
+    assert.deepEqual(returned, [], "an external command is never handed back to the composer");
+    assert.deepEqual(timeline.items.filter((item) => item.kind === "user"), [], "no stray user bubble stays in the timeline");
+    assert.equal(state.adapter.capabilities.providerRuntime?.current, "myflicker", "the previous runtime stays active");
+    assert.equal(state.adapter.activePrompt, false);
   });
 });

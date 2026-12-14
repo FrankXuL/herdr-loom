@@ -237,7 +237,7 @@ test("/runtime with a value switches without queueing a follow-up", async () => 
   chat.clientCommand("runtime", "Codex", cx);
   assert.equal(chat.switchingControl?.label, "Codex", "the chip shows the switch pending");
   assert.match(flashes[0], /Switching provider runtime to Codex/);
-  assert.deepEqual(calls, [["send", { text: "/runtime codex" }]]);
+  assert.deepEqual(calls, [["send", { text: "/runtime codex", source: "external" }]]);
 
   await flush();
   assert.equal(chat.switchingControl, null);
@@ -248,7 +248,7 @@ test("/context-window with a value switches using the option id", async () => {
   const { chat, calls, cx } = chatFixture();
   chat.clientCommand("context-window", "400K", cx);
   await flush();
-  assert.deepEqual(calls, [["send", { text: "/context-window 400000" }]]);
+  assert.deepEqual(calls, [["send", { text: "/context-window 400000", source: "external" }]]);
 });
 
 test("both commands open their picker without an argument", async () => {
@@ -259,7 +259,7 @@ test("both commands open their picker without an argument", async () => {
   assert.match(opened[0]?.items?.find((item) => item.value === "codex")?.detail ?? "", /internal execution backend/);
   opened[0].choose("claude", cx);
   await flush();
-  assert.deepEqual(calls, [["send", { text: "/runtime claude" }]]);
+  assert.deepEqual(calls, [["send", { text: "/runtime claude", source: "external" }]]);
 
   const { chat: ctxChat, opened: ctxOpened, calls: ctxCalls, flashes: ctxFlashes, cx: ctxCx } = chatFixture();
   ctxChat.clientCommand("context-window", "", ctxCx);
@@ -298,7 +298,7 @@ test("a switch already in flight is reported instead of starting another", () =>
   chat.switchingControl = { kind: "providerRuntime", value: "codex", label: "Codex" };
   chat.clientCommand("runtime", "claude", cx);
   assert.deepEqual(calls, []);
-  assert.match(flashes[0], /Still switching the provider runtime to Codex/);
+  assert.match(flashes[0], /Still switching the Provider Runtime to Codex/);
 });
 
 test("typing /runtime in the composer routes to the local control handler", async () => {
@@ -306,5 +306,23 @@ test("typing /runtime in the composer routes to the local control handler", asyn
   chat.composer.value = "/runtime codex";
   chat.send(cx);
   await flush();
-  assert.deepEqual(calls, [["send", { text: "/runtime codex" }]]);
+  assert.deepEqual(calls, [["send", { text: "/runtime codex", source: "external" }]]);
+});
+
+test("a pending context switch names itself when another control is clicked", () => {
+  const { chat, calls, flashes, opened, cx } = chatFixture();
+  chat.switchingControl = { kind: "contextWindow", value: "400000", label: "400K" };
+  chat.control("chip:runtime", cx);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(opened, []);
+  assert.match(flashes[0], /Still switching the context window to 400K/);
+});
+
+test("awaitControlSwitch ignores error notices that predate the switch", async () => {
+  const { chat, cx } = chatFixture();
+  chat.store.items.push({ id: "old-notice", kind: "notice", level: "error", text: "an earlier failure" });
+  const known = new Set(chat.store.items.map((item) => item.id));
+  chat.store.items.push({ id: "new-notice", kind: "notice", level: "error", text: "this switch failed" });
+  const failure = await Object.getPrototypeOf(chat).awaitControlSwitch.call(chat, "providerRuntime", "codex", known, cx);
+  assert.deepEqual(failure, { message: "this switch failed", visible: true });
 });

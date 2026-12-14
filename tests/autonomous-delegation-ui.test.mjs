@@ -64,6 +64,8 @@ test("the footer chip is top-level only and shows state plus remaining per-Chat 
   assert.match(chrome, /const auto = v\.autoDelegateInfo\?\.\(\);/);
   assert.match(chrome, /chip-auto-delegate/);
   assert.match(chrome, /Autonomous delegation \$\{auto\.enabled \? "on" : "off"\} · \$\{auto\.remaining\}\/\$\{auto\.max\} runs left in this Chat/);
+  assert.match(chrome, /const autoW = auto \? \(tiny \? 30 : 84\) : 0;/);
+  assert.match(chrome, /\+ contextW \+ autoW;/, "status room accounts for the new chip");
   assert.match(main, /case "chip:autoDelegate": return this\.toggleAutoDelegation\(!this\.autonomous\?\.isEnabled\(\), cx\);/);
 });
 
@@ -86,11 +88,19 @@ test("enabling from the UI names the expected managed skill path and stays off",
 
 test("user timeline cards, edit-and-resend and failed-send restore all strip the client envelopes", async () => {
   const main = await source("main.js");
-  assert.match(main, /function visibleItem\(item\) \{[\s\S]*?stripClientEnvelopes\(item\.text\)/);
+  assert.match(main, /function visibleItem\(item\) \{[\s\S]*?foldClientEnvelopes\(item\.text\)/);
   assert.match(main, /timelineItems\(\) \{[\s\S]*?this\.store\.items\.map\(\(item\) => visibleItem\(item\)\)/);
-  assert.match(main, /timelineRuns\(\) \{[\s\S]*?stripClientEnvelopes\(run\.text\)/);
+  assert.match(main, /timelineRuns\(\) \{[\s\S]*?foldClientEnvelopes\(run\.text\)/);
   assert.match(main, /const typed = stripClientEnvelopes\(env \? env\[1\] : typedText\(it\)\);/);
   assert.match(main, /const visible = typeof text === "string" \? stripClientEnvelopes\(text\) : text;/);
+});
+
+test("the bridge lifetime follows the Chat and find sees the same folded items", async () => {
+  const main = await source("main.js");
+  assert.match(main, /this\.autonomous\?\.stop\(\);\s*\n\s*this\.delegation\?\.close\(\);/, "closing the Chat stops the folder watch");
+  assert.match(main, /hostEnv: async \(\) => \(\{ \.\.\.\(p\.hostEnv \?\? \{\}\), \.\.\.\(this\.autonomous \? await this\.autonomous\.env\(\) : \{\}\) \}\)/);
+  assert.doesNotMatch(main, /this\.conn\.o\.hostEnv =/, "the host env getter is passed to the Connection, never mutated after construction");
+  assert.match(main, /findMatches\(f\.input\.value\(\), this\.timelineItems\(\), rows, this\.full\)/);
 });
 
 test("a new user message carries the pending envelope while the Composer draft stays untouched", async () => {

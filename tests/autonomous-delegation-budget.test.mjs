@@ -120,6 +120,18 @@ test("a new user turn resets the per-turn window and /new resets the per-Chat wi
   assert.equal(h.auto.isEnabled(), true, "a window reset never revokes the opt-in by itself");
 });
 
+test("a window reset never forgets live concurrent runs", async (t) => {
+  const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 2, maxPerChat: 10 } } });
+  await h.auto.enable();
+  await h.auto.dispatch({ provider: "codex", instruction: "One" });
+  await h.auto.dispatch({ provider: "codex", instruction: "Two" });
+  h.auto.resetChatWindow();
+  const budget = await h.auto.budget();
+  assert.equal(budget.concurrent, 2, "live runs still own their slots across /new or /resume");
+  const blocked = await attempt(h.auto, { provider: "codex", instruction: "Three" });
+  assert.equal(blocked.code, "budget_concurrent");
+});
+
 test("guardrail rejections stay in memory and never enter the sidecar manifest", async (t) => {
   const h = await harness(t, { settings: { autoDelegation: { maxPerTurn: 1, maxConcurrent: 10, maxPerChat: 10 } } });
   await h.auto.enable();

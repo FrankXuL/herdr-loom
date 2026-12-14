@@ -37,7 +37,7 @@ import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
-import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
+import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, foldClientEnvelopes, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { PLATFORM } from "./platform.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
@@ -122,9 +122,8 @@ const delegateCliPath = () => `${stateDir()}/quartz/bin/herdr-delegate${PLATFORM
 
 // A timeline item with any client directive envelope folded away.
 function visibleItem(item) {
-  return typeof item.text === "string" && item.text.includes("[[herdr:auto-delegate:")
-    ? { ...item, text: stripClientEnvelopes(item.text) }
-    : item;
+  const text = foldClientEnvelopes(item.text);
+  return text === item.text ? item : { ...item, text };
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -294,7 +293,7 @@ export default class HerdrChat extends View {
       cwd: this.cwd ?? home(),
       session: p.session ?? null,
       provider: this.provider,
-      hostEnv: p.hostEnv ?? null,
+      hostEnv: async () => ({ ...(p.hostEnv ?? {}), ...(this.autonomous ? await this.autonomous.env() : {}) }),
       // Continue as chat on a top-level Pi TUI (new-chat's continueInPlace): its pid, model and thinking.
       handOver: p.afterPid ? { pid: p.afterPid, model: p.model ?? null, thinking: p.thinking ?? null } : null,
       attachOnly: Boolean(this.sub),
@@ -336,9 +335,9 @@ export default class HerdrChat extends View {
         onChange: () => { this.debug?.mark(); cx.notify(); },
         onNotice: () => { this.debug?.mark(); cx.notify(); },
       });
-      // Only a top-level Chat's primary host receives the bridge: delegated
-      // hosts inherit nothing, enforcing structural depth 1 at the process boundary.
-      this.conn.o.hostEnv = async () => ({ ...(p.hostEnv ?? {}), ...(await this.autonomous.env()) });
+      // Only a top-level Chat's primary host receives the bridge: the Connection
+      // getter above injects nothing for a delegated host, enforcing structural
+      // depth 1 at the process boundary.
     }
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
@@ -2520,15 +2519,14 @@ export default class HerdrChat extends View {
   }
 
   timelineRuns() {
-    return (this.delegation?.runs ?? []).map((run) => (typeof run.text === "string" && run.text.includes("[[herdr:auto-delegate:")
-      ? { ...run, text: stripClientEnvelopes(run.text) }
-      : run));
+    return (this.delegation?.runs ?? []).map((run) => {
+      const text = foldClientEnvelopes(run.text);
+      return text === run.text ? run : { ...run, text };
+    });
   }
 
   chatRows() {
-    const items = typeof this.timelineItems === "function" ? this.timelineItems() : this.store.items;
-    const runs = typeof this.timelineRuns === "function" ? this.timelineRuns() : (this.delegation?.runs ?? []);
-    return space(buildRows(items, this.store.state, runs));
+    return space(buildRows(this.timelineItems(), this.store.state, this.timelineRuns()));
   }
 
   // The opt-in surface for this view: null on Peek overlays and promoted Chat
@@ -2595,7 +2593,7 @@ export default class HerdrChat extends View {
     const f = this.chatFind;
     if (!f.open || !f.input) return;
     const previous = f.matches[f.at] ?? null;
-    const matches = findMatches(f.input.value(), this.store.items, rows, this.full);
+    const matches = findMatches(f.input.value(), this.timelineItems(), rows, this.full);
     let at = -1;
     if (reset) at = matches.length ? 0 : -1;
     else if (previous) at = matches.findIndex((match) => match.itemId === previous.itemId && match.field === previous.field && match.offset === previous.offset);
@@ -2858,6 +2856,7 @@ export default class HerdrChat extends View {
     if (this.viewer || this.termbar) return;
     this.contextPublisher?.close();
     owners.delete(this.uid);
+    this.autonomous?.stop();
     this.delegation?.close();
     this.groupScrolls.clear();
     this.agentStepsScrolls.clear();

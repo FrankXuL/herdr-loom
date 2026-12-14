@@ -231,6 +231,24 @@ test("a mod reload adopts the live host's token while a fresh Chat still starts 
   assert.equal(off.body.error.code, "delegation_disabled");
 });
 
+test("the poll fallback releases every pending folder watch", async (t) => {
+  const h = await harness(t);
+  await h.auto.enable();
+  let cancelled = 0;
+  const loop = h.auto.run({
+    watchFolder: () => {
+      const watch = new Promise((resolve) => setTimeout(() => resolve([]), 1_000));
+      watch.cancel = () => { cancelled += 1; };
+      return watch;
+    },
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await h.auto.disable();
+  await loop;
+  assert.ok(cancelled >= 1, "a poll-fallback win cancels its watch instead of leaking it");
+});
+
 test("enabling refuses to turn on when the managed SKILL.md is missing or empty", async (t) => {
   for (const skill of [null, "   \n"]) {
     const h = await harness(t, { skill });

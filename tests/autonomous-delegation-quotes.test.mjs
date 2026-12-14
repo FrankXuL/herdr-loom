@@ -115,6 +115,22 @@ test("Turn-1 has no last_reply, and inline agent-authored { label, text } payloa
   assert.equal(h.controller.runs.length, 0);
 });
 
+test("a user-stopped run is terminal but never quotable", async (t) => {
+  const h = await harness(t, { store: storeWith(), settings: { autoDelegation: { maxPerTurn: 10, maxConcurrent: 10, maxPerChat: 20 } } });
+  await enable(h, t);
+  const stopped = await h.auto.dispatch({ provider: "codex", instruction: "Stop me" });
+  await h.controller.stop(stopped.runId);
+  assert.equal(h.controller.runs[0].status, "stopped");
+  const last = await cli(["dispatch", "--provider", "claude", "--instruction", "Continue", "--quote", "last_run"], h.env);
+  assert.equal(last.code, 2);
+  assert.equal(last.body.error.code, "unknown_quote_ref");
+  const byId = await cli(["dispatch", "--provider", "claude", "--instruction", "Continue", "--quote", `run:${stopped.runId}`], h.env);
+  assert.equal(byId.code, 2);
+  assert.equal(byId.body.error.code, "unknown_quote_ref");
+  const listed = await cli(["list-quotes"], h.env);
+  assert.deepEqual(listed.body.quotes.filter((q) => q.source === "Delegation Run"), []);
+});
+
 test("the quotes surface never touches the Composer and never auto-dispatches a Primary Agent turn", async () => {
   const source = await readFile(path.join(ROOT, "mods", "chat", "autonomous-delegation.js"), "utf8");
   assert.doesNotMatch(source, /addQuote\(/, "autonomous Quote Chips never mutate the Composer tray");

@@ -149,8 +149,9 @@ export function footerControls(v, t, { width }) {
   const pctW = contextPct != null ? 50 : 0;
   const windowW = windowLabel != null ? (contextPct != null && !small ? 8 : 4) + windowLabel.length * 6.4 : 0;
   const contextW = hasContext ? pctW + windowW + (cost != null ? 40 : 0) : 0;
+  const autoW = auto ? (tiny ? 30 : 84) : 0;
   const baseLeftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0)
-    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + runtimeW + contextW;
+    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + runtimeW + contextW + autoW;
   const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 4 : 18) : 0;
   const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
   if (runtimeLabel) {

@@ -29,6 +29,8 @@ export const ENVELOPE = {
 };
 export const PREVIEW_MAX = 160;
 const TERMINAL = new Set(["completed", "stopped", "failed"]);
+// Quote Chips cite completed work only: a stopped run has no result to hand on.
+const QUOTABLE = new Set(["completed", "failed"]);
 
 export class DelegationError extends Error {
   constructor(code, message) {
@@ -64,6 +66,11 @@ export function stripClientEnvelopes(text) {
   const source = String(text ?? "");
   if (!source.includes("[[herdr:auto-delegate:")) return source;
   return source.replace(envelopePattern("on"), "").replace(envelopePattern("off"), "").replace(/\n{3,}/g, "\n\n").trimStart();
+}
+
+// The render-path form: leave ordinary strings untouched, fold only envelopes.
+export function foldClientEnvelopes(text) {
+  return typeof text === "string" && text.includes("[[herdr:auto-delegate:") ? stripClientEnvelopes(text) : text;
 }
 
 export function buildActivationEnvelope({ skill, providers = [], cli }) {
@@ -110,7 +117,8 @@ function positiveInteger(value, fallback) {
 // Positive integers only: zero, negative, fractional, Infinity and NaN all fall
 // back to the conservative default, so settings can never mean "unlimited".
 export function resolveLimits(settings = {}) {
-  const source = settings?.autoDelegation ?? settings?.delegation ?? settings ?? {};
+  // One documented shape: `{ "autoDelegation": { "maxPerTurn": 2, ... } }`.
+  const source = settings?.autoDelegation ?? {};
   return {
     maxPerTurn: positiveInteger(source.maxPerTurn, AUTONOMOUS_DEFAULTS.maxPerTurn),
     maxConcurrent: positiveInteger(source.maxConcurrent, AUTONOMOUS_DEFAULTS.maxConcurrent),
@@ -189,6 +197,7 @@ export class AutonomousDelegation {
     if (gate?.chatId === this.chatId && typeof gate.token === "string" && gate.token) this.token = gate.token;
     await this.#writeGate(false);
     await this.#clearStaleRequests();
+    await this.limits();
     return this;
   }
 
@@ -302,8 +311,8 @@ export class AutonomousDelegation {
   resetChatWindow() {
     this.turnCount = 0;
     this.chatCount = 0;
-    this.active = 0;
-    this.admitted.clear();
+    // Live runs still own their concurrent slots: their terminal transition
+    // releases them, even if the primary scope changed underneath them.
     this.onChange();
   }
 
@@ -384,15 +393,19 @@ export class AutonomousDelegation {
     try {
       await this.poll();
       while (this.enabled && !this.stopped) {
-        let changed = null;
         try {
           const watch = watchFolder?.(this.requestsDir);
           this.watch = watch;
-          changed = watch ? await Promise.race([watch, sleep(1500).then(() => [])]) : await sleep(1500).then(() => []);
+          if (watch) await Promise.race([watch, sleep(1500).then(() => [])]);
+          else await sleep(1500);
         } catch {
           await sleep(300);
+        } finally {
+          // A poll-fallback win must release its pending watch, not leak one
+          // every interval; cancel() is safe after settlement too.
+          try { this.watch?.cancel?.(); } catch {}
+          this.watch = null;
         }
-        this.watch = null;
         if (!this.enabled || this.stopped) break;
         await this.poll();
       }
@@ -550,7 +563,9 @@ export class AutonomousDelegation {
     const run = (this.controller.runs ?? []).find((candidate) => candidate.id === id);
     if (!run) throw new DelegationError("unknown_quote_ref", `No Delegation Run with id ${id}`);
     if (!terminal(run.status)) throw new DelegationError("run_not_completed", `Delegation Run ${id} is still ${run.status}`);
-    if (!run.result && !run.error) throw new DelegationError("unknown_quote_ref", `Delegation Run ${id} has no output to quote`);
+    if (!QUOTABLE.has(run.status) || (!run.result && !run.error)) {
+      throw new DelegationError("unknown_quote_ref", `Delegation Run ${id} has no completed output to quote`);
+    }
     return quoteChipFromDelegationRun(run);
   }
 
@@ -564,7 +579,7 @@ export class AutonomousDelegation {
     const runs = this.controller.runById ? [...this.controller.runById.values()] : (this.controller.runs ?? []);
     for (let i = runs.length - 1; i >= 0; i--) {
       const run = runs[i];
-      if (terminal(run.status) && (run.result || run.error)) return run;
+      if (QUOTABLE.has(run.status) && (run.result || run.error)) return run;
     }
     return null;
   }
@@ -582,7 +597,7 @@ export class AutonomousDelegation {
     let seen = 0;
     for (let i = runs.length - 1; i >= 0 && seen < 10; i--) {
       const run = runs[i];
-      if (!terminal(run.status) || (!run.result && !run.error)) continue;
+      if (!QUOTABLE.has(run.status) || (!run.result && !run.error)) continue;
       seen += 1;
       quotes.push({ ref: `run:${run.id}`, source: "Delegation Run", label: run.label, status: run.status, preview: previewText(run.result || run.error) });
     }

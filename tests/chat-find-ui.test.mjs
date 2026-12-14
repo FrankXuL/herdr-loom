@@ -68,7 +68,7 @@ test("chat.find opens a separate search input and keeps Enter keys out of the co
   assert.ok(source.includes('.key_context("HerdrChatFind")'));
   assert.ok(source.includes('if (this.chatFind?.open) this.chatFind.input?.focus();'));
   assert.ok(source.includes('this.chatFind.pending = match?.rowId ?? null;'), "closing find retains the matched outer row in view");
-  assert.ok(source.includes('findMatches(f.input.value(), this.store.items, rows, this.full)'), "search follows the displayed full-output map");
+  assert.ok(source.includes('findMatches(f.input.value(), this.timelineItems(), rows, this.full)'), "search follows the displayed, folded full-output map");
 });
 
 test("Shift+Enter steps backward once while Enter stays forward and Esc closes find", () => {
@@ -108,6 +108,8 @@ test("chat.find searches rows built with the rendered delegation runs", () => {
       state: { phase: "idle", dialog: null },
     },
     delegation: { runs: [{ id: "delegated", ts: 20 }] },
+    timelineItems() { return this.store.items; },
+    timelineRuns() { return this.delegation.runs; },
   });
 
   assert.deepEqual(rows.map(({ id }) => id), ["user", "delegated", "assistant"]);

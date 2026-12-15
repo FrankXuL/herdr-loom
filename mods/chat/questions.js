@@ -11,6 +11,21 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
 
+// A header is the short label a question shows beside its text (Claude's
+// AskUserQuestion header, "Framework"). Some providers put the whole question
+// in it instead (Antigravity's schema.title, Codex requestUserInput), which
+// would draw the same sentence twice; such a header adds nothing, so it is
+// dropped. A kept one is clipped at this width rather than stretching the row.
+const HEADER_MAX_W = 220;
+
+export function questionHeader(q) {
+  const header = String(q.header ?? "").replace(/\s+/g, " ").trim();
+  if (!header) return null;
+  const question = String(q.question ?? "").replace(/\s+/g, " ").trim();
+  if (!question) return header;
+  return question.startsWith(header) || header.startsWith(question) ? null : header;
+}
+
 export class QuestionsForm {
   constructor(questions, { onChange, focusComposer }) {
     this.questions = questions;
@@ -216,11 +231,14 @@ export class QuestionsForm {
       const set = this.picked.get(q.id);
       const current = qi === this.cur.q && qs.length > 1;
       const lit = (i) => qi === this.cur.q && i === this.cur.i;
+      const header = questionHeader(q);
+      const question = q.question || header || "";
       return v_flex().gap(6)
         .child(h_flex().gap(8).items_center()
-          .when(Boolean(q.header), (e) => e.child(div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(10.5)
-            .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(q.header)))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(q.question))
+          .when(Boolean(header), (e) => e.child(div().flex_none().max_w(HEADER_MAX_W).h(18).px(6).rounded(6).flex().items_center()
+            .truncate().tooltip(header).text_size(10.5)
+            .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(header)))
+          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(question))
           .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
         .child(v_flex().gap(4).children((q.options ?? []).map((o, i) => {
           const on = set.has(o.label);

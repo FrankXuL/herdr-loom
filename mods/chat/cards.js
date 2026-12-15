@@ -23,6 +23,7 @@ const EXPANDED_GROUP_MAX_H = 260;
 const TOOL_BODY_MAX_H = 320;
 
 const secsSince = (ts, c) => Math.max(0, Math.floor((c.now - ts) / 1000));
+const singleLine = (value) => String(value ?? "").replace(/[\r\n\u2028\u2029]+/g, " ");
 
 function mono(text, c, color, size = 12) {
   return div().font_family(c.mono).text_size(size).line_height("18px").text_color(color ?? c.t.muted).child(text);
@@ -365,7 +366,7 @@ export function lineOf(d) {
 function fileTitle(it, d, c, target, t) {
   const shown = shortPath(d.path, c.cwd);
   const line = lineOf(d);
-  const rest = (it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length);
+  const rest = singleLine((it.title ?? "").replace(/^\S+\s+/, "").slice(String(d.path).length));
   // When the title already carries a range (":12-40"), the trailing text owns
   // the line suffix: the capsule must not append a second one.
   const carriesRange = /^\s*:/.test(rest);
@@ -402,7 +403,7 @@ export function toolTitle(it, d, c) {
         .when(more > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${more}`)));
     }
   }
-  return div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.foreground).child(it.title || it.name);
+  return div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.foreground).child(singleLine(it.title || it.name));
 }
 
 export const toolIcon = (d) => TOOL_ICON[d?.type] ?? "wrench";

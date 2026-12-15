@@ -202,6 +202,41 @@ test("a file title that already carries a line range does not repeat the line su
   assert.doesNotMatch(text, /a\.js:12\b/, "the capsule does not append a second line number");
 });
 
+test("a multiline file title suffix stays one line without changing spaces in its path", () => {
+  const path = "/repo/src dir/a  b.js";
+  const item = toolItem("r3", { type: "read", path, offset: 12 }, { title: `Read ${path}:12-40\nextra detail` });
+  const text = allText(cards.row({ id: item.id, kind: "item", item }, context()));
+
+  assert.doesNotMatch(text, /[\r\n]/, "the file title stays on one line");
+  assert.match(text, /a  b\.js/, "the path keeps its original repeated spaces");
+  assert.match(text, /:12-40 extra detail/, "the full title suffix remains visible");
+});
+
+test("a generic ACP tool title stays one line while expanded args retain the full command", () => {
+  const title = "Run Python\nprint('first line')\nprint('second line')";
+  const command = "python - <<'PY'\nprint('first line')\nprint('second line')\nPY";
+  const args = JSON.stringify({ command }, null, 2);
+  const item = toolItem("acp-multiline-title", { type: "generic", tool: "execute" }, {
+    name: title,
+    title,
+    args,
+  });
+  const head = allNodes(cards.row({ id: item.id, kind: "item", item }, context()))
+    .find((node) => node._id === `tool-${item.id}`);
+
+  assert.ok(head, "the tool heading remains present");
+  assert.equal(head._props.h?.[0], 24, "the tool heading keeps its compact height");
+  assert.doesNotMatch(allText(head), /[\r\n]/, "the 24 px heading contains no hard line breaks");
+  assert.equal(item.name, title, "tool identity remains unchanged");
+  assert.equal(item.title, title, "the stored title remains unchanged");
+  assert.equal(item.args, args, "the stored tool arguments remain unchanged");
+
+  const expanded = cards.row({ id: item.id, kind: "item", item }, context({ expanded: new Set([item.id]) }));
+  assert.match(allText(expanded), /first line/);
+  assert.match(allText(expanded), /second line/);
+  assert.match(allText(expanded), /python -/);
+});
+
 // ── agent card ──────────────────────────────────────────────────────────────
 
 test("an agent card removes the nested frames and separates its steps from its conclusion", () => {

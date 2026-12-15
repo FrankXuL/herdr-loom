@@ -3298,7 +3298,7 @@ export default class HerdrChat extends View {
           };
           return { text: labels[it.detail.agentType] ?? "Working with agents", since: it.ts };
         }
-        return { text: `Running ${it.name}`, since: it.ts };
+        return { text: `Running ${String(it.name ?? "").replace(/[\r\n\u2028\u2029]+/g, " ")}`, since: it.ts };
       }
       // Its row counts the seconds, or the live row of the folded card it's in (rows.js liveSteps).
       if (it.kind === "thinking" && it.streaming) return { text: "Working", since: null };

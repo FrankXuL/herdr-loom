@@ -263,6 +263,15 @@ test("the activity line names a Codex wait action from its public agent args", (
   assert.deepEqual(activity.call(chat), { text: "Waiting on 3 agents", since: 1000 });
 });
 
+test("the independent Running activity line flattens a multiline tool name for display", () => {
+  const name = "Run Python\nprint('first line')\nprint('second line')";
+  const running = { id: "tool", kind: "tool", name, status: "running", ts: 1000, detail: { type: "generic" } };
+  const chat = { store: { state: { phase: "working", dialog: null }, items: [running] } };
+
+  assert.deepEqual(activity.call(chat), { text: "Running Run Python print('first line') print('second line')", since: 1000 });
+  assert.equal(running.name, name, "the stored tool name remains unchanged");
+});
+
 test("the live host collab status wins over wait-tool args for a multi-receiver wait", () => {
   const wait = {
     id: "wait", kind: "tool", name: "collabAgentToolCall", status: "running", ts: 1000,

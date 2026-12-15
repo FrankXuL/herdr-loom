@@ -295,6 +295,7 @@ test("agent phase and step lists follow new tail items until the person scrolls 
   ].map((name) => extractMethod(mainSource, name)).join("\n")}\n};`)(() => 1, defaultOpen);
   const chat = new ScrollHarness();
   chat.groupScrolls = new Map();
+  chat.groupPages = new Map([["phase", 2], ["stale-group", 1]]);
   chat.agentStepsScrolls = new Map();
   chat.groups = new Map();
   chat.groupMeasured = () => {};
@@ -307,6 +308,7 @@ test("agent phase and step lists follow new tail items until the person scrolls 
     items: [{ id: "a1", kind: "tool", status: "running", detail: { type: "agent" } }],
   }];
   chat.syncAgentScrolls();
+  assert.deepEqual([...chat.groupPages], [["phase", 2]], "page state stays with a current group and is pruned when its group disappears");
 
   let stopped = 0, notified = 0;
   const cx = { stop_propagation() { stopped++; }, notify() { notified++; } };

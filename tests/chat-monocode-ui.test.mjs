@@ -124,6 +124,96 @@ const context = (extra = {}) => ({
 
 const toolItem = (id, detail, extra = {}) => ({ id, kind: "tool", ts: 1_000, name: detail.tool ?? detail.type, title: id, status: "done", detail, ...extra });
 
+test("a long shell tool row bounds command-title parsing and marks the omitted tail", () => {
+  const steps = Array.from({ length: 2_200 }, (_, i) => `grep pattern-${i}`);
+  const command = steps.join(String.fromCharCode(10));
+  const formatted = commandChips(command, 3);
+
+  assert.equal(formatted.truncated, true, "oversized commands are explicitly bounded for the title");
+  assert.deepEqual(formatted.chips, ["grep pattern-0", "grep pattern-1", "grep pattern-2"]);
+  assert.equal(formatted.more, null, "a truncated command does not claim an exact hidden-label count");
+  assert.equal(formatted.all.length, 3, "a truncated command stops once it has enough chips");
+  assert.deepEqual(commandChips(command, 0).chips, [], "max=0 still returns no chips");
+  assert.equal(commandChips(command, 0).all.length, 0, "max=0 skips truncated label collection");
+
+  const item = toolItem("large-command", { type: "bash", command }, { title: command });
+  const text = allText(cards.row({ id: item.id, kind: "item", item }, context()));
+  assert.match(text, /grep pattern-0/, "the first useful command remains visible");
+  assert.match(text, /…/, "the title signals that the command continues beyond the displayed prefix");
+  assert.doesNotMatch(text, /pattern-2199/, "the unbounded tail is not rendered as fallback text");
+  assert.equal(latestActionLabel(item, item.detail), "$ grep pattern-0…", "agent activity labels use the same bound");
+  const expandedText = allText(cards.row({ id: item.id, kind: "item", item }, context({ expanded: new Set([item.id]) })));
+  assert.match(expandedText, /grep pattern-2199/, "expanding the tool still shows the full command");
+
+  const noise = `echo output${String.fromCharCode(10)}`.repeat(2_200);
+  const noiseItem = toolItem("large-noise-command", { type: "bash", command: noise }, { title: noise });
+  const noiseText = allText(cards.row({ id: noiseItem.id, kind: "item", item: noiseItem }, context()));
+  assert.match(noiseText, /Shell command…/, "an empty truncated result never falls back to the raw title");
+});
+
+test("a large work group pages through every tool while rendering at most twelve cards", () => {
+  const longCommand = `grep ${"x".repeat(14_989)}`;
+  const thirteen = Array.from({ length: 13 }, (_, i) => toolItem(`edge-${i}`, { type: "bash", command: `grep ${i}` }));
+  const edgeNodes = allNodes(cards.row({ id: "g-edge", kind: "group", items: thirteen }, context()));
+  assert.ok(edgeNodes.some((node) => node._id === "grp-page-older-g-edge"), "the thirteenth item starts pagination");
+  assert.equal(edgeNodes.filter((node) => /^tool-edge-\d+$/.test(node._id ?? "")).length, 1,
+    "the newest page of a thirteen-item group contains only the newest item");
+
+  const items = Array.from({ length: 201 }, (_, i) => toolItem(`large-${i}`, {
+    type: "bash", command: i === 0 ? longCommand : `grep file-${i}`,
+  }));
+  let page;
+  let stopped = 0;
+  let toggled = 0;
+  const c = context({
+    groupPage: () => page,
+    setGroupPage: (_id, next) => { page = next; },
+    toggle: () => { toggled++; },
+  });
+  const render = () => allNodes(cards.row({ id: "g-large", kind: "group", items }, c));
+  const seen = new Set();
+  let renderedPages = 0;
+
+  while (true) {
+    const nodes = render();
+    const toolIds = nodes.map((node) => node._id).filter((id) => /^tool-large-\d+$/.test(id));
+    assert.ok(toolIds.length <= 12, "each large-group render builds only one page of tool cards");
+    if (renderedPages === 0) {
+      assert.ok(toolIds.includes("tool-large-200"), "the initial page follows the newest history");
+      assert.ok(!toolIds.includes("tool-large-0"), "older history is not built until its page is requested");
+    }
+    for (const id of toolIds) seen.add(id);
+    renderedPages++;
+    const older = nodes.find((node) => node._id === "grp-page-older-g-large");
+    if (!older) break;
+    older.onClick(null, { stop_propagation() { stopped++; } });
+  }
+
+  assert.ok(renderedPages > 1, "the large group exposes multiple pages");
+  assert.equal(seen.size, items.length, "Older reaches every historical tool, including the long command");
+  assert.ok(stopped > 0, "paging clicks stop event propagation before changing the page");
+  assert.equal(toggled, 0, "paging never triggers the work-group toggle");
+  const newer = render().find((node) => node._id === "grp-page-newer-g-large");
+  assert.ok(newer, "Newer returns from the oldest page");
+  newer.onClick(null, { stop_propagation() {} });
+  assert.ok(render().some((node) => node._id === "tool-large-12"), "Newer displays the next page in chronological order");
+
+  const closing = allNodes(cards.row({ id: "g-large", kind: "group", items }, context({
+    groupOpen: () => false,
+    groupAnim: () => ({ target: "close", step: 0, h: 260 }),
+    groupPage: () => 0,
+  })));
+  assert.equal(closing.filter((node) => /^tool-large-\d+$/.test(node._id ?? "")).length, 12,
+    "the close animation reuses the selected page instead of rebuilding the full group");
+
+  const closed = allNodes(cards.row({ id: "g-running", kind: "group", items: items.map((it) => ({ ...it, status: "running" })) }, context({
+    groupOpen: () => false,
+  })));
+  const liveIds = closed.map((node) => node._id).filter((id) => /^tool-large-\d+$/.test(id));
+  assert.equal(liveIds.length, 12, "a collapsed group also caps its live cards at twelve");
+  assert.ok(liveIds.includes("tool-large-200"), "the latest running tool stays visible while collapsed");
+});
+
 // ── PhaseTile ──────────────────────────────────────────────────────────────
 
 const tile = (row, c) => allNodes(cards.row({ id: `g-${row[0].id}`, kind: "group", items: row }, c))
@@ -334,6 +424,24 @@ function extractMethod(source, name) {
   assert.fail(`${name} must be a complete method`);
 }
 
+test("work-group page state clamps ranges, resets its scroll well, and follows the newest page", () => {
+  const Pages = new Function(`return class {\n${extractMethod(mainSource, "setGroupPage")}\n};`)();
+  const chat = new Pages();
+  const well = { top: 140, contentH: 600, follow: true };
+  chat.groupPages = new Map();
+  chat.groupScrolls = new Map([["g-page", well]]);
+  let notified = 0;
+  const cx = { notify() { notified++; } };
+
+  chat.setGroupPage("g-page", -2, 4, cx);
+  assert.equal(chat.groupPages.get("g-page"), 0, "older page indexes clamp to the first page");
+  assert.deepEqual(well, { top: 0, contentH: null, follow: false }, "changing pages resets the inner scroll position");
+
+  chat.setGroupPage("g-page", 99, 4, cx);
+  assert.equal(chat.groupPages.has("g-page"), false, "the newest page is represented by no override so appended tools stay in view");
+  assert.equal(notified, 2, "each page change refreshes the view");
+});
+
 test("a live window only takes the wheel while it has room, else it passes the gesture outside", () => {
   const Wheel = new Function("uiScale", `return class {\n${extractMethod(mainSource, "wellWheel")}\n};`)(() => 1);
   const chat = new Wheel();
@@ -397,6 +505,7 @@ test("scroll wells avoid ScrollHandle.new(), stay bounded for settled items, and
   )(() => 1, defaultOpen);
   const host = new Host();
   host.groups = new Map([["g-work", true]]);
+  host.groupPages = new Map([["g-work", 1], ["g-stale", 0]]);
   host.expanded = new Set(["kids:agent-run", "t-run"]);
   host.groupScrolls = new Map();
   host.agentStepsScrolls = new Map();
@@ -412,6 +521,7 @@ test("scroll wells avoid ScrollHandle.new(), stay bounded for settled items, and
   host.chatRows = () => rows;
 
   host.syncAgentScrolls();
+  assert.deepEqual([...host.groupPages], [["g-work", 1]], "page state remains scoped to visible work groups");
   assert.equal(host.groupScrolls.get("g-work").active, true);
   assert.equal(host.groupScrolls.get("g-work").follow, true);
   assert.equal(host.toolBodyScrolls.get("t-run").active, false);

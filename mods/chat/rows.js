@@ -50,8 +50,16 @@ export function liveSteps(it, children) {
 }
 
 // The cards a work group shows: all of them while open; closed, the ones at work.
-export function groupCards(r, open, children) {
-  return open ? r.items : r.items.filter((x) => liveSteps(x, children).length);
+// A closed group can cap those live rows at the newest `limit` without hiding
+// history: opening it pages through the complete group.
+export function groupCards(r, open, children, limit = Infinity) {
+  if (open) return r.items;
+  if (!Number.isFinite(limit) || r.items.length <= limit) return r.items.filter((x) => liveSteps(x, children).length);
+  const shown = [];
+  for (let i = r.items.length - 1; i >= 0 && shown.length < limit; i--) {
+    if (liveSteps(r.items[i], children).length) shown.push(r.items[i]);
+  }
+  return shown.reverse();
 }
 
 // What a folded agent card shows under its head: the steps at work inside it;

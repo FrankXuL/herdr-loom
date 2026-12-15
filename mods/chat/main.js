@@ -257,6 +257,7 @@ export default class HerdrChat extends View {
     this.hoveredGroup = null; // the phase head under the pointer (its tile shows the fold chevron)
     this.copiedAt = new Map(); // copy button id → when (✓ for 1.5 s)
     this.groups = new Map(); // work group id → open (the person's choice)
+    this.groupPages = new Map(); // work group id → selected history page; absent follows the newest page
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height (layout px)
     this.groupScrolls = new Map(); // work-group/agent-phase id → {top, contentH, follow, active}
@@ -2183,6 +2184,19 @@ export default class HerdrChat extends View {
     }
   }
 
+  setGroupPage(id, page, pageCount, cx) {
+    const next = Math.max(0, Math.min(pageCount - 1, page));
+    if (next === pageCount - 1) this.groupPages.delete(id);
+    else this.groupPages.set(id, next);
+    const well = this.groupScrolls.get(id);
+    if (well) {
+      well.top = 0;
+      well.contentH = null;
+      well.follow = false;
+    }
+    cx.notify();
+  }
+
   setHover(id, on, cx) {
     const next = on ? id : this.hover === id ? null : this.hover;
     if (next === this.hover) return;
@@ -3372,13 +3386,16 @@ export default class HerdrChat extends View {
 
   syncAgentScrolls(rows = this.chatRows()) {
     const groups = new Map();
+    const groupIds = new Set();
     for (const row of rows) {
       if (row.kind !== "group") continue;
+      groupIds.add(row.id);
       const active = row.items.some((it) => it.kind === "thinking" ? it.streaming
         : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
       const open = row.agentPhase || (this.groups.get(row.id) ?? defaultOpen(row));
       if (open) groups.set(row.id, active);
     }
+    for (const id of this.groupPages.keys()) if (!groupIds.has(id)) this.groupPages.delete(id);
     const steps = new Map();
     const bodies = new Map();
     for (const it of this.store.items) {
@@ -3506,6 +3523,7 @@ export default class HerdrChat extends View {
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupHovered: (id) => this.hoveredGroup === id, setGroupHover: (id, on, cx) => this.setGroupHover(id, on, cx),
+      groupPage: (id) => this.groupPages.get(id), setGroupPage: (id, page, count, cx) => this.setGroupPage(id, page, count, cx),
       fade: (angle, from, to) => this.paintFade(angle, from, to),
       stopDelegation: (id, cx) => this.stopDelegation(id, cx),
       closeDelegation: (id, cx) => this.closeDelegation(id, cx),

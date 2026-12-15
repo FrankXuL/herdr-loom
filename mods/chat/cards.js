@@ -21,6 +21,7 @@ import { commandChips, fileTarget, latestActionLabel, searchChips } from "./tool
 const MAX_LINES = 400;
 const EXPANDED_GROUP_MAX_H = 260;
 const TOOL_BODY_MAX_H = 320;
+const GROUP_PAGE_SIZE = 12;
 
 const secsSince = (ts, c) => Math.max(0, Math.floor((c.now - ts) / 1000));
 const singleLine = (value) => String(value ?? "").replace(/[\r\n\u2028\u2029]+/g, " ");
@@ -388,12 +389,14 @@ export function toolTitle(it, d, c) {
   const target = fileTarget(d);
   if (target) return fileTitle(it, d, c, target, t);
   if (d.type === "bash") {
-    const { chips, more } = commandChips(d.command ?? it.title ?? "", 3);
+    const { chips, more, truncated } = commandChips(d.command ?? it.title ?? "", 3);
     if (chips.length) {
       return h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
         .children(chips.map((cmd) => softChip(cmd, c)))
-        .when(more > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${more}`)));
+        .when(more > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${more}`)))
+        .when(truncated, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("…")));
     }
+    if (truncated) return div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(12).text_color(t.dim).child("Shell command…");
   }
   if (d.type === "search") {
     const { chips, more } = searchChips(d, 2);
@@ -498,6 +501,36 @@ function toolBody(it, d, c) {
     .child(well);
 }
 
+function groupPage(r, c) {
+  const total = r.items.length;
+  if (total <= GROUP_PAGE_SIZE) return null;
+  const pageCount = Math.ceil(total / GROUP_PAGE_SIZE);
+  const saved = c.groupPage?.(r.id);
+  const page = Number.isInteger(saved) ? Math.max(0, Math.min(pageCount - 1, saved)) : pageCount - 1;
+  const start = page * GROUP_PAGE_SIZE;
+  return {
+    items: r.items.slice(start, start + GROUP_PAGE_SIZE),
+    page,
+    pageCount,
+    start,
+    end: Math.min(total, start + GROUP_PAGE_SIZE),
+    total,
+  };
+}
+
+function groupPageControls(r, page, c) {
+  const t = c.t;
+  const button = (direction, label, nextPage) => div().id(`grp-page-${direction}-${r.id}`)
+    .flex_none().px(7).py(3).rounded(5).cursor_pointer().text_size(10.5).text_color(t.muted)
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .on_click((_e, cx) => { cx.stop_propagation(); c.setGroupPage?.(r.id, nextPage, page.pageCount, cx); })
+    .child(label);
+  return h_flex().id(`grp-page-${r.id}`).h(26).px(4).gap(6).items_center()
+    .child(div().flex_1().text_size(10.5).text_color(t.dim).child(`${page.start + 1}–${page.end} of ${page.total}`))
+    .when(page.page > 0, (e) => e.child(button("older", "Older", page.page - 1)))
+    .when(page.page < page.pageCount - 1, (e) => e.child(button("newer", "Newer", page.page + 1)));
+}
+
 // A work group: a semantic phase tile and a summary row; open, its cards hang
 // off a hairline rail, only a few px apart. The running group shows its live
 // card; a finished one is closed unless it failed.
@@ -507,7 +540,9 @@ function group(r, c) {
   const s = groupSummary(r.items);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const hovered = Boolean(c.groupHovered?.(r.id));
-  const members = groupCards(r, open, c.children);
+  const anim = c.groupAnim(r.id);
+  const members = groupCards(r, open, c.children, open ? Infinity : GROUP_PAGE_SIZE);
+  const page = open || anim?.target === "close" ? groupPage(r, c) : null;
   const head = h_flex().id(`grp-${r.id}`).h(30).px(4).gap(7).items_center().rounded(8).cursor_pointer()
     .text_size(12.5).text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
     .on_hover((on, cx) => c.setGroupHover?.(r.id, on, cx))
@@ -518,9 +553,10 @@ function group(r, c) {
     .when(s.failed || s.declined, (e) => e.child(statusIcon(s.failed ? "error" : "declined", t, 12)));
   // Opening and closing animate the cards' height (main.js `groupAnim`):
   // an explicit height that changes once, with a native transition.
-  const anim = c.groupAnim(r.id);
-  const shownMembers = anim?.target === "close" ? r.items : members;
+  const expandedMembers = page?.items ?? r.items;
+  const shownMembers = anim?.target === "close" ? expandedMembers : open && page ? expandedMembers : members;
   let inner = null;
+  let pageControls = null;
   if (shownMembers.length) {
     const cardsList = v_flex().w_full().gap(3).pt(2)
       .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))));
@@ -536,6 +572,7 @@ function group(r, c) {
         c,
         content: cardsList,
       });
+      if (page && open) pageControls = groupPageControls(r, page, c);
     } else {
       inner = cardsList.id(`grp-cards-${r.id}`).flex_none()
         .on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx));
@@ -547,9 +584,10 @@ function group(r, c) {
     body = div().id(`grp-body-${r.id}`).overflow_hidden().h(h).opacity(anim.target === "close" && anim.step === 1 ? 0 : 1)
       .transition("height", { duration: 160, easing: "ease-out" }).transition("opacity", { duration: 160, easing: "ease-out" }).child(body);
   }
+  const pageBar = pageControls ? railBody(div().py(2).child(pageControls), c) : null;
   return v_flex()
     .child(head)
-    .children(body ? [body] : []);
+    .children([pageBar, body].filter(Boolean));
 }
 
 // Active and failed agent cards stay outside a folded work group. The phase

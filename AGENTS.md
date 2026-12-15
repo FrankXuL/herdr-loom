@@ -37,6 +37,7 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 - Python script tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
 - Herdr mod validation (when `herdr-app` is installed): `herdr-app check mods/<mod>`.
 - Keep working-draft notes in `docs/dev/` out of unrelated feature/fix commits.
+- **Primary workspace & worktree workflow**: Keep the primary checkout clean on the latest `main` (`git pull --ff-only origin main`). Do all feature, bug-fix, and experiment development in a dedicated `git worktree` (for example `git worktree add ../herdr-quartz-<topic> -b <branch> main`); integrate back into `main` only after verification passes, then prune the temporary worktree.
 - Commit identity for this repository is `FrankXuL <FrankXuL@users.noreply.github.com>`.
 
 ## Agent skills

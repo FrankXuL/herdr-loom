@@ -759,7 +759,59 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     }
   }
 
-  return { installedProviders: listProviders, now: () => Date.now(), startHost };
+  // Follow a host this adapter did not start: a promoted Delegated Session's
+  // own tab owns it, so this only opens an `attachOnly` observation client on
+  // the live terminal. `close()` disconnects; the host keeps running.
+  async function attachHost({ id, terminal, onUpdate }) {
+    if (!validChatId(id)) throw new Error(`invalid delegated chat id: ${id}`);
+    if (!terminal) throw new Error("attachHost needs the live host's terminal");
+    const hostCwd = typeof cwd === "function" ? cwd() : cwd;
+    const ready = deferred();
+    let host;
+    const connection = new Connection({
+      chat: id,
+      cwd: hostCwd,
+      attachOnly: true,
+      onRecord: (rec) => {
+        host?.record(rec);
+        if (rec.t === "snapshot") ready.resolve(rec);
+      },
+      onChange: () => host?.connectionChanged(),
+    });
+    host = new DelegatedHost({ cx, connection, onUpdate });
+    connection.start(cx);
+    let stopWaiting = false;
+    try {
+      await Promise.race([
+        ready.promise,
+        (async () => {
+          const startedAt = Date.now();
+          while (!stopWaiting && Date.now() - startedAt < DELEGATION_START_MS) await cx.sleep(100);
+          if (!stopWaiting) throw new Error("delegated host observe connection timed out");
+        })(),
+      ]);
+    } catch (error) {
+      host.close();
+      throw error;
+    } finally {
+      stopWaiting = true;
+    }
+    const alive = () => host.isAlive()
+      && !terminals().some((t) => t.address === terminal && t.state !== "live");
+    return {
+      address: terminal,
+      observer: true,
+      answer: (payload) => host.answer(payload),
+      stop: () => host.stop(),
+      close: () => host.close(),
+      // The tab's host is not this client's to end: shutdown degrades to a
+      // disconnect so no caller can ever kill a promoted tab's host.
+      shutdown: () => host.close(),
+      isAlive: alive,
+    };
+  }
+
+  return { installedProviders: listProviders, now: () => Date.now(), startHost, attachHost };
 }
 
 /** Where the person's settings live (README "Configuration"); install never writes it. */

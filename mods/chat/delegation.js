@@ -180,9 +180,10 @@ function abortError(message) {
 // restores them when a scope opens. Restored sessions start cold (`host: null`)
 // and lazily relaunch their host from the saved native session file on demand.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null, persist = null }) {
+  constructor({ installedProviders, startHost, attachHost = null, now = Date.now, onChange = () => {}, openTab = null, persist = null }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
+    this.attachHost = attachHost;
     this.now = now;
     this.onChange = onChange;
     this.openTab = openTab;
@@ -291,6 +292,13 @@ export class DelegationController {
       promoted: session.promoted,
       sessionFile: session.sessionFile ?? null,
       resumable: session.status === "open" && !session.promoted && Boolean(session.sessionFile),
+      // The person's Close ended the session for good, but its saved native
+      // conversation is still on disk: the card can reopen it (Peek with
+      // `reopenClosed`). A closed session without a file has nothing to reopen.
+      reopenable: session.status === "closed" && Boolean(session.sessionFile),
+      // Whether the Primary Agent started this session autonomously (ADR-0004).
+      // Persisted in the sidecar so a Chat reload recognizes its own sessions.
+      autonomous: session.autonomous === true,
       terminal: host?.address ?? null,
       // Approvals belong to a live host: without one nothing can answer them.
       dialog: host ? session.dialog : null,
@@ -301,9 +309,19 @@ export class DelegationController {
   // Where to attach a Peek dialog: the warm host's terminal, so the dialog
   // reads the same continuous history the next Delegation Run continues. A cold
   // session is lazily relaunched on its saved session file first.
-  async peek(id) {
+  //
+  // A session the person Closed stays closed by default (an old card is only a
+  // snapshot). `reopenClosed: true` — the card's Reopen — brings it back as an
+  // open, resumable session on its saved native conversation.
+  async peek(id, { reopenClosed = false } = {}) {
     const session = this.sessions.get(id);
-    if (!session || session.status !== "open") return null;
+    if (!session) return null;
+    const wasClosed = session.status === "closed";
+    if (wasClosed) {
+      if (!reopenClosed || !session.sessionFile) return null;
+      this.#reopen(session);
+    }
+    if (session.status !== "open") return null;
     // A promoted session lives in its own Chat tab, which owns its host. Peek
     // only reports where that conversation is so the caller can focus it.
     if (session.promoted) {
@@ -321,6 +339,9 @@ export class DelegationController {
       try {
         await this.#hostFor(session);
       } catch {
+        // Reopening a Closed card failed before its host came up: keep it
+        // closed instead of leaving a dead session open in `@` and the sidecar.
+        if (wasClosed) this.#rollbackReopen(session);
         return { chat: session.id, provider: session.provider, terminal: null, reason: "failed" };
       }
       // The card now has a live terminal: let it and the sidebar redraw.
@@ -404,7 +425,58 @@ export class DelegationController {
     return { ok: true, chat: session.id, terminal, provider: session.provider, label: session.label };
   }
 
-  #newSession(provider) {
+  // A promoted session lives in its own Chat tab, whose view owns the host. A
+  // parent Chat can still follow that conversation: `attachHost` opens a
+  // read-only client onto the already live host (`attachOnly`), so the tab's
+  // later turns keep updating this Chat's single card. The tab's host is never
+  // this Chat's to end: closing or switching scope only disconnects the client.
+  async attachPromoted(id, terminal) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "open" || !session.promoted) return false;
+    if (!this.attachHost || !terminal || this.closed) return false;
+    if (session.starting || session.attaching || this.#aliveHost(session)) return false;
+    const attaching = (async () => {
+      const host = await this.attachHost({
+        id: session.id,
+        terminal,
+        provider: session.provider,
+        onUpdate: (update, runId) => this.#applyUpdate(session, update, runId),
+      });
+      if (this.closed || session.retired || this.sessions.get(id) !== session
+        || session.status !== "open" || !session.promoted || session.host) {
+        try { host?.close?.(); } catch {}
+        return false;
+      }
+      session.host = host;
+      session.observer = true;
+      this.onChange(this.runs);
+      return true;
+    })();
+    session.attaching = attaching;
+    try {
+      return await attaching;
+    } finally {
+      if (session.attaching === attaching) session.attaching = null;
+    }
+  }
+
+  // The parent Chat lets go of a promoted session's host client: a disconnect,
+  // never a shutdown. The tab (or the paneless host it left running) is not the
+  // parent's to end. `observers` limits this to clients this Chat attached for
+  // a tab it does not own (a Chat close keeps its own promotion client as it
+  // always did).
+  #disconnectPromoted(session, { observers = false } = {}) {
+    if (!session?.promoted) return;
+    if (observers && !session.observer) return;
+    const host = session.host;
+    session.observer = false;
+    session.host = null;
+    session.dialog = null;
+    session.waiting = null;
+    try { host?.close?.(); } catch {}
+  }
+
+  #newSession(provider, { autonomous = false } = {}) {
     const ordinal = (this.nextByProvider.get(provider) ?? 0) + 1;
     this.nextByProvider.set(provider, ordinal);
     const id = `s-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
@@ -412,6 +484,7 @@ export class DelegationController {
     const session = {
       id, provider, ordinal, label,
       status: "open", promoted: false, sessionFile: null,
+      autonomous: autonomous === true,
       host: null, starting: null, runIds: [],
       dialog: null, waiting: null,
     };
@@ -456,7 +529,10 @@ export class DelegationController {
   // session runs); Alt+Enter sends `mode: "followUp"` (queued after this turn).
   // `anchorItemId` is the Primary Agent's newest top-level item at dispatch:
   // the sidecar restores this run exactly after it, whatever the clocks did.
-  async dispatch({ provider, sessionId, target, text, images = [], mode = "auto", anchorItemId = null }) {
+  // `autonomous` marks a session the Primary Agent started through the opt-in
+  // bridge (ADR-0004): the marker follows the session into the sidecar so a Chat
+  // reload can keep continuing its own sessions and still never a manual one.
+  async dispatch({ provider, sessionId, target, text, images = [], mode = "auto", anchorItemId = null, autonomous = false }) {
     if (this.closed) throw new Error("Delegation controller is closed");
     const requested = target ?? (sessionId ? { kind: "session", id: sessionId } : { kind: "provider", provider });
     let session;
@@ -467,7 +543,7 @@ export class DelegationController {
       if (this.#unresumableCold(session)) throw new Error("That Delegated Session has no saved conversation to resume yet");
     } else {
       if (!requested.provider) throw new Error("A new task needs a provider");
-      session = this.#newSession(requested.provider);
+      session = this.#newSession(requested.provider, { autonomous });
     }
 
     const ts = this.now();
@@ -749,6 +825,32 @@ export class DelegationController {
     return true;
   }
 
+  // Reopen a session the person Closed: it becomes an open, resumable session
+  // again (its warm host is relaunched lazily on the saved native conversation).
+  // Its runs stop reading as sessionClosed, so the card can show Peek / ↗ Tab.
+  #reopen(session) {
+    session.status = "open";
+    session.retired = false;
+    controllers.set(session.id, this);
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (run) run.sessionClosed = false;
+    }
+    this.onChange(this.runs);
+    this.#persist();
+  }
+
+  #rollbackReopen(session) {
+    session.status = "closed";
+    this.#release(session);
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (run) run.sessionClosed = true;
+    }
+    this.onChange(this.runs);
+    this.#persist();
+  }
+
   // The person's explicit Close on a card: end the session for good. It leaves
   // the `@` list, its runs record `sessionClosed`, and a restart must not offer
   // to resume it.
@@ -861,7 +963,9 @@ export class DelegationController {
     const leaving = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     await Promise.all(leaving.map((session) => this.#suspendSession(session)));
     // A promoted session's host belongs to its own tab: it is dropped from this
-    // scope's bookkeeping, never shut down here.
+    // scope's bookkeeping, never shut down here. Only the observation client
+    // this Chat attached is disconnected.
+    for (const session of this.sessionOrder) this.#disconnectPromoted(session);
     for (const session of this.sessionOrder) this.#release(session);
     this.runs = [];
     this.runById = new Map();
@@ -899,6 +1003,7 @@ export class DelegationController {
           label: descriptor.label,
           status: descriptor.status,
           promoted: descriptor.promoted === true,
+          autonomous: descriptor.autonomous === true,
           sessionFile: descriptor.sessionFile ?? null,
           host: null,
           starting: null,
@@ -944,10 +1049,13 @@ export class DelegationController {
   }
 
   // What the sidecar records: descriptors and run snapshots, no live handles.
+  // `autonomous: true` is written only for autonomous sessions, so a manifest
+  // written before the marker existed stays byte-compatible (SIDECAR_VERSION 1).
   #snapshot() {
     return {
-      sessions: this.sessionOrder.map(({ id, provider, ordinal, label, sessionFile, status, promoted }) => ({
+      sessions: this.sessionOrder.map(({ id, provider, ordinal, label, sessionFile, status, promoted, autonomous }) => ({
         id, provider, ordinal, label, sessionFile: sessionFile ?? null, status, promoted: promoted === true,
+        ...(autonomous === true ? { autonomous: true } : {}),
       })),
       runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed }) => ({
         id, sessionId, provider, label, ts, anchorItemId: anchorItemId ?? null, text,
@@ -969,6 +1077,9 @@ export class DelegationController {
     if (this.closed) return this.closePromise ?? Promise.resolve();
     this.closed = true;
     for (const session of this.sessionOrder) this.#release(session);
+    // Promoted sessions stay warm in their own tabs; this Chat only drops the
+    // observation clients it attached (a disconnect, never a shutdown).
+    for (const session of this.sessionOrder) this.#disconnectPromoted(session, { observers: true });
     const sessions = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     this.closePromise = Promise.all(sessions.map((session) => this.#suspendSession(session)))
       .then(() => {

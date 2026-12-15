@@ -557,7 +557,7 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
 
   const state = { promoted: true, provider: "codex", label: "codex #1", terminal: null, resumable: false };
   async function scenario({ tab = null, registry = null, host = null } = {}) {
-    const calls = { run: [], opened: [], flashes: [], reopens: 0, overlays: [] };
+    const calls = { run: [], opened: [], flashes: [], reopens: 0, overlays: [], attached: [] };
     const view = {
       delegation: {
         sessionState: (id) => (id === "s-1" ? state : null),
@@ -569,6 +569,7 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
       cwd: "/work",
       store: { state: { cwd: "/work" } },
       flash: (text) => calls.flashes.push(text),
+      attachPromotedSession: async (id, terminal) => calls.attached.push([id, terminal]),
       openDelegationTab: async (target) => calls.opened.push(target),
       debug: { mark() {} },
       delegationOpenError: () => "can't open",
@@ -595,11 +596,13 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
   const focused = await scenario({ tab: openTab });
   assert.deepEqual(focused.run, [["tab.select", { id: "t1" }], ["pane.focus", { pane: "p1" }]]);
   assert.equal(focused.reopens, 0, "a live tab is focused, never relaunched");
+  assert.deepEqual(focused.attached, [["s-1", "t-child"]], "the focused tab's host is observed so this card keeps following it");
   assert.deepEqual(focused.flashes, []);
 
   const reused = await scenario({ registry: { chat: "s-1", terminal: "t-child" }, host: { address: "t-child" } });
   assert.deepEqual(reused.opened, [{ chat: "s-1", terminal: "t-child", provider: "codex", label: "codex #1" }],
     "a closed tab reattaches to the paneless host that still runs");
+  assert.deepEqual(reused.attached, [["s-1", "t-child"]], "a reattached paneless host is observed as well");
   assert.equal(reused.reopens, 0, "and does not start a second host");
   assert.deepEqual(reused.flashes, []);
 
@@ -607,4 +610,34 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
   assert.deepEqual(relaunched.flashes, ["Reopening Delegated Session…"]);
   assert.equal(relaunched.reopens, 1, "only a missing tab and host reach the lazy relaunch");
   assert.deepEqual(relaunched.opened, [{ ok: true, chat: "s-1", terminal: "t-new", provider: "codex", label: "codex #1" }]);
+});
+
+test("a reloaded parent Chat reattaches observers to promoted tabs that still run", async () => {
+  const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
+  const body = methodBody(mainSource, "  async attachPromotedTabs() {");
+  const attachPromotedTabs = new Function(
+    "readRegistry", "registeredHost",
+    `return async function attachPromotedTabs() {${body}};`,
+  );
+
+  const attached = [];
+  const view = {
+    delegation: {
+      sessionOrder: [
+        { id: "s-live", status: "open", promoted: true },
+        { id: "s-manual", status: "open", promoted: false },
+        { id: "s-closed", status: "closed", promoted: true },
+        { id: "s-dead", status: "open", promoted: true },
+      ],
+    },
+    attachPromotedSession: async (id, terminal) => attached.push([id, terminal]),
+  };
+  const method = attachPromotedTabs(
+    async (id) => ({ chat: id, terminal: `t-${id}` }),
+    (entry) => (entry.terminal === "t-s-live" ? { address: entry.terminal } : null),
+  );
+
+  await method.call(view);
+  assert.deepEqual(attached, [["s-live", "t-s-live"]],
+    "only a promoted session whose registered host still runs is observed after the reload");
 });

@@ -87,6 +87,10 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
       sessionFile: optionalText(entry.sessionFile),
       status: SESSION_STATUS.has(entry.status) ? entry.status : "closed",
       promoted: entry.promoted === true,
+      // Optional and additive: a manifest written before this field existed is
+      // an all-manual Chat, so a restored session can never be mistaken for one
+      // the Primary Agent started autonomously (ADR-0004).
+      autonomous: entry.autonomous === true,
     });
   }
 

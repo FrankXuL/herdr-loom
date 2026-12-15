@@ -559,7 +559,7 @@ export class AutonomousDelegation {
 
     let expectedProvider = provider;
     if (sessionId) {
-      if (!this.ownedSessions.has(sessionId)) {
+      if (!this.#owned(sessionId)) {
         throw new DelegationError("invalid_target", "Autonomous delegation can only continue an open, unpromoted Delegated Session started autonomously in this Chat");
       }
       const state = this.controller.sessionState?.(sessionId) ?? null;
@@ -614,7 +614,7 @@ export class AutonomousDelegation {
     };
     const request = sessionId
       ? { sessionId, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) }
-      : { provider, text, images: [], mode: "auto", ...(anchorItemId ? { anchorItemId } : {}) };
+      : { provider, text, images: [], mode: "auto", autonomous: true, ...(anchorItemId ? { anchorItemId } : {}) };
     try {
       pending = this.controller.dispatch(request);
     } catch (error) {
@@ -634,6 +634,24 @@ export class AutonomousDelegation {
     if (!sessionId && run.sessionId) this.ownedSessions.add(run.sessionId);
     // Background work: never await cold host startup or run completion here.
     return { runId: run.id, sessionId: run.sessionId, provider: run.provider, label: run.label, status: "starting" };
+  }
+
+  // A session this Chat's Primary Agent may continue: one it started in this
+  // live window, or one the sidecar restored as autonomous (a mod reload or a
+  // restart). A manual `@agent` session carries no marker and is never owned.
+  #owned(sessionId) {
+    if (this.ownedSessions.has(sessionId)) return true;
+    return this.controller.sessionState?.(sessionId)?.autonomous === true;
+  }
+
+  // Every continuable autonomous session id: the live window's plus any the
+  // restored scope marked autonomous.
+  #ownedIds() {
+    const ids = new Set(this.ownedSessions);
+    for (const [id, session] of this.controller.sessions ?? []) {
+      if (session.autonomous === true) ids.add(id);
+    }
+    return ids;
   }
 
   #reject(code, reason) {
@@ -709,7 +727,7 @@ export class AutonomousDelegation {
   listSessions() {
     const sessions = [];
     const runs = this.controller.runs ?? [];
-    for (const sessionId of this.ownedSessions) {
+    for (const sessionId of this.#ownedIds()) {
       const state = this.controller.sessionState?.(sessionId) ?? null;
       if (!state || state.status !== "open" || state.promoted) continue;
       if (!state.terminal && !state.resumable) continue;

@@ -642,6 +642,9 @@ export function delegation(r, c) {
   // A restored or previously closed Delegated Session is cold until a click
   // asks for it: Peek and ↗ Tab relaunch it on its saved native session file.
   const resumable = Boolean(session?.resumable);
+  // The person Closed it, but its saved native conversation is still on disk:
+  // the card can reopen it, and its header is clickable for that.
+  const reopenable = Boolean(session?.reopenable);
   const peekable = Boolean(run.sessionId) && !run.sessionClosed;
   const promotable = peekable && (Boolean(terminal) || resumable) && !promoted;
   // A finished run's result or error that actually has text can be quoted back
@@ -649,7 +652,7 @@ export function delegation(r, c) {
   const quotableText = [run.result, run.error].map((value) => detailText(value).trim()).find(Boolean) ?? "";
   const quotable = Boolean(quotableText) && !active;
   const head = h_flex().id(`delegation-${run.id}`).h(34).px(10).gap(8).items_center()
-    .when(peekable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+    .when(peekable || reopenable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => c.peekDelegation?.(run.sessionId, cx)))
     .child(providerIcon(run.provider, 14))
     .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(label))
@@ -665,6 +668,9 @@ export function delegation(r, c) {
     .when(peekable && !promoted, (e) => e.child(h_flex().id(`delegation-peek-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Open this Delegated Session's full history in Peek")
       .child("Peek").on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })))
+    .when(reopenable, (e) => e.child(h_flex().id(`delegation-reopen-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover)).tooltip("Reopen this Delegated Session on its saved conversation")
+      .child("Reopen").on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })))
     .when(promotable, (e) => e.child(h_flex().id(`delegation-tab-${run.id}`).flex_none().px(7).h(22).items_center().rounded(6)
       .cursor_pointer().text_size(11.5).text_color(t.dim).hover((s) => s.bg(t.hover)).tooltip("Promote this Delegated Session into its own Chat tab")
       .child("↗ Tab").on_click((_e, cx) => { cx.stop_propagation(); c.promoteDelegation?.(run.sessionId, cx); })))

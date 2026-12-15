@@ -28,6 +28,7 @@ ADR-0002 establishes single-owner Chats with strictly user-triggered `@agent` De
   - Admitted runs consume quota immediately; `failed` and user-`stopped` runs retain their per-turn and per-chat counts and release their concurrent slot on terminal transition; gate-rejected calls consume zero quota. Per-turn counts reset on the next user message to the Primary Agent; per-Chat counts reset on restart, `/new`, `/resume`, or manually re-enabling the toggle.
 - **Autonomous-owned Delegated Session policy (`kind: "provider"` + scoped `--session` continuation)**:
   - `dispatch --provider <provider>` creates a fresh Delegated Session owned by this Chat's Primary Agent (tracked in memory per primary conversation scope, keeping `SIDECAR_VERSION = 1` unchanged).
+  - Ownership survives a mod reload or restart through one additive, optional sidecar field: an autonomous session's descriptor carries `autonomous: true` while a manual `@agent` session's descriptor omits it entirely (a manifest written before this field existed reads as all-manual). Restoration rehydrates the marker, so `--session` and `list-sessions` recognize the Chat's own autonomous sessions after a restart without ever adopting a manual one.
   - `dispatch --session <sessionId>` may continue ONLY an open, non-promoted, idle Delegated Session originally created autonomously in the same Chat scope (updating its single timeline card in place and consuming the same budget guardrails).
   - Manual `@agent` user sessions, promoted independent Chat tabs, closed sessions, foreign/unknown session IDs, and currently busy sessions (`session_busy`, preventing steer conflicts) are hard-rejected before any quota is deducted.
   - A read-only `list-sessions` action (gated by toggle on, zero quota cost) lists the continuable autonomous-owned Delegated Sessions in this Chat (`{ sessionId, provider, label, busy, turns, lastStatus, preview }`).
@@ -50,7 +51,7 @@ ADR-0002 establishes single-owner Chats with strictly user-triggered `@agent` De
 
 ## Consequences
 
-- `runtime/herdr-chat/host/main.js` remains untouched and upgradeable, and `SIDECAR_VERSION = 1` requires zero schema changes (optional `constructedBy` / `initiatedBy` audit tags live only in memory and debug logs, never in sidecar or UI).
+- `runtime/herdr-chat/host/main.js` remains untouched and upgradeable, and `SIDECAR_VERSION = 1` requires zero schema changes (the optional per-session `autonomous: true` ownership marker is additive; optional `constructedBy` / `initiatedBy` audit tags live only in memory and debug logs, never in sidecar or UI).
 - All five built-in providers share one uniform invocation and opt-in wiring contract with zero extra long-lived broker daemons or listening ports inside QuickJS.
 - Autonomous Delegation Runs are indistinguishable in timeline cards, Quote Chip visuals, approvals, Peek, promotion, and `mods/wb-agents` from manual `@agent` Delegation Runs, while users can freely take over autonomous Delegated Sessions via `@`, Peek, or promotion without the Primary Agent ever writing back into them.
 - All prior Wayfinder decisions backing this ADR live in [Map: Primary Agent autonomous delegation with enhanced Quote Chips](https://github.com/FrankXuL/herdr-loom/issues/7).

@@ -71,7 +71,7 @@ test("dispatch returns a synchronous non-blocking acceptance and starts a fresh 
   assert.equal(files.length, 1);
   const manifest = JSON.parse(await readFile(path.join(h.stateDir, "delegations", files[0]), "utf8"));
   assert.equal(manifest.version, SIDECAR_VERSION);
-  assert.deepEqual(Object.keys(manifest.sessions[0]).sort(), ["id", "label", "ordinal", "promoted", "provider", "sessionFile", "status"].sort());
+  assert.deepEqual(Object.keys(manifest.sessions[0]).sort(), ["autonomous", "id", "label", "ordinal", "promoted", "provider", "sessionFile", "status"].sort());
   assert.deepEqual(Object.keys(manifest.runs[0]).sort(), ["anchorItemId", "error", "id", "label", "provider", "result", "sessionClosed", "sessionId", "status", "text", "ts"].sort());
 });
 
@@ -145,10 +145,14 @@ test("autonomous continuation allows idle unpromoted autonomous sessions and rej
   assert.equal(afterClose.code, 2);
   assert.equal(afterClose.body.error.code, "invalid_target");
 
+  // Another autonomous session: a real /new retires the leaving scope and
+  // restores the arriving one, so the old session is no longer in this
+  // controller at all and cannot be continued.
   const scoped = await cli(["dispatch", "--provider", "claude", "--instruction", "Scope test"], h.env);
   assert.equal(scoped.code, 0, scoped.stdout + scoped.stderr);
   h.adapter.channel(scoped.body.sessionId)({ status: "completed", result: "Done" }, scoped.body.runId);
   await h.auto.sessionChanged();
+  await h.controller.setPrimarySession("/native/other-primary.jsonl");
   const afterScope = await cli(["dispatch", "--session", scoped.body.sessionId, "--instruction", "Leak"], h.env);
   assert.equal(afterScope.code, 2);
   assert.equal(afterScope.body.error.code, "invalid_target");

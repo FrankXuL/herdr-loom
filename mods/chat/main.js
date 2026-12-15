@@ -64,6 +64,10 @@ const COL_WIDTH_MIN = 320;
 const COL_WIDTH_HANDLE = 8;
 const FAST_MS = 10_000; // how long a new chat or host is polled fast (100 ms) for its place and its host's hiding
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
+// Promoted Delegated Session chat id → the tab that already shows it (written by
+// that tab's own Chat view, read by the sidebar). A click focuses the tab
+// instead of opening a second Peek view onto the same host.
+const PROMOTED_TABS_KEY = "quartz.chat.promotedTabs";
 let VIEWS = 0;
 
 // The delegation sidecar's file access (ADR-0001). Reads tolerate a missing
@@ -482,6 +486,35 @@ export default class HerdrChat extends View {
     return this.place ? panes().find((p) => p.pane === this.place.pane) ?? null : null;
   }
 
+  // A Delegated Session promoted into its own Chat tab (`↗ Tab`) publishes where
+  // that tab is, so the sidebar's click can focus it. Only the promoted tab
+  // view writes its own entry; a Peek dialog never registers.
+  registerPromotedTab() {
+    if (!this.sub || this.peekMode) return;
+    const me = this.myPane();
+    const all = shared(PROMOTED_TABS_KEY) ?? {};
+    const current = all[this.chat];
+    if (!me) {
+      if (!current) return;
+      const next = { ...all };
+      delete next[this.chat];
+      setShared(PROMOTED_TABS_KEY, next);
+      return;
+    }
+    if (current?.tab === me.tab && current?.pane === me.pane && current?.terminal === this.sub) return;
+    setShared(PROMOTED_TABS_KEY, { ...all, [this.chat]: { tab: me.tab, pane: me.pane, terminal: this.sub } });
+  }
+
+  unregisterPromotedTab() {
+    if (!this.sub || this.peekMode) return;
+    const all = shared(PROMOTED_TABS_KEY) ?? {};
+    const current = all[this.chat];
+    if (!current || (this.place?.pane && current.pane !== this.place.pane)) return;
+    const next = { ...all };
+    delete next[this.chat];
+    setShared(PROMOTED_TABS_KEY, next);
+  }
+
   hostPane() {
     const term = this.conn.hostTerminal();
     return term ? panes().find((p) => p.terminal === term.address) ?? null : null;
@@ -529,6 +562,7 @@ export default class HerdrChat extends View {
   tick(cx) {
     if (this.autonomous?.isEnabled() && !this.autonomous.looping) this.runAutonomousWatch(cx);
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
+    if (!this.peekMode) this.registerPromotedTab();
     this.applyZoom();
     if (this.store.loaded && !this.sub) this.renameTab();
     const me = this.myPane();
@@ -1034,6 +1068,9 @@ export default class HerdrChat extends View {
           } catch (e) {
             this.log(`delegations scope: ${message(e)}`);
           }
+          // Promoted sessions may still run in their own tabs: follow them so
+          // this Chat's cards stay live after the reload.
+          await this.attachPromotedTabs();
           // Runs retired with the leaving scope can never reach a terminal
           // transition: release their concurrent slots now.
           this.autonomous?.reapRuns(this.delegation.runs);
@@ -2269,6 +2306,8 @@ export default class HerdrChat extends View {
             run("tab.select", { id: open.tab });
             run("pane.focus", { pane: open.pane });
             this.lastPeek = { chat: sessionId, terminal: open.props.subagent };
+            // Observe in the background so a slow/busy host never blocks focusing the tab.
+            void this.attachPromotedSession(sessionId, open.props.subagent);
             return;
           }
           // Its tab was closed, but the paneless host may still run: attach a
@@ -2283,6 +2322,7 @@ export default class HerdrChat extends View {
               label: state.label,
             });
             this.lastPeek = { chat: sessionId, terminal: host.address };
+            void this.attachPromotedSession(sessionId, host.address);
             return;
           }
           // Both the tab and its host are gone: relaunch the saved conversation.
@@ -2296,9 +2336,12 @@ export default class HerdrChat extends View {
           this.lastPeek = opened;
           return;
         }
+        // A closed card keeps its saved conversation: Reopen brings the session
+        // back to open before Peek attaches to it.
+        if (state?.reopenable) this.flash("Reopening Delegated Session…", cx);
         // Relaunching a cold session takes a moment: say so before the wait.
-        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
-        const target = await this.delegation?.peek(sessionId);
+        else if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
+        const target = await this.delegation?.peek(sessionId, { reopenClosed: true });
         if (!target?.terminal) {
           this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
             : "That Delegated Session isn't running yet", cx);
@@ -2318,6 +2361,29 @@ export default class HerdrChat extends View {
       this.debug.mark();
       cx.notify();
     });
+  }
+
+  // A promoted Delegated Session's tab keeps its host: attach an observation
+  // client so this Chat's single card follows the tab's later turns. Attaching
+  // twice, or to a session that already has a host, is a no-op.
+  async attachPromotedSession(sessionId, terminal) {
+    if (!this.delegation || !terminal) return;
+    try {
+      await this.delegation.attachPromoted(sessionId, terminal);
+    } catch (e) {
+      this.log(`attach promoted ${sessionId}: ${message(e)}`);
+    }
+  }
+
+  // After the primary scope is restored (a Chat reload or a /resume), a promoted
+  // Delegated Session may still run in its own tab: attach its observers so its
+  // later turns keep updating this Chat's card.
+  async attachPromotedTabs() {
+    for (const session of this.delegation?.sessionOrder ?? []) {
+      if (session.status !== "open" || !session.promoted) continue;
+      const host = registeredHost(await readRegistry(session.id));
+      if (host) await this.attachPromotedSession(session.id, host.address);
+    }
   }
 
   delegationOpenError(reason) {
@@ -2991,6 +3057,7 @@ export default class HerdrChat extends View {
 
   close() {
     if (this.viewer || this.termbar) return;
+    this.unregisterPromotedTab();
     this.contextPublisher?.close();
     owners.delete(this.uid);
     this.autonomous?.shutdown?.().catch?.((error) => this.log(`autonomous delegation shutdown: ${error?.message ?? error}`));

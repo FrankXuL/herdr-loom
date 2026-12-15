@@ -200,6 +200,41 @@ test("a Delegated Session card closes the whole session once and hides Close aft
     "a closed session no longer offers Close");
 });
 
+test("a Closed session with a saved conversation offers Reopen instead of Peek", () => {
+  const hasClick = (node) => Object.prototype.hasOwnProperty.call(node, "onClick");
+  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#06c" };
+  const peeks = [];
+  const cx = { stop_propagation() {} };
+  const run = { id: "run-d", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Done", sessionClosed: true };
+  const context = (session) => ({
+    t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation() {},
+    delegationSession: () => session,
+    peekDelegation: (id, eventCx) => peeks.push([id, eventCx]),
+  });
+
+  const element = renderDelegation({ id: run.id, kind: "delegation", run }, context({
+    status: "closed", reopenable: true, terminal: null, promoted: false, resumable: false, sessionFile: "/native/closed.jsonl",
+  }));
+  const reopen = allNodes(element).find((node) => node._id === "delegation-reopen-run-d");
+  assert.ok(hasClick(reopen), "a closed card whose conversation is on disk offers Reopen");
+  reopen.onClick({}, cx);
+  assert.deepEqual(peeks, [["s-1", cx]]);
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-peek-run-d"), false, "Reopen replaces Peek on a closed card");
+
+  const head = allNodes(element).find((node) => node._id === "delegation-run-d");
+  assert.ok(hasClick(head), "the card's header reopens it too");
+  head.onClick({}, cx);
+  assert.equal(peeks.length, 2);
+
+  const inert = renderDelegation({ id: run.id, kind: "delegation", run }, context({
+    status: "closed", reopenable: false, terminal: null, promoted: false, resumable: false, sessionFile: null,
+  }));
+  assert.equal(allNodes(inert).some((node) => node._id === "delegation-reopen-run-d"), false,
+    "a closed card with no saved conversation has nothing to reopen");
+  const inertHead = allNodes(inert).find((node) => node._id === "delegation-run-d");
+  assert.equal(hasClick(inertHead), false, "and its header stays inert");
+});
+
 test("each Delegation Run card of one session gets its own Close element id", () => {
   const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0" };
   const context = { t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation() {} };

@@ -68,6 +68,40 @@ export function mentionItems(targets, files, query, currentProvider = null, labe
   return [...list, ...(files ?? [])];
 }
 
+// A Group Chat's leading @ menu lists only members: the active Group Members in
+// the order they were last addressed (their list already is MRU), each with its
+// live status, then one `New member` row per installed provider. Filtering keeps
+// that order instead of re-ranking, so a just-used member stays on top.
+const mentions = (query, ...values) => {
+  const q = String(query ?? "").trim().toLowerCase();
+  return !q || values.some((value) => String(value ?? "").toLowerCase().includes(q));
+};
+
+export function groupMentionItems(members, providers, query, labelFor = defaultProviderLabel) {
+  const list = [];
+  const seenMembers = new Set();
+  for (const entry of members ?? []) {
+    const id = entry?.id;
+    if (!id || seenMembers.has(id)) continue;
+    const provider = entry.provider ?? "";
+    const label = entry.label ?? labelFor(provider);
+    if (!mentions(query, provider, label)) continue;
+    seenMembers.add(id);
+    list.push({ kind: "member", id, provider, label, status: entry.status ?? "cold" });
+  }
+  const fresh = [];
+  const seenProviders = new Set();
+  for (const entry of providers ?? []) {
+    const provider = typeof entry === "string" ? entry : entry?.provider;
+    if (!provider || seenProviders.has(provider)) continue;
+    seenProviders.add(provider);
+    const label = (typeof entry === "object" && entry?.label) || labelFor(provider);
+    if (!mentions(query, provider, label)) continue;
+    fresh.push({ kind: "newMember", provider, label });
+  }
+  return [...list, ...fresh];
+}
+
 function normalizeTarget(target, labelFor) {
   if (typeof target === "string") return target ? { kind: "provider", provider: target, label: labelFor(target) } : null;
   if (!target?.provider) return null;
@@ -82,6 +116,7 @@ function defaultProviderLabel(provider) {
 }
 
 const SOURCE = { builtin: "", extension: "ext", prompt: "prompt", skill: "skill" };
+const MEMBER_WORD = { working: "Working", blocked: "Needs you", idle: "Idle", cold: "Cold", closed: "Closed" };
 
 // The card every menu and picker sits in. `o`: {id, onWheel(dy, cx), onOutside(cx)}; dy in layout px.
 function card(t, o) {
@@ -114,9 +149,16 @@ export function menuView(menu, t, o) {
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(it.description ?? ""))
         .when(Boolean(key), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(key)))
         .when(Boolean(SOURCE[it.source]), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(SOURCE[it.source])));
-    } else if (menu.kind === "mentions" && it?.kind === "provider") {
+    } else if (menu.kind === "mentions" && it?.kind === "member") {
+      // A Group Member: who, and what it is doing right now.
+      const color = it.status === "blocked" ? t.blocked : it.status === "working" ? t.working : it.status === "idle" ? t.ansi2 : t.dim;
+      row = row.child(icon("bot", 12).text_color(t.accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label ?? it.provider))
+        .child(div().flex_none().text_size(10.5).text_color(color).child(MEMBER_WORD[it.status] ?? "Cold"));
+    } else if (menu.kind === "mentions" && (it?.kind === "newMember" || it?.kind === "provider")) {
       row = row.child(icon("sparkles", 12).text_color(t.accent))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(`New task · ${it.label ?? it.provider}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground)
+          .child(`${menu.group || it.kind === "newMember" ? "New member" : "New task"} · ${it.label ?? it.provider}`))
         .when(it.current, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("current provider")));
     } else if (menu.kind === "mentions" && it?.kind === "session") {
       row = row.child(icon("bot", 12).text_color(t.accent))

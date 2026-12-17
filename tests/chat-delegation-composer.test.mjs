@@ -552,7 +552,7 @@ test("child chats keep file mentions and normal sends without delegation provide
   assert.match(mainSource, /if\s*\(!this\.sub\)\s*\{[\s\S]*?this\.delegation\s*=\s*new DelegationController\(/,
     "only a primary agent chat should own a delegation controller");
   const delegationProviders = extractMethod(mainSource, "  delegationProviders() {", { message: (error) => error?.message ?? String(error) });
-  const updateMenu = extractMethod(mainSource, "  updateMenu(cx) {", {
+  const updateMenu = extractMethod(mainSource, "  updateMenu(cx, forced = null) {", {
     mentionItems(providers, files) { seen.providers = providers; return files; },
   });
   const seen = {};
@@ -563,6 +563,7 @@ test("child chats keep file mentions and normal sends without delegation provide
   const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
   const child = {
     composer,
+    groupMode: false,
     delegation: null,
     delegationProviders,
     req: async () => ({ files: ["src/main.js"] }),

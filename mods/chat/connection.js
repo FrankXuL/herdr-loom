@@ -855,6 +855,133 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
   return { installedProviders: listProviders, now: () => Date.now(), startHost };
 }
 
+/**
+ * A Group Member's host (spec #34 Phase 2C, ADR-0005): one single-provider
+ * `herdr-chat-host` of its own, with its own `chats/<memberId>.json`, started
+ * with `--no-parent` because a Group Chat has no Primary Agent to be a child of.
+ * The labels let the workbench find it (`role=group-member`, `group=<groupId>`)
+ * and a cold relaunch resume its own native session file.
+ */
+export function groupAdapter({ cx, cwd, groupId }) {
+  const listProviders = async () => installedProviders(await readConfig());
+
+  async function startHost({ memberId, provider, label, onUpdate, sessionFile = null }) {
+    if (!validChatId(memberId)) throw new Error(`invalid Group Member id: ${memberId}`);
+    await providerRegistryReady();
+    if (!PROVIDERS.includes(provider)) throw new Error(`unknown Group Member provider: ${provider}`);
+    const hostCwd = typeof cwd === "function" ? cwd() : cwd;
+    const cfg = await readConfig();
+    const agent = cfg.agent(provider);
+    if (!cfg.host) throw new Error(`mods/${MOD}/config.json has no "host"`);
+    const env = { ...agent.env };
+    if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
+    if (cfg.hc) env.HERDR_CHAT_HC = cfg.hc;
+    const labels = [
+      `herdr-chat.chat=${memberId}`,
+      "herdr-chat.role=group-member",
+      `herdr-chat.group=${groupId}`,
+      `herdr-chat.provider=${provider}`,
+    ];
+    const args = [
+      "run", "--bg", "--json", "--keep", "--no-notify", "--no-parent",
+      "--name", memberId, "--cwd", hostCwd,
+      ...labels.flatMap((value) => ["--label", value]),
+      "--label", `herdr-chat.session-label=${label || provider}`,
+      "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
+      "serve", "--chat", memberId, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
+      ...(sessionFile ? ["--session", sessionFile] : []),
+      ...(agent.command ? [`--${provider}`, agent.command] : []),
+      ...(agent.args.length ? ["--", ...agent.args] : []),
+    ];
+    const startedAt = Date.now();
+    const started = await hc(args);
+    if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
+    let terminal;
+    try { terminal = JSON.parse(started.stdout).address; } catch {}
+    if (!terminal) throw new Error("hc run returned no Group Member terminal address");
+
+    // A registry entry left by an earlier host of this member must never be read
+    // as the one just launched: it has to name this terminal.
+    const fresh = (candidate) => {
+      if (!candidate?.pid || !candidate?.port || !candidate?.token) return false;
+      if (candidate.chat && candidate.chat !== memberId) return false;
+      if (candidate.terminal) return candidate.terminal === terminal;
+      const at = Number(candidate.startedAt);
+      return Number.isFinite(at) && at >= startedAt;
+    };
+    let entry = null;
+    while (Date.now() - startedAt < DELEGATION_START_MS) {
+      entry = await readRegistry(memberId);
+      if (fresh(entry)) break;
+      entry = null;
+      await cx.sleep(100);
+    }
+    if (!entry) {
+      await hc(["kill", terminal]).catch(() => {});
+      throw new Error("Group Member host did not become ready");
+    }
+
+    const ready = deferred();
+    let host;
+    const connection = new Connection({
+      chat: memberId,
+      cwd: hostCwd,
+      attachOnly: true,
+      onRecord: (rec) => {
+        host?.record(rec);
+        if (rec.t === "snapshot") ready.resolve(rec);
+      },
+      onChange: () => host?.connectionChanged(),
+    });
+    host = new DelegatedHost({ cx, connection, onUpdate });
+    connection.start(cx);
+    let stopWaiting = false;
+    try {
+      await Promise.race([
+        ready.promise,
+        (async () => {
+          while (!stopWaiting && Date.now() - startedAt < DELEGATION_START_MS) await cx.sleep(100);
+          if (!stopWaiting) throw new Error("Group Member host connection timed out");
+        })(),
+      ]);
+      // Graceful close (ADR-0001): ask the host to end, wait for its terminal,
+      // and only then fall back to `hc kill <terminal>`.
+      const shutdown = async () => {
+        await host.shutdown().catch(() => {});
+        const deadline = Date.now() + DELEGATION_SHUTDOWN_MS;
+        while (Date.now() < deadline && terminals().some((t) => t.address === terminal && t.state === "live")) {
+          await cx.sleep(100);
+        }
+        if (terminals().some((t) => t.address === terminal && t.state === "live")) {
+          await hc(["kill", terminal]).catch(() => {});
+        }
+      };
+      return {
+        address: terminal,
+        send: (payload) => host.send(payload),
+        answer: (payload) => host.answer(payload),
+        stop: () => host.stop(),
+        close: () => host.close(),
+        shutdown,
+        // The member's own host answers the Group Chat's `@file` menu and its
+        // warm slash commands; both read this host's state, not the group's.
+        req: (op, args, opts) => connection.req(op, args, opts),
+        store: host.store,
+        isAlive: () => host.isAlive()
+          && !terminals().some((t) => t.address === terminal && t.state !== "live"),
+      };
+    } catch (error) {
+      host.close();
+      await hc(["kill", terminal]).catch(() => {});
+      throw error;
+    } finally {
+      stopWaiting = true;
+    }
+  }
+
+  return { installedProviders: listProviders, now: () => Date.now(), startHost };
+}
+
 /** Where the person's settings live (README "Configuration"); install never writes it. */
 export const settingsPath = () => `${stateDir()}/settings.json`;
 

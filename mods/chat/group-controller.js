@@ -269,6 +269,9 @@ export class GroupController {
     this.externalRuns = new Map(); // runId → {memberId, turnId}: the Member Turn it became
     // A turn's live half (streamText / progress), keyed by run id: never durable.
     this.turnLive = new Map();
+    // The mode each open turn was sent with, so a steer supersedes a working
+    // Enter turn but never a queued Alt+Enter follow-up.
+    this.turnModes = new Map();
     this.closed = false;
     this.shutdownPromise = null;
   }
@@ -490,7 +493,10 @@ export class GroupController {
     return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
       // The settled reply replaces the streamed body: a card never shows the
       // half-streamed text of a finished turn.
-      if (TERMINAL.has(patch?.status)) this.turnLive.delete(turnId);
+      if (TERMINAL.has(patch?.status)) {
+        this.turnLive.delete(turnId);
+        this.turnModes.delete(turnId);
+      }
       if (patch?.status === "completed") this.unseenDone = true;
       this.onChange();
       return this.memberOfTurn(turnId);
@@ -525,8 +531,14 @@ export class GroupController {
     const live = this.runtimeFor(member.id);
     if (live.dialog || live.waiting) throw new Error(`${member.label} needs you — approve it or answer in Peek`);
 
+    // Enter on a working member steers it: the prompt just sent becomes the
+    // turn being worked on, and the turns it superseded settle as merged
+    // Stopped entries with no answer of their own.
+    if (mode === "auto") await this.#settleSuperseded(member.id);
+
     let turn = null;
     await this.store.update((draft, api) => { turn = api.addTurn({ memberId: member.id, text: body, images: files }); });
+    if (turn) this.turnModes.set(turn.id, mode);
     this.onChange();
     if (!turn) throw new Error(`${member.label} cannot take this prompt`);
 
@@ -572,6 +584,28 @@ export class GroupController {
       else await this.#settle(turn.id, { status: error?.name === "AbortError" ? "stopped" : "failed", error });
       throw error;
     }
+  }
+
+  // Every turn of this member still in flight is superseded by the prompt just
+  // sent: its partial stream and answer are dropped so the stop reads like any
+  // other Stop, and `steered` tells the timeline to label it instead of hinting
+  // at a reply that never came. A queued follow-up is its own turn and stays.
+  #settleSuperseded(memberId) {
+    const superseded = (this.state()?.turns ?? []).filter((turn) => turn.memberId === memberId
+      && !TERMINAL.has(turn.status)
+      && !(turn.status === "starting" && this.turnModes.get(turn.id) !== "auto"));
+    if (!superseded.length) return;
+    return this.store.update((draft, api) => {
+      for (const turn of superseded) {
+        api.settleTurn(turn.id, { status: "stopped", steered: true });
+        // The steered prompt merged into the turn that superseded it, and takes
+        // a reply cursor all the same: the merged answer then reads as an answer
+        // to the new prompt (a later cursor), never to the one it merged into.
+        api.nextBodySeq();
+        this.turnLive.delete(turn.id);
+        this.turnModes.delete(turn.id);
+      }
+    });
   }
 
   // Reap a member that never earned a place: no roster row, no placeholder turn,

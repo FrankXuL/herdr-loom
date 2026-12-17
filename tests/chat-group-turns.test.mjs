@@ -183,6 +183,52 @@ test("a Member Turn streams its answer and pulse without writing either to the s
   assert.equal(controller.runs()[0].progress, null);
 });
 
+test("Enter on a working member steers it: the superseded turn settles stopped and merged", async () => {
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", streamText: "half an answer" }, first.id);
+  await until(() => controller.runs()[0].status === "running", "the first turn works");
+
+  const second = await controller.dispatch({ target: memberTarget(codex), text: "second" });
+  await until(() => controller.state().turns.length === 2, "the steering turn lands");
+
+  const [steered, working] = controller.state().turns;
+  assert.equal(steered.status, "stopped", "the superseded turn never hangs running");
+  assert.equal(steered.steered, true, "and says it merged into the new prompt");
+  assert.equal(steered.result, null, "a steered turn keeps no half answer");
+  assert.equal(controller.runs()[0].streamText, null, "its streamed body is dropped with the stop");
+  assert.equal(working.id, second.id);
+  assert.equal(working.status, "running");
+  assert.equal(JSON.parse(store.latest).turns[0].steered, true, "the merge is persisted");
+  assert.equal(working.userBodySeq, steered.userBodySeq + 2,
+    "the merged prompt takes its own reply cursor, so the answer never reads as its predecessor's");
+  assert.equal(steered.replyBodySeq, null, "a merged turn owns no reply of its own");
+});
+
+test("a queued Alt+Enter follow-up is never superseded by a steer", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  const host = adapter.started[0];
+  host.send = async (payload) => {
+    host.sent.push(payload);
+    return payload.mode === "followUp" ? { disposition: "queued" } : { disposition: "started" };
+  };
+  host.updates({ status: "running" }, first.id);
+  await until(() => controller.runs()[0].status === "running", "the first turn works");
+
+  const queued = await controller.dispatch({ target: memberTarget(codex), text: "after this", mode: "followUp" });
+  await controller.dispatch({ target: memberTarget(codex), text: "instead do this" });
+
+  const [steered, pending, steering] = controller.state().turns;
+  assert.equal(steered.steered, true, "the working turn is superseded");
+  assert.equal(pending.id, queued.id);
+  assert.equal(pending.status, "starting", "the queued follow-up keeps its turn");
+  assert.equal(steering.status, "running");
+});
+
 test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();

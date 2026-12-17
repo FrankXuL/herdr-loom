@@ -53,6 +53,9 @@ function runStatus(value) {
   return INTERRUPTED.has(status) ? "stopped" : status;
 }
 
+const optionalCount = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+const optionalDuration = (value) => (Number.isFinite(value) && value >= 0 ? value : null);
+
 function errorText(value) {
   if (typeof value === "string") return value;
   if (value == null) return null;
@@ -118,6 +121,17 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
       result: entry.result ?? null,
       error: errorText(entry.error),
       sessionClosed: entry.sessionClosed === true,
+      // Optional and additive: a turn Enter superseded while the session worked.
+      // A manifest written before this field existed has no steered turns.
+      steered: entry.steered === true,
+      // How many images the prompt carried: the prompt bubble shows the count
+      // while the images themselves never enter the manifest.
+      imageCount: optionalCount(entry.imageCount),
+      // A turn the person started inside the Peek dialog (`from Peek`).
+      external: entry.external === true,
+      // What a finished turn reported about itself, when its host said so.
+      model: optionalText(entry.model),
+      durationMs: optionalDuration(entry.durationMs),
     });
   }
   return { sessions, runs };

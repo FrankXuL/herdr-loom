@@ -3,13 +3,16 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { buildRows } from "../mods/chat/rows.js";
+import { space, SPACE } from "../mods/chat/space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status: "completed", ...extra });
 
-test("Delegation Runs sort by time, split work groups, and leave children and activity in place", () => {
+// ---- row shapes: every Delegation Run is its own paired turn -----------------
+
+test("Delegation Runs sort by time, split work groups, and pair prompt with reply", () => {
   const owner = tool("owner", 19, { detail: { type: "agent" } });
   const child = tool("child", 21, { parent: "owner" });
   const rows = buildRows([
@@ -27,9 +30,11 @@ test("Delegation Runs sort by time, split work groups, and leave children and ac
 
   assert.deepEqual(rows.map((row) => [row.kind, row.id]), [
     ["group", "g-t1"],
-    ["delegation", "d1"],
+    ["delegation-prompt", "d1"],
+    ["delegation-reply", "reply-d1"],
     ["group", "g-t2"],
-    ["delegation", "d2"],
+    ["delegation-prompt", "d2"],
+    ["delegation-reply", "reply-d2"],
     ["item", "t4"],
     ["item", "answer"],
     ["activity", "activity"],
@@ -50,7 +55,7 @@ test("a Delegation Run between turns does not steal the primary assistant footer
   ]);
 
   assert.deepEqual(rows.map((row) => [row.kind, row.id]), [
-    ["item", "u1"], ["item", "a1"], ["delegation", "d1"], ["item", "u2"],
+    ["item", "u1"], ["item", "a1"], ["delegation-prompt", "d1"], ["delegation-reply", "reply-d1"], ["item", "u2"],
   ]);
   assert.deepEqual(rows.find((row) => row.id === "a1").footer, {
     model: null, ms: 1500, output: 3, input: 0, cache: 0, cost: null,
@@ -68,12 +73,106 @@ test("timestamps insert Delegation Runs without reordering the host's primary it
   ]);
 
   assert.deepEqual(rows.map((row) => [row.kind, row.id]), [
-    ["group", "g-late-primary"], ["delegation", "d1"], ["item", "unknown-time"],
-  ], "the late same-time primary item still precedes the Delegation Run card");
+    ["group", "g-late-primary"], ["delegation-prompt", "d1"], ["delegation-reply", "reply-d1"], ["item", "unknown-time"],
+  ], "the late same-time primary item still precedes the Delegation Run's prompt");
   const primary = rows.flatMap((row) => row.kind === "group" ? row.items.map((item) => item.id)
     : row.kind === "item" ? [row.item.id] : []);
   assert.deepEqual(primary, ["late-primary", "older-primary", "unknown-time"]);
 });
+
+test("parallel Delegation Runs settle in place instead of moving to the bottom", () => {
+  const items = [
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    { id: "a1", kind: "assistant", ts: 8, text: "done" },
+  ];
+  const runs = [
+    { id: "r1", ts: 2, sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "running", anchorItemId: "u1" },
+    { id: "r2", ts: 3, sessionId: "s-2", provider: "claude", label: "claude #1", text: "two", status: "running", anchorItemId: "u1" },
+  ];
+  const before = buildRows(items, state("working"), runs);
+  const after = buildRows(items, state("working"), [
+    { ...runs[0], status: "completed", result: "one done" },
+    runs[1],
+  ]);
+  assert.deepEqual(after.map((row) => row.id), before.map((row) => row.id),
+    "a run that settles in place never jumps to the bottom of the timeline");
+  assert.deepEqual(before.map((row) => row.id), ["u1", "r1", "reply-r1", "r2", "reply-r2", "a1", "activity"]);
+});
+
+test("runs anchored to one item keep dispatch order, whatever their clocks said", () => {
+  const rows = buildRows([
+    { id: "a1", kind: "assistant", ts: 1, text: "first" },
+    { id: "u2", kind: "user", ts: 2, text: "next" },
+  ], state(), [
+    { id: "r1", ts: 9, sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "running", anchorItemId: "a1" },
+    { id: "r2", ts: 5, sessionId: "s-2", provider: "claude", label: "claude #1", text: "two", status: "running", anchorItemId: "a1" },
+  ]);
+
+  assert.deepEqual(rows.map((row) => row.id), ["a1", "r1", "reply-r1", "r2", "reply-r2", "u2"],
+    "a restored run sits behind its anchor in dispatch order, not by timestamp");
+});
+
+test("the newest Delegation Run of each Delegated Session is the only latest turn", () => {
+  const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }], state(), [
+    { id: "r1", ts: 2, sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "completed", result: "1" },
+    { id: "r2", ts: 3, sessionId: "s-1", provider: "codex", label: "codex #1", text: "two", status: "running" },
+    { id: "r3", ts: 4, sessionId: "s-2", provider: "claude", label: "claude #1", text: "other", status: "running" },
+  ]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+
+  assert.equal(byId.get("r1").latest, false, "an older turn of the session is not latest");
+  assert.equal(byId.get("reply-r1").latest, false);
+  assert.equal(byId.get("r2").latest, true, "the session's newest turn carries the lifecycle controls");
+  assert.equal(byId.get("reply-r2").latest, true);
+  assert.equal(byId.get("r3").latest, true, "another session has its own newest turn");
+});
+
+test("a Chat with Delegation Runs flags its Primary Agent rows with a speaker", () => {
+  const items = [
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    { id: "a1", kind: "assistant", ts: 2, text: "answer" },
+  ];
+  const withRuns = buildRows(items, state(), [
+    { id: "r1", ts: 3, sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "running" },
+  ]);
+  assert.equal(withRuns.hasDelegations, true);
+  assert.equal(withRuns.find((row) => row.id === "a1").speaker, true,
+    "a Primary Agent reply names its speaker once a Delegation Run exists");
+
+  const pure = buildRows(items, state(), []);
+  assert.equal(pure.hasDelegations, false);
+  assert.equal(Object.hasOwn(pure.find((row) => row.id === "a1"), "speaker"), false,
+    "a pure Primary Chat keeps its headerless layout");
+});
+
+test("an approval rides the reply row of the run that owns it", () => {
+  const dialog = { id: "dlg-1", title: "Run this command?", message: "", choices: [{ id: "allow", kind: "allow", label: "Allow" }] };
+  const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }], state("working"), [
+    { id: "r1", ts: 2, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Run it", status: "running", dialog },
+    { id: "r2", ts: 3, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Then this", status: "starting" },
+  ]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+
+  assert.deepEqual(byId.get("reply-r1").dialog, dialog, "the executing turn keeps its approval");
+  assert.equal(byId.get("reply-r2").dialog ?? null, null, "a queued follow-up never takes it");
+  assert.equal(byId.get("r1").dialog, undefined, "the prompt bubble never becomes the approval surface");
+});
+
+test("timeline spacing keeps a Delegation Run's turn and its reply apart", () => {
+  const rows = space([
+    { id: "a1", kind: "item", item: { id: "a1", kind: "assistant" } },
+    { id: "r1", kind: "delegation-prompt", run: { id: "r1" } },
+    { id: "reply-r1", kind: "delegation-reply", run: { id: "r1" } },
+    { id: "reply-r2", kind: "delegation-reply", run: { id: "r2" } },
+  ]);
+
+  assert.equal(rows[0].gap, SPACE.first);
+  assert.equal(rows[1].gap, SPACE.turn, "a @member prompt opens a turn");
+  assert.equal(rows[2].gap, SPACE.reply, "its reply follows the prompt like an answer");
+  assert.equal(rows[3].gap, SPACE.block, "two member replies are blocks of one stretch");
+});
+
+// ---- rendering seam: elements, not source text -------------------------------
 
 function fakeElement() {
   const node = { _children: [], _props: {} };
@@ -111,193 +210,213 @@ function allText(value) {
 }
 
 const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
-const proseCalls = [];
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
+  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, item };`,
 ) (
-  fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (s) => s, String, String, fakeElement,
+  fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}/${amount}`, (s) => s, String, (ms) => `${(ms / 1000).toFixed(1)}s`, fakeElement,
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
-  String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
+  String, String, () => [], () => {}, (id) => { const el = fakeElement(); el.id(id); return el; }, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
-  (id, text) => { proseCalls.push([id, text]); const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; }, (id) => { const el = fakeElement(); el.id(`copy-${id}`); return el; }, () => fakeElement(),
+  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
+  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
+  () => [], () => false, () => [], () => ({}), SPACE,
   QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
   commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
-function renderDelegation(row, context) {
-  assert.equal(typeof cardsModule.delegation, "function", "cards.js must implement delegation rows");
-  return cardsModule.row(row, context);
+const theme = {
+  border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
+  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", solid: "#111",
+  solid_foreground: "#fff", raised: "#f4f4f4", input: "#ccc", background: "#fff",
+};
+
+function context(overrides = {}) {
+  return {
+    t: theme, mono: "mono", now: 10_000, colW: 720, expanded: new Set(),
+    modelName: (m) => m, copied: () => false, copy() {}, toggle() {},
+    stopDelegation() {}, closeDelegation() {}, quoteDelegation() {}, peekDelegation() {},
+    promoteDelegation() {}, delegationSession: () => null, ...overrides,
+  };
 }
 
-test("a running Delegation Run card shows provider/progress and stops only its run", () => {
-  const stopped = [];
-  const cx = { stop_propagation() {} };
-  const run = {
-    id: "run-a", provider: "codex", label: "codex #1", text: "Inspect the changed files",
-    status: "running", progress: { text: "Searching", tool: "Read src/main.js" },
-  };
-  const element = renderDelegation({ id: run.id, kind: "delegation", run }, {
-    t: { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee" },
-    expanded: new Set(), toggle() {}, stopDelegation(id, eventCx) { stopped.push([id, eventCx]); },
-  });
+function render(row, ctx) {
+  return cardsModule.row(row, ctx);
+}
 
+const promptRow = (run, extra = {}) => ({ id: run.id, kind: "delegation-prompt", run, latest: true, ...extra });
+const replyRow = (run, extra = {}) => ({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true, ...extra });
+
+test("a delegation prompt is a right-aligned bubble with its @member badge and full text", () => {
+  const run = {
+    id: "run-a", ts: 9_000, provider: "codex", label: "codex #2", status: "running", external: true,
+    text: "First line of the instruction\nSecond line, never clipped",
+  };
+  const element = render(promptRow(run), context());
+
+  const bubble = allNodes(element).find((node) => node._id === "delegation-prompt-run-a");
+  assert.ok(bubble, "the bubble has its own element id");
+  assert.match(allText(element), /provider-icon:codex/);
+  assert.match(allText(element), /@codex #2/, "the leading badge names the @member");
+  assert.match(allText(element), /from Peek/, "a run started in Peek says so");
+  assert.match(allText(element), /First line of the instruction/);
+  assert.match(allText(element), /Second line, never clipped/, "the instruction is never truncated");
+});
+
+test("a delegation prompt carries its Quote Chips and attached images", () => {
+  const run = {
+    id: "run-q", provider: "codex", label: "codex #1", status: "running",
+    text: `${QUOTE_HEADER}Primary Agent · the last answer ---\nquoted\n--- End Quote ---\nDo the thing`,
+    images: ["/tmp/a.png", "/tmp/b.png"],
+  };
+  const element = render(promptRow(run), context());
+
+  assert.match(allText(element), /Do the thing/, "the instruction shows without the serialized quote block");
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-prompt-chip-run-q-0"), true,
+    "each Quote Chip is a chip of its own");
+  assert.equal(allNodes(element).some((node) => node._id === "img-run-q-0"), true,
+    "attached images are part of the prompt");
+});
+
+test("a delegation reply renders inline Markdown on a 2px rail that follows the run's state", () => {
+  const railOf = (run) => {
+    const el = render(replyRow(run), context());
+    return allNodes(el).find((node) => node._id === `delegation-rail-${run.id}`)?._props.border_color?.[0];
+  };
+  const normal = { id: "run-n", provider: "codex", label: "codex #1", status: "running", streamText: "Working on it" };
+  const blocked = { ...normal, id: "run-b", dialog: { id: "d", title: "Allow?", message: "", choices: [] } };
+  const failed = { ...normal, id: "run-f", status: "failed", error: "Provider exited" };
+
+  assert.equal(railOf(normal), theme.accent, "a normal reply wears the provider tint");
+  assert.equal(railOf(blocked), theme.blocked, "a blocked reply turns amber");
+  assert.equal(railOf(failed), theme.ansi1, "a failed reply turns red");
+
+  const element = render(replyRow(normal), context());
+  assert.match(allText(element), /provider-icon:codex/);
+  assert.match(allText(element), /codex #1/);
+  assert.match(allText(element), /Working/);
+  assert.match(allText(element), /Working on it/, "streaming Markdown is the reply body");
+});
+
+test("a finished reply falls back to its result when no stream arrived", () => {
+  const run = { id: "run-r", provider: "claude", label: "claude #1", status: "completed", result: "**Done** and safe" };
+  const element = render(replyRow(run), context());
+  assert.match(allText(element), /\*\*Done\*\* and safe/);
+});
+
+test("a finished reply shows model · duration metadata and a Copy control", () => {
+  const run = { id: "run-m", provider: "codex", label: "codex #1", status: "completed", result: "notes", model: "gpt-5", durationMs: 4200 };
+  const element = render(replyRow(run), context({ modelName: (m) => `name:${m}` }));
+  assert.match(allText(element), /name:gpt-5/);
+  assert.match(allText(element), /4\.2s/);
+  assert.equal(allNodes(element).some((node) => node._id === "copy-reply:run-m"), true);
+
+  const bare = render(replyRow({ ...run, model: null, durationMs: null }), context());
+  assert.doesNotMatch(allText(bare), /name:/, "metadata is omitted when unavailable");
+});
+
+test("a long finished reply soft-folds with Expand full reply, while streaming never folds", () => {
+  const toggled = [];
+  const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const done = { id: "run-l", provider: "codex", label: "codex #1", status: "completed", result: long };
+  const ctx = context({ toggle: (key) => toggled.push(key) });
+
+  const folded = allNodes(render(replyRow(done), ctx)).find((node) => node._id === "delegation-fold-run-l");
+  assert.ok(folded?.onClick, "a long finished reply has a fold control");
+  assert.match(allText(folded), /Expand full reply \(30 lines\)/);
+  folded.onClick({}, { stop_propagation() {} });
+  assert.deepEqual(toggled, ["reply:run-l"]);
+
+  const open = render(replyRow(done), context({ expanded: new Set(["reply:run-l"]) }));
+  assert.match(allText(allNodes(open).find((node) => node._id === "delegation-fold-run-l")), /Fold/);
+
+  const streaming = { ...done, status: "running", result: null, streamText: long };
+  assert.equal(allNodes(render(replyRow(streaming), ctx)).some((node) => node._id === "delegation-fold-run-l"), false,
+    "a streaming reply is never folded while it grows");
+});
+
+test("only the newest turn carries session lifecycle controls, flat on wide panes and behind ⋯ on narrow ones", () => {
+  const running = { id: "run-x", sessionId: "s-1", provider: "codex", label: "codex #1", text: "go", status: "running" };
+  const session = { status: "open", promoted: false, reopenable: false, terminal: "t-child", resumable: true };
+  const ids = (element) => allNodes(element).map((node) => node._id).filter(Boolean);
+
+  const wide = render(replyRow(running), context({ colW: 720, delegationSession: () => session }));
+  assert.equal(ids(wide).includes("delegation-stop-run-x"), true, "Stop is always visible on a running turn");
+  assert.equal(ids(wide).includes("delegation-peek-run-x"), true);
+  assert.equal(ids(wide).includes("delegation-tab-run-x"), true);
+  assert.equal(ids(wide).includes("delegation-close-run-x"), true);
+
+  const narrow = render(replyRow(running), context({ colW: 400, delegationSession: () => session }));
+  assert.equal(ids(narrow).includes("delegation-stop-run-x"), true, "Stop survives the narrow layout");
+  assert.equal(ids(narrow).includes("delegation-peek-run-x"), false);
+  assert.equal(ids(narrow).includes("delegation-more-run-x"), true, "Peek / ↗ Tab / Close collapse into ⋯");
+
+  const opened = render(replyRow(running), context({ colW: 400, expanded: new Set(["delegation-actions:run-x"]), delegationSession: () => session }));
+  assert.equal(ids(opened).includes("delegation-peek-run-x"), true, "⋯ reveals the lifecycle controls");
+
+  const old = render(replyRow(running, { latest: false }), context({ delegationSession: () => session }));
+  assert.equal(ids(old).includes("delegation-stop-run-x"), false, "an older turn has no lifecycle controls");
+  assert.equal(ids(old).includes("delegation-close-run-x"), false);
+});
+
+test("a closed or promoted session keeps Reopen / Open tab visible at every width", () => {
+  const run = { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", status: "completed", result: "done" };
+  const ids = (element) => allNodes(element).map((node) => node._id).filter(Boolean);
+
+  const closed = render(replyRow(run), context({
+    colW: 400, delegationSession: () => ({ status: "closed", promoted: false, reopenable: true, sessionFile: "/saved.jsonl" }),
+  }));
+  assert.match(allText(closed), /Closed/);
+  assert.equal(ids(closed).includes("delegation-reopen-run-c"), true);
+
+  const promoted = render(replyRow(run), context({
+    colW: 400, delegationSession: () => ({ status: "open", promoted: true, reopenable: false }),
+  }));
+  assert.match(allText(promoted), /in a tab/);
+  assert.equal(ids(promoted).includes("delegation-tab-run-c"), true);
+});
+
+test("a permission stays inline with full details, while a complex question points at Peek", () => {
+  const answered = [];
+  const cx = { stop_propagation() {} };
+  const dialog = {
+    id: "dlg-1", title: "Run this command?", message: "rg -n parser src",
+    tool: { name: "Bash", detail: { type: "bash", command: "rg -n parser src" } },
+    choices: [{ id: "allow", kind: "allow", label: "Allow" }, { id: "deny", kind: "deny", label: "Deny" }],
+  };
+  const blocked = { id: "run-p", sessionId: "s-1", provider: "codex", label: "codex #1", status: "running", streamText: "thinking" };
+  const element = render(replyRow(blocked, { dialog }), context({ answerDelegation: (id, choice, eventCx) => answered.push([id, choice, eventCx]) }));
+
+  assert.match(allText(element), /Run this command\?/);
+  assert.match(allText(element), /rg -n parser src/, "the command is shown in full, never blind-approved");
+  const allow = allNodes(element).find((node) => node._id === "delegation-choice-run-p-allow");
+  assert.ok(allow?.onClick);
+  allow.onClick({}, cx);
+  assert.deepEqual(answered, [["s-1", "allow", cx]]);
+
+  const waiting = { ...blocked, id: "run-w", dialog: null };
+  const peeked = [];
+  const question = render(replyRow(waiting, { waiting: { id: "q", title: "Which file?" } }),
+    context({ peekDelegation: (id, eventCx) => peeked.push([id, eventCx]) }));
+  const answer = allNodes(question).find((node) => node._id === "delegation-peek-waiting-run-w");
+  assert.ok(answer?.onClick, "a complex dialog answers in Peek");
+  answer.onClick({}, cx);
+  assert.deepEqual(peeked, [["s-1", cx]]);
+  assert.equal(allNodes(question).some((node) => typeof node._id === "string" && node._id.startsWith("delegation-choice-")), false);
+});
+
+test("the Primary Agent reply grows a speaker header once the Chat has delegations", () => {
+  const item = { id: "a1", kind: "assistant", ts: 500, text: "answer" };
+  const element = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, true);
   const text = allText(element);
   assert.match(text, /provider-icon:codex/);
-  assert.match(text, /codex #1/);
-  assert.match(text, /Inspect the changed files/);
-  assert.match(text, /Searching/);
-  assert.match(text, /Read src\/main\.js/);
-  const stop = allNodes(element).find((node) => node._id === "delegation-stop-run-a");
-  assert.ok(stop?.onClick, "running runs have a Stop control");
-  stop.onClick({}, cx);
-  assert.deepEqual(stopped, [["run-a", cx]], "Stop targets the clicked run id");
-});
+  assert.match(text, /Primary Agent/);
 
-test("Delegation Run results and failures stay folded until their card is expanded", () => {
-  const toggled = [];
-  const cx = { stop_propagation() {} };
-  const theme = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00" };
-  const run = { id: "run-b", provider: "claude", label: "claude #2", text: "Review this", status: "failed", error: "Provider exited", result: "Partial notes" };
-  const context = (expanded) => ({ t: theme, expanded, toggle: (id) => toggled.push(id), stopDelegation() {} });
-  proseCalls.length = 0;
-  const collapsed = renderDelegation({ id: run.id, kind: "delegation", run }, context(new Set()));
-  assert.doesNotMatch(allText(collapsed), /Provider exited|Partial notes/);
-  assert.equal(proseCalls.length, 0, "folded result and error text should not allocate prose elements");
-  const toggle = allNodes(collapsed).find((node) => node._id === "delegation-result-toggle-run-b");
-  assert.ok(toggle?.onClick, "completed details can be expanded");
-  toggle.onClick({}, cx);
-  assert.deepEqual(toggled, ["delegation:run-b"]);
-
-  const expanded = renderDelegation({ id: run.id, kind: "delegation", run }, context(new Set(["delegation:run-b"])));
-  assert.match(allText(expanded), /Provider exited/);
-  assert.match(allText(expanded), /Partial notes/);
-  assert.equal(proseCalls.length, 2, "expanded result and error render as prose");
-  assert.equal(allNodes(expanded).some((node) => node._id === "delegation-stop-run-b"), false,
-    "a failed run cannot be stopped");
-});
-
-test("a Delegated Session card closes the whole session once and hides Close after it", () => {
-  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0" };
-  const closed = [];
-  const cx = { stop_propagation() {} };
-  const run = { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Done" };
-  const context = (target) => ({ t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation: (id, eventCx) => closed.push([id, eventCx]) });
-  const element = renderDelegation({ id: run.id, kind: "delegation", run }, context(run));
-  const close = allNodes(element).find((node) => node._id === "delegation-close-run-c");
-  assert.ok(close?.onClick, "an open Delegated Session card offers Close on every run");
-  close.onClick({}, cx);
-  assert.deepEqual(closed, [["s-1", cx]], "Close targets the Delegated Session, not one run");
-
-  const closedCard = renderDelegation({ id: run.id, kind: "delegation", run: { ...run, sessionClosed: true } }, context(run));
-  assert.equal(allNodes(closedCard).some((node) => node._id === "delegation-close-run-c"), false,
-    "a closed session no longer offers Close");
-});
-
-test("a Closed session with a saved conversation offers Reopen instead of Peek", () => {
-  const hasClick = (node) => Object.prototype.hasOwnProperty.call(node, "onClick");
-  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#06c" };
-  const peeks = [];
-  const cx = { stop_propagation() {} };
-  const run = { id: "run-d", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Done", sessionClosed: true };
-  const context = (session) => ({
-    t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation() {},
-    delegationSession: () => session,
-    peekDelegation: (id, eventCx) => peeks.push([id, eventCx]),
-  });
-
-  const element = renderDelegation({ id: run.id, kind: "delegation", run }, context({
-    status: "closed", reopenable: true, terminal: null, promoted: false, resumable: false, sessionFile: "/native/closed.jsonl",
-  }));
-  const reopen = allNodes(element).find((node) => node._id === "delegation-reopen-run-d");
-  assert.ok(hasClick(reopen), "a closed card whose conversation is on disk offers Reopen");
-  reopen.onClick({}, cx);
-  assert.deepEqual(peeks, [["s-1", cx]]);
-  assert.equal(allNodes(element).some((node) => node._id === "delegation-peek-run-d"), false, "Reopen replaces Peek on a closed card");
-
-  const head = allNodes(element).find((node) => node._id === "delegation-run-d");
-  assert.ok(hasClick(head), "the card's header reopens it too");
-  head.onClick({}, cx);
-  assert.equal(peeks.length, 2);
-
-  const inert = renderDelegation({ id: run.id, kind: "delegation", run }, context({
-    status: "closed", reopenable: false, terminal: null, promoted: false, resumable: false, sessionFile: null,
-  }));
-  assert.equal(allNodes(inert).some((node) => node._id === "delegation-reopen-run-d"), false,
-    "a closed card with no saved conversation has nothing to reopen");
-  const inertHead = allNodes(inert).find((node) => node._id === "delegation-run-d");
-  assert.equal(hasClick(inertHead), false, "and its header stays inert");
-});
-
-test("each Delegation Run card of one session gets its own Close element id", () => {
-  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0" };
-  const context = { t, expanded: new Set(), toggle() {}, stopDelegation() {}, closeDelegation() {} };
-  const first = renderDelegation({ id: "run-1", kind: "delegation", run: { id: "run-1", sessionId: "s-1", provider: "codex", label: "codex #1", text: "one", status: "completed", result: "1" } }, context);
-  const second = renderDelegation({ id: "run-2", kind: "delegation", run: { id: "run-2", sessionId: "s-1", provider: "codex", label: "codex #1", text: "two", status: "running" } }, context);
-  const ids = (el) => allNodes(el).map((node) => node._id).filter((id) => typeof id === "string" && id.startsWith("delegation-close-"));
-
-  assert.deepEqual(ids(first), ["delegation-close-run-1"], "Close ids are unique per Delegation Run, not shared by session");
-  assert.deepEqual(ids(second), ["delegation-close-run-2"]);
-});
-
-test("one Delegated Session folds all its turns into a single card showing the newest run", () => {
-  const rows = buildRows([
-    { id: "u1", kind: "user", ts: 1, text: "first" },
-    { id: "a1", kind: "assistant", ts: 3, text: "reply" },
-    { id: "u2", kind: "user", ts: 9, text: "later" },
-  ], state(), [
-    { id: "r1", ts: 4, sessionId: "s-1", provider: "codex", label: "codex #1", text: "First task", status: "completed", result: "one", anchorItemId: "a1" },
-    { id: "r2", ts: 10, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Second task", status: "running", anchorItemId: null },
-    { id: "r3", ts: 11, sessionId: "s-2", provider: "claude", label: "claude #1", text: "Other session", status: "completed", result: "other", anchorItemId: null },
-  ]);
-
-  assert.deepEqual(rows.map((row) => row.id), ["u1", "a1", "r1", "u2", "r3"],
-    "the session card stays at the first run's anchor; a second session keeps its own card");
-  const card = rows.find((row) => row.id === "r1");
-  assert.equal(card.kind, "delegation");
-  assert.equal(card.run.id, "r2", "the folded card carries the newest turn");
-  assert.equal(card.run.status, "running");
-  assert.equal(card.turns, 2, "and counts the session's turns");
-  assert.equal(rows.find((row) => row.id === "r3").turns, 1);
-});
-
-test("the folded session card shows its turn count and remembers Show result per session", () => {
-  const t = { border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0", hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", raised: "#f4f4f4", input: "#ccc", solid: "#111", solid_foreground: "#fff" };
-  const toggled = [];
-  const run = {
-    id: "run-2", sessionId: "s-1", provider: "codex", label: "codex #1",
-    text: "Second task", status: "completed", result: "the newest answer",
-  };
-  const context = { t, expanded: new Set(), toggle: (key) => toggled.push(key), stopDelegation() {}, closeDelegation() {}, quoteDelegation() {} };
-  const element = renderDelegation({ id: "run-1", kind: "delegation", run, turns: 2 }, context);
-  assert.match(allText(element), /2 turns/);
-  assert.equal(allNodes(element).some((node) => node._id === "delegation-turns-run-2"), true);
-
-  const toggle = allNodes(element).find((node) => node._id === "delegation-result-toggle-run-2");
-  assert.ok(toggle?.onClick, "the newest turn's result can be expanded");
-  toggle.onClick({}, { stop_propagation() {} });
-  assert.deepEqual(toggled, ["delegation:s-1"], "Show result is remembered by session, not by turn");
-
-  const expanded = renderDelegation({ id: "run-1", kind: "delegation", run, turns: 2 },
-    { ...context, expanded: new Set(["delegation:s-1"]) });
-  assert.match(allText(expanded), /the newest answer/);
-});
-
-test("the folded session card carries an approval served by an older running turn", () => {
-  const dialog = { id: "dlg-1", title: "Run this command?", message: "", choices: [{ id: "allow", kind: "allow", label: "Allow" }] };
-  const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }], state("working"), [
-    { id: "r1", ts: 2, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Run it", status: "running", dialog },
-    { id: "r2", ts: 3, sessionId: "s-1", provider: "codex", label: "codex #1", text: "Then this", status: "starting" },
-  ]);
-
-  const card = rows.find((row) => row.id === "r1");
-  assert.equal(card.run.id, "r2", "the card still shows the newest turn");
-  assert.deepEqual(card.dialog, dialog, "and the session's approval, whichever turn carries it");
-  assert.equal(card.turns, 2);
+  const bare = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, false);
+  assert.doesNotMatch(allText(bare), /Primary Agent/, "a pure Primary Chat stays headerless");
 });

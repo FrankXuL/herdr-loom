@@ -3221,7 +3221,8 @@ export default class HerdrChat extends View {
       width: this.width, colW: this.colW(), empty: this.isEmpty(),
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}),
-        ...(r.kind === "delegation" ? { provider: r.run.provider, label: r.run.label, status: r.run.status } : {}) })),
+        ...(r.kind === "delegation-prompt" || r.kind === "delegation-reply"
+          ? { provider: r.run.provider, label: r.run.label, status: r.run.status, latest: r.latest } : {}) })),
       activity: this.activity(), lastCopy: this.lastCopy ?? null,
       codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null,
       statusesShown: this.visibleStatuses().map((x) => x.key), statusesHidden: this.prefs.hiddenStatuses, footerChips: this.footerChips ?? null, branch: this.branchShown ?? null,
@@ -3514,12 +3515,14 @@ export default class HerdrChat extends View {
   ctx(t) {
     return {
       t, mono: monoFont(), expanded: this.expanded, full: this.full, cwd: this.cwd, colW: this.colW(), now: Date.now(),
+      provider: this.providerId(),
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
       codeView: (key) => this.codeViews.get(key)?.entity ?? null,
       toggle: (id, cx) => this.toggle(id, cx), more: (id, cx) => this.more(id, cx),
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.followMarkdownLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
+      editResendRun: (run, cx) => this.editResendRun?.(run, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupHovered: (id) => this.hoveredGroup === id, setGroupHover: (id, on, cx) => this.setGroupHover(id, on, cx),

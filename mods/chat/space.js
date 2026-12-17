@@ -23,7 +23,9 @@ const trail = (r) => (r?.slot ? SPACE.slotGap + SPACE.slot : 0);
 
 const kindOf = (r) => (r.kind === "item" ? r.item.kind : r.kind);
 const isUser = (r) => kindOf(r) === "user";
-const PROSE = new Set(["assistant"]);
+const isPrompt = (r) => kindOf(r) === "delegation-prompt";
+const isReply = (r) => kindOf(r) === "delegation-reply";
+const PROSE = new Set(["assistant", "delegation-reply"]);
 
 // rows (rows.js) → each row's `gap` (px above it) and `slot` (an answer that
 // ends its turn carries the actions/footer row in flow; one mid-run shows
@@ -42,8 +44,8 @@ export function space(rows) {
     const k = kindOf(r), pk = kindOf(prev);
     if (k === "footer") { r.gap = SPACE.slotGap; continue; } // the slot itself
     let want;
-    if (isUser(r)) want = SPACE.turn;
-    else if (pk === "user") want = SPACE.reply;
+    if (isUser(r) || isPrompt(r)) want = SPACE.turn;
+    else if (pk === "user" || isPrompt(prev)) want = SPACE.reply;
     else if (PROSE.has(k) && PROSE.has(pk)) want = SPACE.block;
     else want = SPACE.work;
     r.gap = Math.max(0, want - trail(prev));

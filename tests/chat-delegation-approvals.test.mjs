@@ -260,7 +260,7 @@ test("Open as Tab promotes the session, keeps its cards, and detaches it from th
 
   await controller.close();
   assert.equal(host.shuts, 0, "closing the parent Chat never ends a promoted Delegated Session");
-  assert.equal(host.closes, 0, "nor even its client");
+  assert.equal(host.closes, 1, "the parent only disconnects the client it started: the tab owns the host");
   assert.deepEqual(controller.runs.map(({ id }) => id), [run.id], "historical Delegation Run cards stay in the parent timeline");
 });
 
@@ -368,7 +368,7 @@ const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
@@ -377,17 +377,23 @@ const cardsModule = new Function(
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
+  () => fakeElement(), () => fakeElement(), () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
+  (id, text) => { const el = fakeElement(); el.child(text); return el; },
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
   "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
   commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
 
+// One Delegation Run renders as its reply turn (the prompt bubble is covered by
+// the rendering seam in chat-delegation-rows.test.mjs); lifecycle controls ride
+// the newest turn, so every fixture here is latest.
 function render(run, context = {}) {
-  return cardsModule.row({ id: run.id, kind: "delegation", run }, {
-    t: theme, expanded: new Set(), mono: "mono", now: 1_000,
-    toggle() {}, stopDelegation() {}, closeDelegation() {}, quoteDelegation() {}, ...context,
+  return cardsModule.row({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true,
+    dialog: run.dialog ?? null, waiting: run.waiting ?? null }, {
+    t: theme, expanded: new Set(), mono: "mono", now: 1_000, colW: 720, provider: "codex",
+    modelName: (m) => m, copied: () => false, copy() {}, toggle() {},
+    stopDelegation() {}, closeDelegation() {}, quoteDelegation() {}, ...context,
   });
 }
 
@@ -484,7 +490,9 @@ test("a card offers Peek and Open as Tab, and drops Open as Tab once promoted or
   assert.deepEqual(peeked, [["s-1", cx]], "Open tab focuses the tab that owns the session");
   assert.equal(inTab.some((node) => node._id === "delegation-peek-run-d"), false,
     "a promoted card points at its tab instead of opening a second Peek");
-  assert.equal(inTab.some((node) => node._id === "delegation-promoted-run-d"), true, "the card says the session lives in a tab now");
+  assert.match(allText(inTab.find((node) => node._id === "delegation-tab-run-d")), /Open tab/);
+  assert.match(allText(inTab.find((node) => node._id === "delegation-run-d")), /in a tab/,
+    "the card says the session lives in a tab now");
   assert.equal(inTab.some((node) => node._id === "delegation-close-run-d"), false,
     "and offers no Close that would end the tab it now lives in");
   assert.equal(warm.some((node) => node._id === "delegation-close-run-d"), true, "an unpromoted card still closes its session");

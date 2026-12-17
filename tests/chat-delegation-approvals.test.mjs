@@ -257,11 +257,36 @@ test("Open as Tab promotes the session, keeps its cards, and detaches it from th
   assert.equal(controller.sessionState(run.sessionId).promoted, true);
   assert.deepEqual(controller.openSessions(), [], "a promoted session leaves the @ target list");
   assert.equal((await controller.targets()).some((target) => target.kind === "session"), false);
+  assert.equal(host.closes, 1, "promotion releases the parent-side client at once");
+  assert.equal(host.shuts, 0, "and never ends the host the tab now owns");
 
   await controller.close();
   assert.equal(host.shuts, 0, "closing the parent Chat never ends a promoted Delegated Session");
-  assert.equal(host.closes, 1, "the parent only disconnects the client it started: the tab owns the host");
+  assert.equal(host.closes, 1, "its client was already released by the promotion");
   assert.deepEqual(controller.runs.map(({ id }) => id), [run.id], "historical Delegation Run cards stay in the parent timeline");
+});
+
+test("a promoted session mirrors nothing back: host frames never grow the parent's runs", async () => {
+  const host = warmHost({ address: "t-codex-1" });
+  let update = null;
+  const { controller } = controllerWith(host, {
+    startHost: async ({ onUpdate }) => { update = onUpdate; return host; },
+    openTab: async () => {},
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "Grow up", images: [] });
+  update({ status: "running" }, run.id);
+  await controller.promote(run.sessionId);
+  assert.equal(controller.runs.length, 1);
+
+  // Frames still queued from the client the parent released: a Peek turn the
+  // tab started, and the turn that was already in flight.
+  update({ externalTurn: "start", runId: "c-peek", text: "from the tab" }, null);
+  update({ status: "completed", result: "done" }, run.id);
+
+  assert.equal(controller.runs.length, 1, "the promoted session's turns stay in its own tab");
+  assert.equal(run.status, "running", "and its in-flight card is left to the tab");
+  assert.equal(run.result, null);
+  assert.equal(controller.sessionState(run.sessionId).dialog, null);
 });
 
 test("the Peek dialog's own ↗ Open as tab marks the parent controller promoted", async () => {
@@ -287,7 +312,7 @@ test("a promoted Delegated Session is closed by nobody but its own tab", async (
   assert.equal(await controller.closeSession(run.sessionId), false,
     "the card's Close must never end a Delegated Session that lives in its own tab");
   assert.equal(host.shuts, 0, "and never shuts its warm host down");
-  assert.equal(host.closes, 0);
+  assert.equal(host.closes, 1, "the parent's client was released by the promotion, not by Close");
   assert.equal(controller.sessionState(run.sessionId).status, "open", "the promoted session stays usable from its tab");
 
   await controller.close();

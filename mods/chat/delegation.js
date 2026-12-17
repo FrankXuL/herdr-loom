@@ -302,7 +302,9 @@ export class DelegationController {
       // Whether the Primary Agent started this session autonomously (ADR-0004).
       // Persisted in the sidecar so a Chat reload recognizes its own sessions.
       autonomous: session.autonomous === true,
-      terminal: host?.address ?? null,
+      // A promoted session's conversation lives in its own tab: the last address
+      // it held stays named so Open tab still points there.
+      terminal: host?.address ?? (session.promoted ? session.promotedTerminal ?? null : null),
       // Approvals belong to a live host: without one nothing can answer them.
       dialog: host ? session.dialog : null,
       waiting: host ? session.waiting : null,
@@ -331,7 +333,7 @@ export class DelegationController {
       return {
         chat: session.id,
         provider: session.provider,
-        terminal: this.#aliveHost(session)?.address ?? null,
+        terminal: this.#aliveHost(session)?.address ?? session.promotedTerminal ?? null,
         label: session.label,
         sessionFile: session.sessionFile ?? null,
         reason: "promoted",
@@ -402,6 +404,11 @@ export class DelegationController {
       this.#persist();
       throw error;
     }
+    // The tab has its own client on that host now: the parent disconnects the
+    // one it started, so no frame of the session's turns mirrors back into this
+    // Chat while its host keeps running for the tab.
+    this.#releasePromoted(session);
+    this.onChange(this.runs);
     return { ok: true, chat: session.id, terminal, provider: session.provider };
   }
 
@@ -435,6 +442,9 @@ export class DelegationController {
   #releasePromoted(session) {
     if (!session?.promoted) return;
     const host = session.host;
+    // The address the tab now owns, kept only so Peek / Open tab can still name
+    // that conversation; this Chat holds no client into it any more.
+    if (host?.address) session.promotedTerminal = host.address;
     session.host = null;
     session.dialog = null;
     session.waiting = null;
@@ -627,6 +637,9 @@ export class DelegationController {
 
   #applyUpdate(session, update = {}, runId = null) {
     if (session.retired) return; // its scope left memory; its host is going away
+    // A promoted session belongs to its own tab: a frame still queued from the
+    // client this Chat released never becomes a card here again.
+    if (session.promoted) return;
     // The host went away: no card may keep pointing at its dead address or ask
     // an approval nobody can answer any more.
     if (update.hostExited) this.#hostGone(session);
@@ -649,6 +662,9 @@ export class DelegationController {
   // Track a Peek-started turn exactly like a dispatched one: the session's card
   // moves Completed → Working again, and its result becomes the new Quote back.
   #startExternalRun(session, update) {
+    // A promoted session's Peek turns belong to its own tab, which mirrors
+    // nothing back into the Chat it was delegated from.
+    if (session.promoted) return null;
     const id = typeof update.runId === "string" && update.runId ? update.runId : `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
     const existing = this.runById.get(id);
     if (existing) return existing;

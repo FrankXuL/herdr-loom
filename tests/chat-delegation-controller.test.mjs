@@ -712,7 +712,7 @@ test("a Peek-started turn is recorded as a new Delegation Run of the same sessio
   await controller.close();
 });
 
-test("a promoted session reports its saved file and can be reopened after its tab's host is gone", async () => {
+test("a promoted session reports its saved file and relaunches it once its tab's host is gone", async () => {
   const hosts = [];
   const opened = [];
   const controller = new DelegationController({
@@ -743,15 +743,12 @@ test("a promoted session reports its saved file and can be reopened after its ta
   assert.deepEqual(peeked, {
     chat: run.sessionId, provider: "codex", terminal: "t-1", label: "codex #1",
     sessionFile: "/native/grown.jsonl", reason: "promoted",
-  }, "Peek on a promoted session points at the tab's host and saved file");
-  assert.deepEqual(await controller.reopenPromoted(run.sessionId), {
-    ok: true, chat: run.sessionId, terminal: "t-1", provider: "codex", label: "codex #1",
-  }, "a live tab host is reused");
+  }, "Peek on a promoted session still names the tab's conversation and saved file");
 
-  hosts[0].alive = false;
+  // Promotion released the parent's client: the tab's host is not this Chat's
+  // to observe, so a missing tab/host relaunches the saved conversation.
   const reopened = await controller.reopenPromoted(run.sessionId);
-  assert.equal(reopened.ok, true);
-  assert.equal(reopened.terminal, "t-2");
+  assert.deepEqual(reopened, { ok: true, chat: run.sessionId, terminal: "t-2", provider: "codex", label: "codex #1" });
   assert.deepEqual(hosts.map(({ sessionFile }) => sessionFile), [null, "/native/grown.jsonl"],
     "a closed tab's dead host is relaunched on the saved conversation");
   assert.equal(opened.length, 1, "reopening never promotes twice; the caller focuses the tab");

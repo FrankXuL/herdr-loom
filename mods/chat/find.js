@@ -56,9 +56,46 @@ function addOccurrences(matches, query, item, field, value, location) {
   }
 }
 
+// Where a Delegation Run's two turns were drawn: the prompt bubble (`run.id`)
+// and the reply block (`reply-<run.id>`). A run whose turns are not on screen
+// has no location, so its text is not a hit the person can be taken to.
+function runTurns(runs, rows) {
+  const turns = new Map();
+  if (!runs?.length) return turns;
+  const wanted = new Set(runs.map((run) => run.id));
+  rows.forEach((row, rowIndex) => {
+    if (row.kind === "delegation-prompt" && wanted.has(row.run.id)) turns.set(row.run.id, { prompt: { row, rowIndex } });
+    else if (row.kind === "delegation-reply" && wanted.has(row.run.id)) {
+      const entry = turns.get(row.run.id) ?? {};
+      entry.reply = { row, rowIndex };
+      turns.set(row.run.id, entry);
+    }
+  });
+  return turns;
+}
+
+function addRunOccurrences(matches, query, run, field, value, location) {
+  if (!value || !location) return;
+  const lowered = String(value).toLowerCase();
+  let offset = 0;
+  while ((offset = lowered.indexOf(query, offset)) !== -1) {
+    matches.push({
+      itemId: run.id,
+      rowId: location.row.id,
+      rowIndex: location.rowIndex,
+      expandKeys: [],
+      field,
+      offset,
+    });
+    offset += query.length;
+  }
+}
+
 // Search the current timeline data and locate each occurrence at its drawn row.
-// `rows` is the current result from rows.js buildRows().
-export function findMatches(query, items, rows, full = null) {
+// `rows` is the current result from rows.js buildRows(): Primary Agent items are
+// located through it, and every Delegation Run through the two turns it drew —
+// its stripped prompt, its finalized reply and its error.
+export function findMatches(query, items, rows, runs = [], full = null) {
   const needle = String(query ?? "").toLowerCase();
   if (!needle) return [];
 
@@ -81,6 +118,15 @@ export function findMatches(query, items, rows, full = null) {
       addOccurrences(matches, needle, item, "title", toolTitle(item), location);
       addOccurrences(matches, needle, item, "output", toolOutput(item, full), location);
     }
+  }
+  const turns = runTurns(runs, rows);
+  for (const run of runs ?? []) {
+    const turn = turns.get(run.id);
+    if (!turn) continue;
+    addRunOccurrences(matches, needle, run, "prompt", run.text, turn.prompt);
+    const reply = turn.reply ?? null;
+    addRunOccurrences(matches, needle, run, "reply", run.result, reply);
+    addRunOccurrences(matches, needle, run, "error", run.error, reply);
   }
   return matches;
 }

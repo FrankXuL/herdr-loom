@@ -68,7 +68,7 @@ test("chat.find opens a separate search input and keeps Enter keys out of the co
   assert.ok(source.includes('.key_context("HerdrChatFind")'));
   assert.ok(source.includes('if (this.chatFind?.open) this.chatFind.input?.focus();'));
   assert.ok(source.includes('this.chatFind.pending = match?.rowId ?? null;'), "closing find retains the matched outer row in view");
-  assert.ok(source.includes('findMatches(f.input.value(), this.timelineItems(), rows, this.full)'), "search follows the displayed, folded full-output map");
+  assert.ok(source.includes('findMatches(f.input.value(), this.timelineItems(), rows, this.timelineRuns(), this.full)'), "search follows the displayed, folded full-output map and every Delegation Run turn");
 });
 
 test("Shift+Enter steps backward once while Enter stays forward and Esc closes find", () => {
@@ -114,6 +114,39 @@ test("chat.find searches rows built with the rendered delegation runs", () => {
 
   assert.deepEqual(rows.map(({ id }) => id), ["user", "delegated", "reply-delegated", "assistant"],
     "a rendered Delegation Run is a prompt turn and its reply turn");
+});
+
+function extractActivateChatFind() {
+  const start = source.indexOf("  activateChatFind(match, rows) {");
+  assert.ok(start >= 0, "activateChatFind must exist in mods/chat/main.js");
+  const open = source.indexOf(") {", start) + 2;
+  let depth = 0;
+  let end = -1;
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}" && --depth === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > open, "activateChatFind must be complete");
+  return new Function(`return function activateChatFind(match, rows) {${source.slice(open + 1, end - 1)}};`)();
+}
+
+test("a Delegation Run hit scrolls to its own turn, never to the prompt above its reply", () => {
+  const activateChatFind = extractActivateChatFind();
+  const rows = [
+    { id: "u-1", kind: "item", item: { id: "u-1", kind: "user" } },
+    { id: "run-a", kind: "delegation-prompt", run: { id: "run-a" } },
+    { id: "reply-run-a", kind: "delegation-reply", run: { id: "run-a" } },
+  ];
+  const chat = { chatFind: { pending: null }, expanded: new Set(), groups: new Map(), groupAnims: new Map() };
+
+  activateChatFind.call(chat, { itemId: "run-a", rowId: "run-a", expandKeys: [], field: "prompt", offset: 0 }, rows);
+  assert.equal(chat.chatFind.pending, "run-a", "a prompt hit scrolls to the prompt bubble");
+
+  activateChatFind.call(chat, { itemId: "run-a", rowId: "reply-run-a", expandKeys: [], field: "reply", offset: 0 }, rows);
+  assert.equal(chat.chatFind.pending, "reply-run-a", "a reply or error hit scrolls to the reply block");
+
+  activateChatFind.call(chat, { itemId: "u-1", rowId: "u-1", expandKeys: [], field: "text", offset: 0 }, rows);
+  assert.equal(chat.chatFind.pending, "u-1", "a Primary Agent message keeps its own row");
 });
 
 test("a work-group match exposes its cards as individually measurable timeline rows", () => {

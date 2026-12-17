@@ -555,7 +555,7 @@ function methodBody(source, signature) {
   return source.slice(open + 1, end);
 }
 
-test("Open tab focuses the live tab, then reuses a paneless host, and only then relaunches", async () => {
+test("Open tab focuses the live tab, then reuses a paneless host, and only then relaunches — never observing it", async () => {
   const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
   const body = methodBody(mainSource, "  peekDelegation(sessionId, cx) {");
   const peekDelegation = new Function(
@@ -604,13 +604,13 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
   const focused = await scenario({ tab: openTab });
   assert.deepEqual(focused.run, [["tab.select", { id: "t1" }], ["pane.focus", { pane: "p1" }]]);
   assert.equal(focused.reopens, 0, "a live tab is focused, never relaunched");
-  assert.deepEqual(focused.attached, [["s-1", "t-child"]], "the focused tab's host is observed so this card keeps following it");
+  assert.deepEqual(focused.attached, [], "a promoted tab owns its host: the parent Chat observes nothing");
   assert.deepEqual(focused.flashes, []);
 
   const reused = await scenario({ registry: { chat: "s-1", terminal: "t-child" }, host: { address: "t-child" } });
   assert.deepEqual(reused.opened, [{ chat: "s-1", terminal: "t-child", provider: "codex", label: "codex #1" }],
     "a closed tab reattaches to the paneless host that still runs");
-  assert.deepEqual(reused.attached, [["s-1", "t-child"]], "a reattached paneless host is observed as well");
+  assert.deepEqual(reused.attached, [], "nor does a reused paneless host start a cross-tab observer");
   assert.equal(reused.reopens, 0, "and does not start a second host");
   assert.deepEqual(reused.flashes, []);
 
@@ -620,32 +620,37 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
   assert.deepEqual(relaunched.opened, [{ ok: true, chat: "s-1", terminal: "t-new", provider: "codex", label: "codex #1" }]);
 });
 
-test("a reloaded parent Chat reattaches observers to promoted tabs that still run", async () => {
+test("a restored parent Chat leaves promoted tabs to themselves", async () => {
   const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
-  const body = methodBody(mainSource, "  async attachPromotedTabs() {");
-  const attachPromotedTabs = new Function(
-    "readRegistry", "registeredHost",
-    `return async function attachPromotedTabs() {${body}};`,
-  );
+  const body = methodBody(mainSource, "  afterState(cx) {");
+  const afterState = new Function(
+    "readRegistry", "registeredHost", "message", "samePlan",
+    `return function afterState(cx) {${body}};`,
+  )(async () => null, () => null, (e) => String(e?.message ?? e), () => true);
 
   const attached = [];
   const view = {
+    store: { state: { sessionFile: "/primary.jsonl", statuses: [], widgets: [], commands: [], queue: [], dialog: null } },
     delegation: {
       sessionOrder: [
         { id: "s-live", status: "open", promoted: true },
         { id: "s-manual", status: "open", promoted: false },
-        { id: "s-closed", status: "closed", promoted: true },
-        { id: "s-dead", status: "open", promoted: true },
       ],
+      setPrimarySession: async () => {},
     },
+    autonomous: { sessionChanged: async () => {}, reapRuns() {} },
+    dialog: { sync() {} },
+    composer: { dialogKeys: false, askCard: null, menu: null },
+    publishContext() {},
+    log() {}, syncAgentScrolls() {}, debug: { mark() {} },
+    primarySessionFile: "/old.jsonl",
     attachPromotedSession: async (id, terminal) => attached.push([id, terminal]),
   };
-  const method = attachPromotedTabs(
-    async (id) => ({ chat: id, terminal: `t-${id}` }),
-    (entry) => (entry.terminal === "t-s-live" ? { address: entry.terminal } : null),
-  );
+  const tasks = [];
+  const cx = { spawn: (fn) => { tasks.push(fn({ notify() {} })); }, notify() {}, timer: { after() {}, every() {} } };
 
-  await method.call(view);
-  assert.deepEqual(attached, [["s-live", "t-s-live"]],
-    "only a promoted session whose registered host still runs is observed after the reload");
+  afterState.call(view, cx);
+  await Promise.all(tasks);
+  assert.deepEqual(attached, [],
+    "promotion detaches a Delegated Session completely: a reload starts no observer for its tab");
 });

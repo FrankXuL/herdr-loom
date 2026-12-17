@@ -352,7 +352,7 @@ export default class Tabs extends View {
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("middle", (_e, cx) => requestCloseTab(c.id, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "wb-tab-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { mode: "file", uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root, dirty: isDirty } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "wb-tab-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { mode: "file", uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root ?? project()?.path ?? null, dirty: isDirty } }); })
         .child(e.kind === "changes" ? svg(pageIcon(e.ref)).size(12).flex_none().text_color(t.accent)
           : e.kind === "diff" ? svg("mods/workspace-chrome/git-compare.svg").size(12).flex_none().text_color(t.blocked) : div().size(8).flex_none().rounded(2).bg(fileTint(name, t)))
         .child(div().max_w(200).truncate().when(Boolean(e.preview), el => el.italic()).child(c.name))

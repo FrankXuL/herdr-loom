@@ -1,10 +1,11 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, openOverlay, theme, exec, shared, setShared, run } from "herdr";
+import { props, closeOverlay, openOverlay, theme, exec, shared, setShared, run, spaces } from "herdr";
 import { buildDirtyConfirmPayload, buildTabMenuItems } from "./menu-model.js";
 
 const CLOSE_REQUEST = "wb.close.request";
 const FILETABS = "ide.filetabs";
+const ROOTS = "ide.roots";
 const OPEN = "ide.open";
 const CMD = "ide.editor.cmd";
 const REVEAL = "ide.reveal";
@@ -28,7 +29,10 @@ export default class TabMenu extends View {
   items() {
     const p = props() ?? {};
     const fileTabs = Object.values(shared(FILETABS) ?? {}).filter((e) => e?.space === p.space);
-    return buildTabMenuItems(p, { fileTabs });
+    const projectPath = p.space
+      ? (shared(ROOTS)?.[p.space]?.path ?? spaces().find((s) => s.id === p.space)?.folder ?? null)
+      : null;
+    return buildTabMenuItems(p, { fileTabs, projectPath });
   }
 
   execute(item, cx) {

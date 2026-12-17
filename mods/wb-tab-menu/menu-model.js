@@ -1,7 +1,7 @@
 /**
  * Build context-menu items for Quartz tab strip entries (`home`, `tab`, `file`).
  */
-export function buildTabMenuItems(p = {}, { fileTabs = [] } = {}) {
+export function buildTabMenuItems(p = {}, { fileTabs = [], projectPath = null } = {}) {
   const mode = p.mode ?? "tab";
   if (mode === "home") {
     return [
@@ -42,6 +42,7 @@ export function buildTabMenuItems(p = {}, { fileTabs = [] } = {}) {
   const allFileTabs = [...new Set((fileTabs ?? []).map((e) => e?.tab).filter(Boolean))];
   const otherFileTabs = allFileTabs.filter((id) => id !== p.tab);
   const name = (p.path ?? "").split("/").pop() || "untitled";
+  const rootPath = p.root ?? projectPath ?? null;
 
   const raw = [
     {
@@ -74,7 +75,7 @@ export function buildTabMenuItems(p = {}, { fileTabs = [] } = {}) {
       shortcut: "",
       action: {
         type: "open-in-editor",
-        args: { kind: "changes", path: p.root ?? p.path, on: p.on ?? null, ref: `log:${p.path}` },
+        args: { kind: "changes", path: rootPath ?? p.path, on: p.on ?? null, ref: `log:${p.path}` },
       },
     },
     page
@@ -92,7 +93,7 @@ export function buildTabMenuItems(p = {}, { fileTabs = [] } = {}) {
             shortcut: "",
             action: {
               type: "open-in-editor",
-              args: { kind: "diff", path: p.path, on: p.on ?? null, root: p.root ?? null, rel: p.rel ?? null },
+              args: { kind: "diff", path: p.path, on: p.on ?? null, root: rootPath, rel: p.rel ?? null },
             },
           },
     {

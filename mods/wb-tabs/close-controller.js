@@ -39,7 +39,17 @@ export function createCloseController({
   const inFlightSpaces = new Set();
   const closingTabIds = new Map();
   const pendingDirtyCloses = new Map();
+  let batchDirtyActiveUid = null;
+  let batchDirtyQueue = [];
   let lastRequestAt = null;
+
+  const tabSpaceMap = (allSpaces) => {
+    const map = new Map();
+    for (const sp of allSpaces) {
+      for (const t of sp.tabs ?? []) map.set(t.id, sp.id);
+    }
+    return map;
+  };
 
   const isClosing = (tabId, currentNow = now()) => {
     const expiresAt = closingTabIds.get(tabId);
@@ -124,6 +134,7 @@ export function createCloseController({
     const currentNow = now();
     const remaining = (space.tabs ?? []).filter((t) => t.id !== tabId && !isClosing(t.id, currentNow));
     if (remaining.length > 0) {
+      closingTabIds.set(tabId, currentNow + CLOSING_TTL_MS);
       run("tab.close", { id: tabId, confirmed: true });
       return { action: "closed", tabId, keptProject: false };
     }
@@ -142,14 +153,16 @@ export function createCloseController({
 
   function resolvePane(paneId, allPanes) {
     if (paneId) return allPanes.find((p) => p.pane === paneId) ?? null;
-    const focusedPane = allPanes.find((p) => p.focused)
-      ?? (focused?.()?.pane ? allPanes.find((p) => p.pane === focused().pane) : null);
-    if (focusedPane) return focusedPane;
+    const focusedId = focused?.()?.pane;
+    if (focusedId) {
+      const focusedPane = allPanes.find((p) => p.pane === focusedId);
+      if (focusedPane) return focusedPane;
+    }
     const activeSpace = (spaces() ?? []).find((s) => s.active);
     const activeTab = activeSpace?.tabs?.find((t) => t.active);
     if (!activeTab) return null;
     const tabPanes = allPanes.filter((p) => p.tab === activeTab.id);
-    return tabPanes.length === 1 ? tabPanes[0] : null;
+    return tabPanes.find((p) => p.focused) ?? (tabPanes.length === 1 ? tabPanes[0] : null);
   }
 
   async function closePane(paneId = null, { skipDirtyCheck = false } = {}) {
@@ -207,17 +220,23 @@ export function createCloseController({
         const replaced = await replaceTabsWithHome(space, clean);
         if (!replaced.ok) return { action: "error", spaceId: space.id, error: replaced.error };
       } else {
+        const expiresAt = currentNow + CLOSING_TTL_MS;
+        for (const id of clean) closingTabIds.set(id, expiresAt);
         for (const id of clean) run("tab.close", { id, confirmed: true });
       }
     }
 
     if (dirty.length > 0) {
-      const first = dirty[0];
+      const [first, ...rest] = dirty;
+      batchDirtyActiveUid = first.uid;
+      batchDirtyQueue = rest.map((item) => ({ ...item, spaceId: space.id }));
       run("tab.select", { id: first.tabId });
       openDirtyDialog({ uid: first.uid, tabId: first.tabId, spaceId: space.id, entry: first.entry });
       return { action: "partial-prompt-dirty", closed: clean, promptDirty: first.tabId };
     }
 
+    batchDirtyActiveUid = null;
+    batchDirtyQueue = [];
     return { action: "closed-tabs", closed: clean };
   }
 
@@ -262,18 +281,25 @@ export function createCloseController({
       else if (req.kind === "dirty-confirm") queueDirtyClose(req);
     }
 
+    let advanceBatch = false;
     if (pendingDirtyCloses.size > 0) {
-      const allSpaces = spaces() ?? [];
-      const existingTabIds = new Set(allSpaces.flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
+      const tabToSpace = tabSpaceMap(spaces() ?? []);
       const dirtyMap = shared(DIRTY) ?? {};
       const currentNow = now();
       for (const [uid, item] of [...pendingDirtyCloses.entries()]) {
-        if (!existingTabIds.has(item.tab)) {
+        const owningSpaceId = tabToSpace.get(item.tab);
+        if (!owningSpaceId) {
           pendingDirtyCloses.delete(uid);
+          if (uid === batchDirtyActiveUid) {
+            batchDirtyActiveUid = null;
+            batchDirtyQueue = [];
+          }
           continue;
         }
         if (!dirtyMap[uid]) {
+          if (inFlightSpaces.has(owningSpaceId)) continue;
           pendingDirtyCloses.delete(uid);
+          if (uid === batchDirtyActiveUid) advanceBatch = true;
           ops.push(item.pane
             ? closePane(item.pane, { skipDirtyCheck: true })
             : closeTab(item.tab, { skipDirtyCheck: true }));
@@ -282,11 +308,33 @@ export function createCloseController({
         const limit = item.mode === "revert" ? REVERT_TIMEOUT_MS : SAVE_TIMEOUT_MS;
         if (currentNow - item.startedAt > limit) {
           pendingDirtyCloses.delete(uid);
+          if (uid === batchDirtyActiveUid) {
+            batchDirtyActiveUid = null;
+            batchDirtyQueue = [];
+          }
         }
       }
     }
 
     if (ops.length > 0) await Promise.all(ops);
+
+    if (advanceBatch) {
+      const tabToSpace = tabSpaceMap(spaces() ?? []);
+      const dirtyMap = shared(DIRTY) ?? {};
+      let prompted = false;
+      while (batchDirtyQueue.length > 0) {
+        const next = batchDirtyQueue.shift();
+        const spaceId = tabToSpace.get(next.tabId);
+        if (!spaceId || !dirtyMap[next.uid]) continue;
+        batchDirtyActiveUid = next.uid;
+        run("tab.select", { id: next.tabId });
+        openDirtyDialog({ uid: next.uid, tabId: next.tabId, spaceId, entry: next.entry });
+        prompted = true;
+        break;
+      }
+      if (!prompted) batchDirtyActiveUid = null;
+    }
+
     retireHomes();
   }
 

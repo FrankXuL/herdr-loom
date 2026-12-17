@@ -136,3 +136,20 @@ test("buildDirtyConfirmPayload passes pane/tab/space/uid and save or revert mode
     { kind: "dirty-confirm", uid: "u1", tab: "t1", pane: null, space: "s1", mode: "revert" },
   );
 });
+
+test("buildTabMenuItems falls back to projectPath for File history and Open changes when root is null", () => {
+  const items = buildTabMenuItems(
+    { mode: "file", uid: "u1", tab: "t1", space: "s1", kind: "file", path: "/repo/src/app.js", rel: "src/app.js", root: null, dirty: false },
+    { fileTabs: [{ tab: "t1" }], projectPath: "/repo" },
+  );
+  const fileHistory = items.find((x) => x !== "-" && x.id === "file-history");
+  const openChanges = items.find((x) => x !== "-" && x.id === "open-changes");
+  assert.deepEqual(fileHistory.action, {
+    type: "open-in-editor",
+    args: { kind: "changes", path: "/repo", on: null, ref: "log:/repo/src/app.js" },
+  });
+  assert.deepEqual(openChanges.action, {
+    type: "open-in-editor",
+    args: { kind: "diff", path: "/repo/src/app.js", on: null, root: "/repo", rel: "src/app.js" },
+  });
+});

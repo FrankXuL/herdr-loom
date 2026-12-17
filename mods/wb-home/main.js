@@ -60,12 +60,13 @@ export default class Welcome extends View {
       .text_color(t.foreground)
       .overflow_y_scrollbar()
       .items_center()
-      .justify_center()
       .p(28)
       .child(
         v_flex()
           .w(560)
           .max_w_full()
+          .my_auto()
+          .flex_none()
           .gap(20)
           .items_center()
           .child(

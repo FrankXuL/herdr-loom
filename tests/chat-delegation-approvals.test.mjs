@@ -7,7 +7,8 @@ import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } f
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
-  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", solid: "#111",
+  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", ansi3: "#0a3", ansi4: "#04f", ansi5: "#a0f", ansi6: "#0aa",
+  accent: "#07c", blocked: "#e80", solid: "#111",
   solid_foreground: "#fff", raised: "#f4f4f4", input: "#ccc",
 };
 
@@ -65,6 +66,7 @@ test("a blocked permission request marks its Delegation Run card and answers ove
     id: "dlg-1",
     title: "Run this command?",
     message: "rg -n parser src",
+    tool: { name: "Bash", detail: { type: "bash", command: "rg -n parser src" } },
     choices: [
       { id: "allow", kind: "allow", label: "Allow once" },
       { id: "always", kind: "allow_always", label: "Always allow", description: "rg in this folder" },
@@ -257,11 +259,36 @@ test("Open as Tab promotes the session, keeps its cards, and detaches it from th
   assert.equal(controller.sessionState(run.sessionId).promoted, true);
   assert.deepEqual(controller.openSessions(), [], "a promoted session leaves the @ target list");
   assert.equal((await controller.targets()).some((target) => target.kind === "session"), false);
+  assert.equal(host.closes, 1, "promotion releases the parent-side client at once");
+  assert.equal(host.shuts, 0, "and never ends the host the tab now owns");
 
   await controller.close();
   assert.equal(host.shuts, 0, "closing the parent Chat never ends a promoted Delegated Session");
-  assert.equal(host.closes, 1, "the parent only disconnects the client it started: the tab owns the host");
+  assert.equal(host.closes, 1, "its client was already released by the promotion");
   assert.deepEqual(controller.runs.map(({ id }) => id), [run.id], "historical Delegation Run cards stay in the parent timeline");
+});
+
+test("a promoted session mirrors nothing back: host frames never grow the parent's runs", async () => {
+  const host = warmHost({ address: "t-codex-1" });
+  let update = null;
+  const { controller } = controllerWith(host, {
+    startHost: async ({ onUpdate }) => { update = onUpdate; return host; },
+    openTab: async () => {},
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "Grow up", images: [] });
+  update({ status: "running" }, run.id);
+  await controller.promote(run.sessionId);
+  assert.equal(controller.runs.length, 1);
+
+  // Frames still queued from the client the parent released: a Peek turn the
+  // tab started, and the turn that was already in flight.
+  update({ externalTurn: "start", runId: "c-peek", text: "from the tab" }, null);
+  update({ status: "completed", result: "done" }, run.id);
+
+  assert.equal(controller.runs.length, 1, "the promoted session's turns stay in its own tab");
+  assert.equal(run.status, "running", "and its in-flight card is left to the tab");
+  assert.equal(run.result, null);
+  assert.equal(controller.sessionState(run.sessionId).dialog, null);
 });
 
 test("the Peek dialog's own ↗ Open as tab marks the parent controller promoted", async () => {
@@ -287,7 +314,7 @@ test("a promoted Delegated Session is closed by nobody but its own tab", async (
   assert.equal(await controller.closeSession(run.sessionId), false,
     "the card's Close must never end a Delegated Session that lives in its own tab");
   assert.equal(host.shuts, 0, "and never shuts its warm host down");
-  assert.equal(host.closes, 0);
+  assert.equal(host.closes, 1, "the parent's client was released by the promotion, not by Close");
   assert.equal(controller.sessionState(run.sessionId).status, "open", "the promoted session stays usable from its tab");
 
   await controller.close();
@@ -364,11 +391,21 @@ function allText(value) {
   return [value._children, value._props?.child].map(allText).join(" ");
 }
 
+// util.js is a GPUI module too: load the real per-provider tint map with stubs.
+const utilSource = await readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8");
+const { providerTint } = new Function(
+  "svg", "image", "div", "h_flex", "appHome", "exec", "readTextFile", "settings", "setShared", "shared", "randomBytes", "randomUUID",
+  `${utilSource.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "")}\nreturn { providerTint };`,
+)(
+  () => ({}), () => ({}), () => ({}), () => ({}), () => "/app", async () => ({ code: 0, stdout: "[]" }),
+  async () => null, () => ({}), () => {}, () => undefined, () => "ab", () => "cd",
+);
+
 const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
@@ -377,10 +414,13 @@ const cardsModule = new Function(
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  () => fakeElement(), () => fakeElement(), () => fakeElement(),
+  providerTint,
+  () => fakeElement(), () => fakeElement(),
+  (key, lines) => { const el = fakeElement(); el.child(`diffview:${key}:${lines.length}`); return el; },
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; },
-  () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  (key, text) => { const el = fakeElement(); el.child(`textdiff:${key}:${text}`); return el; },
+  () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
   "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
   commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
@@ -431,6 +471,61 @@ test("a blocked Delegation Run card renders inline Allow / Deny that answer the 
     "the clicked choice answers the Delegated Session that owns the host, not one run");
   assert.equal(nodes.some((node) => node._id === "delegation-peek-waiting-run-a"), false,
     "a permission request never needs Peek to answer it");
+});
+
+test("a permission card shows the command it would run and the change it would apply", () => {
+  const base = {
+    id: "run-e", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Go ahead", status: "running",
+    choices: [{ id: "allow", kind: "allow", label: "Allow once" }],
+  };
+  const bash = render({
+    ...base,
+    dialog: {
+      id: "dlg-b", title: "Run this command?", message: "It reads the build folder.",
+      tool: { name: "Bash", detail: { type: "bash", command: "rm -rf build && make" } },
+      choices: base.choices,
+    },
+  });
+  assert.match(allText(bash), /rm -rf build && make/, "the command being approved is in view, not just its title");
+
+  const edit = render({
+    ...base,
+    id: "run-f",
+    dialog: {
+      id: "dlg-e", title: "Apply this edit?", message: "src/main.js",
+      tool: { name: "Edit", detail: { type: "edit", diffLines: [{ kind: "add", new: 1, spans: [{ text: "+x" }] }] } },
+      choices: base.choices,
+    },
+  });
+  const nodes = allNodes(edit);
+  assert.ok(nodes.some((node) => node._id === "delegation-approval-diff-run-f"), "an edit approval carries its diff");
+  assert.match(allText(edit), /diffview:approval-run-f:1/, "the change is drawn with the diff view");
+
+  const textual = render({
+    ...base,
+    id: "run-g",
+    dialog: {
+      id: "dlg-t", title: "Apply this patch?", message: "",
+      tool: { name: "Patch", detail: { diff: "@@ -1 +1 @@\n-a\n+b" } },
+      choices: base.choices,
+    },
+  });
+  assert.match(allText(textual), /textdiff:approval-run-g:/, "a host that sends the diff as text still renders it");
+});
+
+test("a Delegation Run's rail carries its Provider's tint; amber blocked and red failure still win", () => {
+  const railOf = (run) => allNodes(render(run)).find((node) => node._id === `delegation-rail-${run.id}`)?._props?.border_color?.[0];
+  const base = { id: "run-r", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Work", status: "running" };
+
+  assert.equal(railOf(base), theme.ansi4, "codex reads as its own tint");
+  assert.equal(railOf({ ...base, id: "run-c", provider: "claude" }), theme.ansi5, "claude as its own");
+  assert.equal(railOf({ ...base, id: "run-p", provider: "pi" }), theme.ansi6);
+  assert.equal(railOf({ ...base, id: "run-u", provider: "custom" }), theme.accent, "an unknown Provider falls back to the accent");
+  assert.equal(railOf({
+    ...base, id: "run-b",
+    dialog: { id: "dlg", title: "Run it?", choices: [{ id: "allow", kind: "allow", label: "Allow" }] },
+  }), theme.blocked, "a blocked turn is amber whatever its Provider");
+  assert.equal(railOf({ ...base, id: "run-f", status: "failed", error: "boom" }), theme.ansi1, "a failure is red");
 });
 
 test("a card without a pending dialog shows no approval controls", () => {

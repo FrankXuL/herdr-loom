@@ -11,7 +11,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
+import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, providerTint, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
 import { blocks, copyButton, diffView, markdown, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupContextLabel, groupSummary, latestAgentTool } from "./rows.js";
 import { SPACE } from "./space.js";
@@ -703,11 +703,12 @@ function promptParts(run) {
 }
 
 // The reply body: the run's live Markdown while it streams, else its result.
-// The progress line covers providers that never stream a body.
+// A working turn's progress and elapsed time are the pulse line, never a body:
+// a provider that streams nothing still shows one line of what it is doing.
 function replyBody(run) {
   const live = typeof run.streamText === "string" ? run.streamText : "";
   const active = run.status === "starting" || run.status === "running";
-  const text = live.trim() ? live : active ? progressText(run.progress) : detailText(run.result ?? "");
+  const text = live.trim() ? live : active ? "" : detailText(run.result ?? "");
   return { text, lines: text.split("\n").length, live: live.trim().length > 0 };
 }
 
@@ -815,7 +816,7 @@ export function delegationReply(r, c) {
   const waiting = dialog ? null : r.waiting ?? run.waiting ?? null;
   const blocked = Boolean(dialog || waiting);
   const failed = run.status === "failed" || Boolean(run.error);
-  const rail = blocked ? t.blocked : failed ? t.ansi1 : t.accent;
+  const rail = blocked ? t.blocked : failed ? t.ansi1 : providerTint(run.provider, t);
   const session = c.delegationSession?.(run.sessionId) ?? null;
   const body = replyBody(run);
   const errorText = active ? "" : detailText(run.error ?? "");
@@ -833,10 +834,13 @@ export function delegationReply(r, c) {
     .when(Boolean(pill), (e) => e.child(pill))
     .child(div().flex_1())
     .when(Boolean(controls), (e) => e.child(controls));
+  // One line while the turn works: what it is doing now, and for how long.
   const pulse = progressText(run.progress);
-  const pulseLine = active && body.live ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).items_center().text_size(11.5).text_color(t.dim)
+  const elapsed = Number.isFinite(run.ts) ? duration(Math.max(0, c.now - run.ts)) : "";
+  const pulseLine = active ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).items_center().text_size(11.5).text_color(t.dim)
     .child(spinner(10, blocked ? t.blocked : t.working))
-    .child(div().min_w(0).truncate().child(pulse || "Working…")) : null;
+    .child(div().min_w(0).truncate().child(pulse || "Working…"))
+    .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(elapsed))) : null;
   const bodyEl = body.text.trim()
     ? div().id(`delegation-body-${run.id}`).text_size(13.5).line_height("20px").text_color(t.foreground)
       .child(!active && run.blocks?.length ? blocks({ id: `delegation-reply-${run.id}`, blocks: run.blocks, text: body.text }, c)
@@ -864,6 +868,11 @@ export function delegationReply(r, c) {
       .child(icon("shield", 11)).child(dialog.title || "Approval needed"))
     .when(Boolean(dialog.message), (e) => e.child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(dialog.message)))
     .when(Boolean(dialog.tool?.detail?.command), (e) => e.child(mono(dialog.tool.detail.command, c, t.foreground, 11.5)))
+    .when(Boolean(dialog.tool?.detail?.diffLines?.length || dialog.tool?.detail?.diff), (e) => e.child(
+      div().id(`delegation-approval-diff-${run.id}`).max_h(240).overflow_y_scroll()
+        .child(dialog.tool.detail.diffLines?.length
+          ? diffView(`approval-${run.id}`, dialog.tool.detail.diffLines, c)
+          : textDiff(`approval-${run.id}`, dialog.tool.detail.diff, c))))
     .child(h_flex().gap(6).flex_wrap().children(dialog.choices.map((ch) => approvalButton(run, ch, c)))) : null;
   // Any other question (questions, select, input, editor, confirm) is a form:
   // it opens in Peek instead of fighting the Composer for the keyboard.

@@ -172,6 +172,17 @@ test("a leading @ without a pill is the member menu, never a file", () => {
 
 const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 
+// menus.js is a GPUI module: load its pure list builders with stub bindings.
+const menusSource = await readFile(new URL("../mods/chat/menus.js", import.meta.url), "utf8");
+const menusBody = menusSource.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
+const { groupMentionItems, mentionItems } = new Function(
+  "div", "v_flex", "h_flex", "InputState", "Input", "icon", "plural", "uiScale", "rank", "PLATFORM",
+  `${menusBody}\nreturn { groupMentionItems, mentionItems };`,
+)(
+  () => ({}), () => ({}), () => ({}), class {}, class {}, () => ({}),
+  (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`, () => 1, () => 1, { pasteChords: [] },
+);
+
 // The brace-balanced body of one main.js method, so the real branch runs
 // against fake bindings (behavioral, not a source regex).
 function bodyOf(signature) {
@@ -205,6 +216,45 @@ const method = (signature, { names = [], values = [], params = "" } = {}) =>
   new Function(...names, `return function(${params}) {${bodyOf(signature)}};`)(...values);
 const readableRunText = new Function("stripGroupContext", "stripClientEnvelopes",
   `return function(text) {${bodyOf("function readableRunText(text)")}};`)(stripGroupContext, stripClientEnvelopes);
+
+test("mid-message @file in a Group Chat completes workspace files, not members", async () => {
+  const updateMenu = new Function("groupMentionItems", "mentionItems", "slashItems", "PROVIDER_NAMES", "modelTab",
+    `return function updateMenu(cx, forced = null) {${bodyOf("updateMenu(cx, forced = null)")}};`)(
+    groupMentionItems, mentionItems, () => [], { codex: "Codex" }, (p) => p);
+  const pickMenu = method("pickMenu(i, cx, { complete = false } = {})", { params: "i, cx, { complete = false } = {}" });
+  const view = {
+    groupMode: true, groupProviders: ["codex"], filesToken: 0,
+    composer: {
+      menu: null, value: "",
+      wanted: () => ({ kind: "files", query: "src", start: 18 }),
+      focus() {},
+      insertFile(path) { view.composer.value = `@${path} `; },
+    },
+    group: {
+      files: async (query) => (query === "src" ? ["src/main.js"] : []),
+      mentions: async () => [{ kind: "member", id: "s-1", provider: "codex", label: "codex #1", status: "idle" }],
+    },
+    providerId: () => "codex",
+    debug: { mark() {} },
+  };
+
+  view.cx = fakeCx();
+  updateMenu.call(view, view.cx, { kind: "files", query: "src", start: 18 });
+  await Promise.all(view.cx.spawned);
+
+  assert.equal(view.composer.menu?.kind, "files", "a mid-message @ is the workspace's file menu");
+  assert.deepEqual(view.composer.menu.items, ["src/main.js"], "it lists real paths, never member items");
+  pickMenu.call(view, 0, view.cx);
+  assert.equal(view.composer.value, "@src/main.js ", "picking one inserts the path, not @[object Object]");
+
+  view.cx = fakeCx();
+  updateMenu.call(view, view.cx, { kind: "mentions", query: "co", start: 0 });
+  await Promise.all(view.cx.spawned);
+  assert.deepEqual(view.composer.menu.items.map((item) => item.kind), ["member", "newMember"],
+    "a leading @ stays the Group Chat's member menu");
+  assert.equal(view.composer.menu.items.some((item) => typeof item === "string"), false,
+    "no workspace path leaks into the member menu");
+});
 
 function fakeCx() {
   const spawned = [];
@@ -375,6 +425,25 @@ test("a bare / offers nothing, @member /cmd completes from that member's own hos
 
   const bare = { groupMode: true, composer: { delegationTarget: () => null }, group: { commands: () => [] } };
   assert.deepEqual(commandList.call(bare), [], "no Primary Agent's host commands leak into a Group Chat");
+});
+
+test("a card's Allow / Deny reaches the Group Member's own dialog answer", async () => {
+  const answerMember = method("  answerMember(id, choice, cx) {", { names: ["message"], values: [(e) => String(e?.message ?? e)], params: "id, choice, cx" });
+  const view = {
+    flashed: [], debug: { mark() {} },
+    group: { answer: async (id, payload) => { view.answered = [id, payload]; } },
+    flash(text) { view.flashed.push(text); },
+  };
+  const cx = fakeCx();
+  answerMember.call(view, "s-1", "allow", cx);
+  await Promise.all(cx.spawned);
+  assert.deepEqual(view.answered, ["s-1", { choice: "allow" }],
+    "the Member Turn's inline approval answers that member, not a Delegated Session");
+
+  view.group.answer = async () => { throw new Error("its host did not start"); };
+  answerMember.call(view, "s-1", "deny", cx);
+  await Promise.all(cx.spawned);
+  assert.match(view.flashed[0], /Answer approval: its host did not start/);
 });
 
 test("editing a Member Turn restores its pill only while the member can still take it", () => {

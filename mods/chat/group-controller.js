@@ -11,6 +11,7 @@
 
 import { stripClientEnvelopes } from "./autonomous-delegation.js";
 import { composeGroupMessage, encodeGroupContext, loadGroupContextLimits, stripGroupContext } from "./group-context.js";
+import { permissionDialog, waitingDialog } from "./delegation.js";
 
 const WORKING = new Set(["starting", "running"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -68,18 +69,28 @@ export function promotedTabProps(member, cwd = null) {
 
 // What a host update settles on the Member Turn it belongs to, or null when the
 // update is about the session (its native file, the dialog it blocks on).
+// `streamText` and `progress` ride along as the live half of a turn: they change
+// on every host frame, so they never reach the snapshot (see `#keepLive`).
 export function memberTurnPatch(update = {}) {
   const status = update.status;
-  if (!TERMINAL.has(status) && status !== "running") return null;
-  if (status === "running") return { status };
+  const live = {};
+  if (Object.hasOwn(update, "progress")) live.progress = update.progress ?? null;
+  if (Object.hasOwn(update, "streamText")) live.streamText = typeof update.streamText === "string" ? update.streamText : null;
+  if (!TERMINAL.has(status) && status !== "running") return Object.keys(live).length ? live : null;
+  if (status === "running") return { status, ...live };
   return {
     status,
     ...(Object.hasOwn(update, "result") ? { result: update.result } : {}),
     ...(Object.hasOwn(update, "error") ? { error: update.error } : {}),
     ...(Object.hasOwn(update, "model") ? { model: update.model } : {}),
     ...(Object.hasOwn(update, "durationMs") ? { durationMs: update.durationMs } : {}),
+    ...live,
   };
 }
+
+// The durable part of a patch: everything the snapshot keeps. The live half
+// (streamText / progress) stays in the controller for the turn being read.
+const durablePatch = ({ streamText, progress, ...rest }) => rest;
 
 // Strict addressing: a Group Chat message goes nowhere without a leading pill.
 // With text or images and no pill the draft stays and the `@` menu opens
@@ -256,6 +267,11 @@ export class GroupController {
     // turns flow back under the run id the host gives them (`x-…`).
     this.externalPending = new Map(); // runId → {memberId, text}: a Peek turn awaiting its prompt echo
     this.externalRuns = new Map(); // runId → {memberId, turnId}: the Member Turn it became
+    // A turn's live half (streamText / progress), keyed by run id: never durable.
+    this.turnLive = new Map();
+    // The mode each open turn was sent with, so a steer supersedes a working
+    // Enter turn but never a queued Alt+Enter follow-up.
+    this.turnModes = new Map();
     this.closed = false;
     this.shutdownPromise = null;
   }
@@ -392,7 +408,13 @@ export class GroupController {
     this.runtime.set(memberId, live);
     if (Object.hasOwn(update, "dialog")) live.dialog = update.dialog ?? null;
     if (Object.hasOwn(update, "waiting")) live.waiting = update.waiting ?? null;
-    if (update.hostExited) live.host = null;
+    if (update.hostExited) {
+      // The host went away: no card may keep pointing at an approval nobody can
+      // answer, and the member is cold until the next prompt wakes it.
+      live.host = null;
+      live.dialog = null;
+      live.waiting = null;
+    }
     if (Object.hasOwn(update, "sessionFile")) {
       const file = typeof update.sessionFile === "string" && update.sessionFile ? update.sessionFile : null;
       if (file && member && member.sessionFile !== file) {
@@ -408,19 +430,32 @@ export class GroupController {
       pending.text = readableMemberText(update.text);
       if (pending.text.trim()) this.#recordExternal(runId);
     }
+    let patch = memberTurnPatch(update);
+    if (patch && runId) patch = this.#keepLive(runId, patch);
     if (runId && this.externalRuns.has(runId)) {
       const entry = this.externalRuns.get(runId);
-      const patch = memberTurnPatch(update);
-      if (patch && patch.status !== "running") {
+      if (patch?.status) {
         this.externalRuns.delete(runId);
-        this.#settle(entry.turnId, patch);
+        this.#settle(entry.turnId, durablePatch(patch));
       }
     } else {
       if (runId && TERMINAL.has(update.status)) this.externalPending.delete(runId);
-      const patch = memberTurnPatch(update);
-      if (runId && patch) this.#settle(runId, patch);
+      if (runId && patch?.status) this.#settle(runId, durablePatch(patch));
     }
     this.onChange();
+  }
+
+  // A turn's live half: the answer still streaming and the one-line progress
+  // pulse. They change on every host frame, so they are held here, never in the
+  // snapshot (a restart reads the settled reply instead). Returns only the
+  // durable fields of `patch`, so a frame that carries nothing else settles
+  // nothing on disk.
+  #keepLive(runId, patch) {
+    const live = this.turnLive.get(runId) ?? {};
+    if ("streamText" in patch) live.streamText = patch.streamText;
+    if ("progress" in patch) live.progress = patch.progress;
+    this.turnLive.set(runId, live);
+    return durablePatch(patch);
   }
 
   // A Peek dialog's own turn reached the member's host: it is a Member Turn of
@@ -462,6 +497,12 @@ export class GroupController {
 
   #settle(turnId, patch) {
     return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
+      // The settled reply replaces the streamed body: a card never shows the
+      // half-streamed text of a finished turn.
+      if (TERMINAL.has(patch?.status)) {
+        this.turnLive.delete(turnId);
+        this.turnModes.delete(turnId);
+      }
       if (patch?.status === "completed") this.unseenDone = true;
       this.onChange();
       return this.memberOfTurn(turnId);
@@ -496,8 +537,14 @@ export class GroupController {
     const live = this.runtimeFor(member.id);
     if (live.dialog || live.waiting) throw new Error(`${member.label} needs you — approve it or answer in Peek`);
 
+    // Enter on a working member steers it: the prompt just sent becomes the
+    // turn being worked on, and the turns it superseded settle as merged
+    // Stopped entries with no answer of their own.
+    if (mode === "auto") await this.#settleSuperseded(member.id);
+
     let turn = null;
     await this.store.update((draft, api) => { turn = api.addTurn({ memberId: member.id, text: body, images: files }); });
+    if (turn) this.turnModes.set(turn.id, mode);
     this.onChange();
     if (!turn) throw new Error(`${member.label} cannot take this prompt`);
 
@@ -543,6 +590,28 @@ export class GroupController {
       else await this.#settle(turn.id, { status: error?.name === "AbortError" ? "stopped" : "failed", error });
       throw error;
     }
+  }
+
+  // Every turn of this member still in flight is superseded by the prompt just
+  // sent: its partial stream and answer are dropped so the stop reads like any
+  // other Stop, and `steered` tells the timeline to label it instead of hinting
+  // at a reply that never came. A queued follow-up is its own turn and stays.
+  #settleSuperseded(memberId) {
+    const superseded = (this.state()?.turns ?? []).filter((turn) => turn.memberId === memberId
+      && !TERMINAL.has(turn.status)
+      && !(turn.status === "starting" && this.turnModes.get(turn.id) !== "auto"));
+    if (!superseded.length) return;
+    return this.store.update((draft, api) => {
+      for (const turn of superseded) {
+        api.settleTurn(turn.id, { status: "stopped", steered: true });
+        // The steered prompt merged into the turn that superseded it, and takes
+        // a reply cursor all the same: the merged answer then reads as an answer
+        // to the new prompt (a later cursor), never to the one it merged into.
+        api.nextBodySeq();
+        this.turnLive.delete(turn.id);
+        this.turnModes.delete(turn.id);
+      }
+    });
   }
 
   // Reap a member that never earned a place: no roster row, no placeholder turn,
@@ -663,26 +732,77 @@ export class GroupController {
   }
 
   // Member Turns as the timeline rows read Delegation Runs: the Group Chat
-  // reuses the Phase 1 row kinds, so the shapes must match.
+  // reuses the Phase 1 row kinds, so the shapes must match. The approval a
+  // member's host blocks on belongs to the turn it is serving, exactly as a
+  // Delegated Session's does.
   runs() {
-    return (this.state()?.turns ?? []).map((turn) => ({
-      id: turn.id,
-      ts: turn.ts,
-      provider: turn.provider,
-      label: turn.label,
-      status: turn.status,
-      text: readableMemberText(turn.text),
-      images: turn.images ?? [],
-      imageCount: (turn.images ?? []).length,
-      result: turn.result ?? null,
-      error: turn.error ?? null,
-      sessionId: turn.memberId,
-      steered: turn.steered === true,
-      external: turn.external === true,
-      model: turn.model ?? null,
-      durationMs: turn.durationMs ?? null,
-      progress: null,
-    }));
+    const turns = this.state()?.turns ?? [];
+    const dialogTurn = this.#dialogTurns();
+    return turns.map((turn) => {
+      const carries = dialogTurn.get(turn.memberId) === turn.id;
+      const { dialog, waiting } = carries ? this.#dialogFor(turn.memberId) : { dialog: null, waiting: null };
+      return {
+        id: turn.id,
+        ts: turn.ts,
+        provider: turn.provider,
+        label: turn.label,
+        status: turn.status,
+        text: readableMemberText(turn.text),
+        images: turn.images ?? [],
+        imageCount: (turn.images ?? []).length,
+        result: turn.result ?? null,
+        error: turn.error ?? null,
+        sessionId: turn.memberId,
+        steered: turn.steered === true,
+        external: turn.external === true,
+        model: turn.model ?? null,
+        durationMs: turn.durationMs ?? null,
+        dialog,
+        waiting,
+        streamText: this.turnLive.get(turn.id)?.streamText ?? null,
+        progress: this.turnLive.get(turn.id)?.progress ?? null,
+      };
+    });
+  }
+
+  // Which turn of each member the host's dialog belongs to: the one actually
+  // running, else the newest accepted-and-waiting one (a queued follow-up must
+  // never take the approval away from the turn executing).
+  #dialogTurns() {
+    const turns = this.state()?.turns ?? [];
+    const out = new Map();
+    for (let i = turns.length - 1; i >= 0; i--) if (turns[i].status === "running") out.set(turns[i].memberId, turns[i].id);
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      if (!out.has(turn.memberId) && WORKING.has(turn.status)) out.set(turn.memberId, turn.id);
+    }
+    return out;
+  }
+
+  // The approval (or any other dialog) a member's host blocks on, as its turn's
+  // card needs it: an inline permission, else a pointer at Peek.
+  #dialogFor(id) {
+    if (!this.warm(id)) return { dialog: null, waiting: null };
+    const dialog = this.runtimeFor(id).dialog;
+    const permission = permissionDialog(dialog);
+    if (permission) return { dialog: permission, waiting: { id: permission.id, method: "permission", title: permission.title } };
+    return { dialog: null, waiting: waitingDialog(dialog) };
+  }
+
+  // Inline Allow / Deny on a Member Turn card: the choice travels over that
+  // member's own host dialog-answer protocol.
+  async answer(id, { choice, message } = {}) {
+    const member = this.member(id);
+    if (!member || member.status !== "open") throw new Error("The Group Member is closed");
+    const { dialog } = this.#dialogFor(id);
+    if (!dialog) throw new Error("The Group Member is not waiting for approval");
+    const picked = dialog.choices.find((candidate) => candidate.id === choice);
+    if (!picked) throw new Error(`Unknown approval choice: ${choice}`);
+    const host = this.#alive(id);
+    if (!host) throw new Error("The Group Member has no running host");
+    const reason = typeof message === "string" ? message.trim() : "";
+    await host.answer({ dialog: dialog.id, choice: picked.id, ...(reason ? { message: reason } : {}) });
+    return true;
   }
 
   // The prompts the person sent here, newest first (↑ in the composer).

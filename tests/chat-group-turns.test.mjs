@@ -6,6 +6,7 @@ import test from "node:test";
 import { memberTarget } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
 import { GroupController } from "../mods/chat/group-controller.js";
+import { buildRows } from "../mods/chat/rows.js";
 
 // The snapshot store's file access, in memory: the same CAS contract as main.js.
 function memoryIo() {
@@ -33,10 +34,10 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     async startHost({ memberId, provider, label, onUpdate }) {
       if (gate) await gate.promise;
       const handle = {
-        memberId, provider, label, updates: onUpdate, sent: [], stopped: 0, closed: false,
+        memberId, provider, label, updates: onUpdate, sent: [], answers: [], stopped: 0, closed: false,
         store: { state: { commands: [{ name: "compact" }], model: { name: "GPT-5" }, usage: { percent: 12 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: "started" }; },
-        async answer() {},
+        async answer(payload) { handle.answers.push(payload); },
         async stop() { handle.stopped += 1; },
         async shutdown() { handle.closed = true; },
         close() { handle.closed = true; },
@@ -106,6 +107,145 @@ test("a member's own host finishes a turn: the Member Turn records the reply", a
   assert.equal(settled.durationMs, 42);
   assert.equal(settled.replyBodySeq, 2, "the finalized reply takes the shared body's next cursor");
   assert.equal(controller.status(codex.id), "idle", "a warm host with nothing running is idle");
+});
+
+test("a blocked member's approval rides its running Member Turn and answers through its host", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+
+  host.updates({
+    dialog: {
+      id: "d1", method: "permission", title: "Run rg?",
+      choices: [{ id: "allow", label: "Allow once", kind: "allow" }, { id: "deny", label: "Deny", kind: "deny" }],
+    },
+  }, null);
+
+  const [run] = controller.runs();
+  assert.deepEqual(run.dialog, {
+    id: "d1", title: "Run rg?", message: "",
+    choices: [{ id: "allow", kind: "allow", label: "Allow once" }, { id: "deny", kind: "deny", label: "Deny" }],
+  }, "the Member Turn card gets the inline approval with its host's real ids");
+  assert.deepEqual(run.waiting, { id: "d1", method: "permission", title: "Run rg?" });
+  const replyRow = buildRows([], { phase: "idle", dialog: null }, controller.runs()).find((row) => row.kind === "delegation-reply");
+  assert.equal(replyRow?.dialog?.id, "d1", "the Member Turn's timeline row carries the approval to the card");
+  assert.equal(replyRow?.waiting?.method, "permission");
+
+  assert.equal(await controller.answer(codex.id, { choice: "allow", message: "  go ahead  " }), true);
+  assert.deepEqual(host.answers, [{ dialog: "d1", choice: "allow", message: "go ahead" }],
+    "the choice travels to the member's own host");
+  await assert.rejects(controller.answer(codex.id, { choice: "later" }), /Unknown approval choice: later/);
+
+  host.updates({ dialog: null }, null);
+  assert.equal(controller.runs()[0].dialog, null, "the host clearing its dialog unhighlights the card");
+  await assert.rejects(controller.answer(codex.id, { choice: "allow" }), /not waiting for approval/);
+});
+
+test("a question form points a Member Turn at Peek instead of an inline approval", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+
+  host.updates({ dialog: { id: "d-q", method: "questions", title: "Three things" } }, null);
+
+  const [run] = controller.runs();
+  assert.equal(run.dialog, null, "no inline Allow / Deny for a form the card cannot render");
+  assert.deepEqual(run.waiting, { id: "d-q", method: "questions", title: "Three things" });
+  await assert.rejects(controller.answer(codex.id, { choice: "allow" }), /not waiting for approval/);
+  assert.deepEqual(host.answers, []);
+});
+
+test("a Member Turn streams its answer and pulse without writing either to the snapshot", async () => {
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "explain" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", progress: { text: "Reading src/main.js" } }, turn.id);
+  host.updates({ streamText: "Bec" }, turn.id);
+
+  await until(() => controller.runs()[0].streamText === "Bec", "the streamed body shows");
+  const [run] = controller.runs();
+  assert.deepEqual(run.progress, { text: "Reading src/main.js" }, "the pulse rides the turn");
+  assert.equal(run.streamText, "Bec");
+  const saved = JSON.parse(store.latest).turns[0];
+  assert.equal(saved.streamText, undefined, "the snapshot keeps no streamed text");
+  assert.equal(saved.progress, undefined, "and no progress pulse");
+
+  host.updates({ status: "completed", result: "Because" }, turn.id);
+  await until(() => controller.runs()[0].status === "completed", "the turn settles");
+  assert.equal(controller.runs()[0].streamText, null, "a settled reply replaces its stream");
+  assert.equal(controller.runs()[0].progress, null);
+});
+
+test("Enter on a working member steers it: the superseded turn settles stopped and merged", async () => {
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", streamText: "half an answer" }, first.id);
+  await until(() => controller.runs()[0].status === "running", "the first turn works");
+
+  const second = await controller.dispatch({ target: memberTarget(codex), text: "second" });
+  await until(() => controller.state().turns.length === 2, "the steering turn lands");
+
+  const [steered, working] = controller.state().turns;
+  assert.equal(steered.status, "stopped", "the superseded turn never hangs running");
+  assert.equal(steered.steered, true, "and says it merged into the new prompt");
+  assert.equal(steered.result, null, "a steered turn keeps no half answer");
+  assert.equal(controller.runs()[0].streamText, null, "its streamed body is dropped with the stop");
+  assert.equal(working.id, second.id);
+  assert.equal(working.status, "running");
+  assert.equal(JSON.parse(store.latest).turns[0].steered, true, "the merge is persisted");
+  assert.equal(working.userBodySeq, steered.userBodySeq + 2,
+    "the merged prompt takes its own reply cursor, so the answer never reads as its predecessor's");
+  assert.equal(steered.replyBodySeq, null, "a merged turn owns no reply of its own");
+});
+
+test("a queued Alt+Enter follow-up is never superseded by a steer", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  const host = adapter.started[0];
+  host.send = async (payload) => {
+    host.sent.push(payload);
+    return payload.mode === "followUp" ? { disposition: "queued" } : { disposition: "started" };
+  };
+  host.updates({ status: "running" }, first.id);
+  await until(() => controller.runs()[0].status === "running", "the first turn works");
+
+  const queued = await controller.dispatch({ target: memberTarget(codex), text: "after this", mode: "followUp" });
+  await controller.dispatch({ target: memberTarget(codex), text: "instead do this" });
+
+  const [steered, pending, steering] = controller.state().turns;
+  assert.equal(steered.steered, true, "the working turn is superseded");
+  assert.equal(pending.id, queued.id);
+  assert.equal(pending.status, "starting", "the queued follow-up keeps its turn");
+  assert.equal(steering.status, "running");
+});
+
+test("a host that exits while blocked leaves no approval behind", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+  host.updates({ dialog: { id: "d1", method: "permission", title: "Run it?", choices: [{ id: "allow", kind: "allow", label: "Allow" }] } }, null);
+  await until(() => controller.status(codex.id) === "blocked", "the member blocks");
+
+  host.updates({ hostExited: true }, null);
+
+  assert.notEqual(controller.status(codex.id), "blocked", "a dead host leaves nobody able to answer its approval");
+  assert.equal(controller.runs()[0].dialog, null, "and keeps no unanswerable approval on its card");
+  assert.equal(controller.runs()[0].waiting, null);
+  await controller.dispatch({ target: memberTarget(codex), text: "try again" });
+  assert.equal(adapter.started.length, 2, "the next prompt wakes a fresh host");
 });
 
 test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {

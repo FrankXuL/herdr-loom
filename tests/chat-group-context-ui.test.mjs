@@ -168,7 +168,7 @@ function loadCards() {
     "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES", "providerIcon",
     "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff",
     "cardLive", "defaultOpen", "groupCards", "groupSummary", "latestAgentTool", "groupContextLabel", "SPACE",
-    "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel", "commandChips", "fileTarget", "latestActionLabel", "searchChips",
+    "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel", "commandChips", "fileTarget", "latestActionLabel", "searchChips", "providerTint",
     `${moduleBody(cardsSource)}\nreturn { user };`,
   )(
     stub, stub, stub, () => "0:00", () => "rgba(0,0,0,0.1)", (path) => path, (n) => String(n ?? 0), () => "1s", stub, stub, () => "$0",
@@ -177,7 +177,7 @@ function loadCards() {
     () => false, () => true, () => [], () => ({}), () => null,
     (n) => (n > 0 ? `Group context · ${plural(n, "message")}` : "Group context"),
     { bubble: { x: 12, y: 8, r: 10 }, lineH: 20, slot: 28, slotGap: 6 },
-    QUOTE_HEADER, parseQuotedMessage, () => "quoted", () => [], () => null, () => "", () => [],
+    QUOTE_HEADER, parseQuotedMessage, () => "quoted", () => [], () => null, () => "", () => [], (provider, t) => t?.accent ?? null,
   );
 }
 

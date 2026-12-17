@@ -1673,6 +1673,21 @@ export default class HerdrChat extends View {
     });
   }
 
+  // Inline Allow / Deny on a Member Turn card: the choice travels over that
+  // Group Member's own host dialog-answer protocol.
+  answerMember(id, choice, cx) {
+    if (!id || !choice) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.group.answer(id, { choice });
+      } catch (e) {
+        this.flash(`Answer approval: ${message(e)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
   stopMember(id, cx) {
     this.group?.stopMember(id);
     this.debug.mark();
@@ -1935,7 +1950,11 @@ export default class HerdrChat extends View {
       if (token !== this.filesToken || this.composer.menu !== menu) return;
       const labelFor = (provider) => PROVIDER_NAMES[provider] ?? modelTab(provider);
       menu.group = this.groupMode;
-      menu.items = this.groupMode
+      // A leading `@` is the member menu; a mid-message `@` is still the
+      // workspace's `@file` completion (ADR-0005), so only `mentions` swaps in
+      // the member builder. `files` keeps the path items `pickMenu` inserts as
+      // real workspace paths.
+      menu.items = w.kind === "mentions" && this.groupMode
         ? groupMentionItems(targets, this.groupProviders ?? [], w.query, labelFor)
         : mentionItems(targets, files, w.query, this.providerId(), labelFor);
       menu.loading = false;
@@ -4157,7 +4176,7 @@ export default class HerdrChat extends View {
         ? this.stopMember(this.group?.memberOfTurn(id)?.id ?? id, cx)
         : this.stopDelegation(id, cx)),
       closeDelegation: (id, cx) => (this.groupMode ? this.closeMember(id, cx) : this.closeDelegation(id, cx)),
-      answerDelegation: (id, choice, cx) => { if (!this.groupMode) this.answerDelegation(id, choice, cx); },
+      answerDelegation: (id, choice, cx) => (this.groupMode ? this.answerMember(id, choice, cx) : this.answerDelegation(id, choice, cx)),
       delegationSession: (id) => (this.groupMode ? this.group?.sessionState(id) ?? null : this.delegationSession(id)),
       peekDelegation: (id, cx) => (this.groupMode ? this.peekMember(id, cx) : this.peekDelegation(id, cx)),
       reopenDelegation: (id, cx) => (this.groupMode ? this.reopenMember(id, cx) : this.reopenDelegation(id, cx)),

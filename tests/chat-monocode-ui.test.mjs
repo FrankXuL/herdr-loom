@@ -94,7 +94,7 @@ const spinner = (size) => { const el = fakeElement(); el.child(`spinner:${size}`
 const cards = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "latestAgentTool", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
@@ -102,6 +102,7 @@ const cards = new Function(
   fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}@${amount}`, (s) => s, String, String, fakeElement,
   icon, String, (n, word) => `${n} ${word}`, String, (p) => p, () => [], spinner, fakeElement, String, String, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
+  (provider, t) => t?.accent ?? null,
   (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; },
   () => fakeElement(),
   () => fakeElement(),

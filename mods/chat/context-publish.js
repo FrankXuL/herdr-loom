@@ -1,5 +1,8 @@
 // Shared chat context usage, keyed by chat id and its live host address.
 export const CONTEXT_SHARED = "quartz.chat.context";
+// The open Group Chats the workbench draws (spec #34 2C): the chat runtime owns
+// the title and the aggregate status, so no consumer derives either.
+export const GROUPS_SHARED = "quartz.chat.groups";
 
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
@@ -145,5 +148,95 @@ export class ContextPublisher {
     this.keys.clear();
     if (next !== current) this.setShared(CONTEXT_SHARED, next);
     return next !== current;
+  }
+}
+
+const sameValue = (a, b) => {
+  if (a === b) return true;
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+};
+
+// One open Group Chat's entry on the shared catalog, merged by `groupId` so two
+// windows and two groups never clobber each other. Only the difference is
+// written; `close()` unregisters what this view published.
+export class GroupCatalog {
+  constructor({ readShared, setShared }) {
+    this.readShared = readShared;
+    this.setShared = setShared;
+    this.written = new Map(); // groupId → the entry this catalog last published
+  }
+
+  publish(entry) {
+    if (!isObject(entry) || typeof entry.groupId !== "string" || !entry.groupId) return false;
+    const base = isObject(this.readShared(GROUPS_SHARED)) ? this.readShared(GROUPS_SHARED) : {};
+    if (sameValue(base[entry.groupId], entry)) {
+      this.written.set(entry.groupId, base[entry.groupId]);
+      return false;
+    }
+    this.written.set(entry.groupId, entry);
+    this.setShared(GROUPS_SHARED, { ...base, [entry.groupId]: entry });
+    return true;
+  }
+
+  unpublish(groupId) {
+    const base = isObject(this.readShared(GROUPS_SHARED)) ? this.readShared(GROUPS_SHARED) : {};
+    this.written.delete(groupId);
+    if (!own(base, groupId)) return false;
+    const next = { ...base };
+    delete next[groupId];
+    this.setShared(GROUPS_SHARED, next);
+    return true;
+  }
+
+  close() {
+    let any = false;
+    for (const groupId of [...this.written.keys()]) any = this.unpublish(groupId) || any;
+    return any;
+  }
+}
+
+// A warm Group Member's context, on the same channel a Primary Chat uses: both
+// its terminal address (the sidebar's first key) and `chat:<memberId>` (the key
+// that survives a terminal move). Each member keeps its own publisher, so the
+// release rules of `ContextPublisher.close()` apply per member.
+export class MemberContextPublisher {
+  constructor({ readShared, setShared, now = Date.now, heartbeatMs = 120_000 }) {
+    this.readShared = readShared;
+    this.setShared = setShared;
+    this.now = now;
+    this.heartbeatMs = heartbeatMs;
+    this.views = new Map(); // memberId → ContextPublisher
+    this.closed = false;
+  }
+
+  #view(memberId) {
+    let view = this.views.get(memberId);
+    if (!view) {
+      view = new ContextPublisher({
+        chatId: memberId, readShared: this.readShared, setShared: this.setShared,
+        now: this.now, heartbeatMs: this.heartbeatMs,
+      });
+      this.views.set(memberId, view);
+    }
+    return view;
+  }
+
+  publish(memberId, { usage, model, telemetry = null, terminalAddress = null } = {}) {
+    if (this.closed || typeof memberId !== "string" || !memberId) return false;
+    return this.#view(memberId).publish({ usage, model, telemetry, terminalAddress });
+  }
+
+  release(memberId) {
+    const view = this.views.get(memberId);
+    if (!view) return false;
+    this.views.delete(memberId);
+    return view.close();
+  }
+
+  close() {
+    this.closed = true;
+    let any = false;
+    for (const memberId of [...this.views.keys()]) any = this.release(memberId) || any;
+    return any;
   }
 }

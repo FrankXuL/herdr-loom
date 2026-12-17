@@ -24,6 +24,18 @@ export function activeMembers(members = []) {
     .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
 }
 
+// A `--no-parent` member host whose Group Chat has no open pane any more
+// (spec #34 2C): the reason to reap it, or null while it belongs somewhere. A
+// live terminal only; a promoted host is a normal Chat's and labels no group.
+export function memberOrphanReason(terminal, openGroups = new Set()) {
+  if (!terminal || terminal.state !== "live") return null;
+  if (terminal.labels?.["herdr-chat.role"] !== "group-member") return null;
+  const group = terminal.labels?.["herdr-chat.group"];
+  if (!group) return `orphan Group Member ${terminal.address} (it names no Group Chat)`;
+  if (openGroups?.has?.(group)) return null;
+  return `orphan Group Member ${terminal.address} (group ${group} has no open Group Chat)`;
+}
+
 // What the roster shows for one member right now: an approval outranks a turn
 // in flight, a warm host that is doing nothing is idle, no host is cold.
 export function memberStatus(member, { turn = null, dialog = null, waiting = null, warm = false } = {}) {
@@ -39,6 +51,19 @@ export function memberStatus(member, { turn = null, dialog = null, waiting = nul
 export function memberTarget(member) {
   if (!member || member.status !== "open" || member.promoted) return null;
   return { kind: "session", sessionId: member.id, provider: member.provider, label: member.label };
+}
+
+// The tab a Promoted Group Member opens as (spec #34 2C): a standard top-level
+// Primary Chat on its own host and native session, with no `subagent` prop (so it
+// hides and runs like any other Chat) and no group `mode`.
+export function promotedTabProps(member, cwd = null) {
+  if (!member?.id) return null;
+  return {
+    chat: member.id,
+    provider: member.provider,
+    ...(cwd ? { cwd } : {}),
+    ...(member.sessionFile ? { session: member.sessionFile } : {}),
+  };
 }
 
 // What a host update settles on the Member Turn it belongs to, or null when the
@@ -140,23 +165,93 @@ export function hostBuiltin(text, commands = []) {
 // context block never entered, so the member's cursor restarts from zero.
 const isSessionReset = (name) => name === "new" || name === "clear";
 
+// ---- the shared catalog (`quartz.chat.groups`) ----------------------------------
+//
+// The chat runtime derives what a Group Chat is called and what it is doing, so
+// no workbench consumer has to (spec #34 2D-2/2D-3). Pure: the view adds its own
+// place in the layout and publishes the entry.
+
+export const GROUP_DEFAULT_TITLE = "Group Chat";
+// 32 characters is the budget a Chat already gives its own tab name (renameTab).
+const TITLE_MAX = 32;
+
+function titleText(text) {
+  const line = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!line) return "";
+  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1).trimEnd()}…` : line;
+}
+
+// A Group Chat's name: a locked rename, else the first thing the person asked,
+// else the default. A host `/builtin` is not an instruction.
+export function groupTitle(snapshot) {
+  const locked = snapshot?.titleLocked === true ? titleText(snapshot.title) : "";
+  if (locked) return locked;
+  for (const turn of Array.isArray(snapshot?.turns) ? snapshot.turns : []) {
+    const text = readableMemberText(turn?.text).trim();
+    if (!text || hostBuiltin(text)) continue;
+    return titleText(text);
+  }
+  return titleText(snapshot?.title) || GROUP_DEFAULT_TITLE;
+}
+
+// A Group Chat's status: blocked > working > done > idle, `done` only while the
+// finished reply is unseen (focus clears it). `blockedCount` counts each live
+// unpromoted member waiting on the person, or whose newest turn failed, once.
+export function groupAggregate(rows = [], { unseenDone = false } = {}) {
+  let blockedCount = 0;
+  let working = false;
+  for (const row of rows ?? []) {
+    if (!row || row.promoted || row.status !== "open") continue;
+    const cold = row.state === "cold" || row.state === "closed";
+    if (row.state === "blocked" || (!cold && row.failed)) blockedCount += 1;
+    if (row.state === "working") working = true;
+  }
+  return { status: blockedCount ? "blocked" : working ? "working" : unseenDone ? "done" : "idle", blockedCount };
+}
+
+// One Group Chat on the shared channel: exactly what wb-tabs, wb-projects and
+// wb-agents read (they filter stale panes themselves).
+export function groupEntry({
+  groupId, snapshot = null, tab = null, pane = null, space = null, cwd = null, rows = [], unseenDone = false, now = 0,
+} = {}) {
+  const { status, blockedCount } = groupAggregate(rows, { unseenDone });
+  return {
+    groupId,
+    title: groupTitle(snapshot),
+    tab,
+    pane,
+    space,
+    cwd: String(cwd ?? snapshot?.cwd ?? ""),
+    status,
+    blockedCount,
+    members: (rows ?? [])
+      .filter((row) => row && !row.promoted && row.status === "open")
+      .map(({ id, provider, label, state, warm }) => ({ id, provider, label, status: state, warm })),
+    updatedAt: typeof snapshot?.updatedAt === "number" ? snapshot.updatedAt : Number(now) || 0,
+  };
+}
+
 // The Group Chat's runtime: the roster's warm hosts, the Member Turns they
 // serve, and the composer-facing view of both. One instance owns one `groupId`;
 // the snapshot (`GroupStore`) is the durable half, this is the live half.
 export class GroupController {
-  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, io = null, files = null, settingsFile = null, limits = null }) {
+  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, log = () => {}, io = null, files = null, settingsFile = null, limits = null }) {
     this.groupId = groupId;
     this.cwd = cwd;
     this.store = store;
     this.adapter = startHost;
     this.now = now;
     this.onChange = onChange;
+    this.log = log;
     this.io = io;
     this.filesProvider = files;
     this.settingsFile = settingsFile;
     this.limits = limits;
     this.onPromote = null;
     this.runtime = new Map(); // memberId → {host, starting, dialog, waiting}
+    // A finished Member Turn is news until the Group Chat's tab was looked at
+    // (spec #34 2D-2: `unseenDone` clears on focus). The view owns focus.
+    this.unseenDone = false;
     // A Peek dialog sends into the member's own host, not the Group Chat: its
     // turns flow back under the run id the host gives them (`x-…`).
     this.externalPending = new Map(); // runId → {memberId, text}: a Peek turn awaiting its prompt echo
@@ -367,6 +462,7 @@ export class GroupController {
 
   #settle(turnId, patch) {
     return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
+      if (patch?.status === "completed") this.unseenDone = true;
       this.onChange();
       return this.memberOfTurn(turnId);
     });
@@ -387,10 +483,12 @@ export class GroupController {
     const files = Array.isArray(images) ? images.map(String) : [];
     if (!body.trim() && !files.length) throw new Error("Nothing to send");
     let member = memberId ? this.member(memberId) : target?.sessionId ? this.member(target.sessionId) : null;
+    let brandNew = false;
     if (!member) {
       const name = target?.provider ?? provider;
       if (!name) throw new Error("Address a Group Member first");
       member = await this.addMember(name);
+      brandNew = true;
       if (!member) throw new Error("This Group Chat cannot take new members");
     }
     if (member.status !== "open") throw new Error(`${member.label} is closed`);
@@ -438,9 +536,40 @@ export class GroupController {
       this.onChange();
       return accepted ?? turn;
     } catch (error) {
-      await this.#settle(turn.id, { status: error?.name === "AbortError" ? "stopped" : "failed", error });
+      // A member this prompt just created, whose host never took it, leaves no
+      // history behind: the roster row and its placeholder turn are reaped and the
+      // person gets their draft back (spec #34 2A).
+      if (brandNew && !(this.member(member.id)?.sessionFile)) await this.#reap(member.id);
+      else await this.#settle(turn.id, { status: error?.name === "AbortError" ? "stopped" : "failed", error });
       throw error;
     }
+  }
+
+  // Reap a member that never earned a place: no roster row, no placeholder turn,
+  // and no snapshot on disk still naming it after a cold load. The ordinal stays
+  // burned (`nextByProvider` belongs to the store) so `provider #N` is never reused.
+  async #reap(id) {
+    const member = this.member(id);
+    if (!member) return false;
+    const live = this.runtimeFor(id);
+    const host = live.host;
+    live.host = null;
+    live.dialog = null;
+    live.waiting = null;
+    this.runtime.delete(id);
+    if (host) Promise.resolve(host.shutdown?.()).catch(() => host.close?.());
+    this.store.update((draft) => {
+      draft.members = draft.members.filter((entry) => entry.id !== id);
+      draft.turns = draft.turns.filter((entry) => entry.memberId !== id);
+    });
+    // The snapshot exists for its Member Turns: an empty Group Chat leaves no file,
+    // so the emptied one goes too rather than resurrecting the row it named.
+    if (!this.members().length && !(this.state()?.turns ?? []).length) {
+      await this.store.flush?.();
+      if (typeof this.io?.unlink === "function") await this.io.unlink(this.store.path());
+    }
+    this.onChange();
+    return true;
   }
 
   // The members the footer bar and the Members popover draw, with live state.
@@ -452,6 +581,53 @@ export class GroupController {
       model: this.#liveState(entry.id)?.model?.name ?? null,
       usage: this.#liveState(entry.id)?.usage ?? null,
     }));
+  }
+
+  // The roster as the shared catalog aggregates it: one row per member with its
+  // live state and whether its newest turn failed.
+  rows() {
+    const newest = new Map(); // memberId → its newest Member Turn
+    for (const turn of this.state()?.turns ?? []) newest.set(turn.memberId, turn);
+    return this.members().map((member) => ({
+      id: member.id,
+      provider: member.provider,
+      label: member.label,
+      status: member.status,
+      promoted: member.promoted === true,
+      state: this.status(member.id),
+      failed: newest.get(member.id)?.status === "failed",
+      warm: this.warm(member.id),
+    }));
+  }
+
+  // The tab was looked at: a finished reply stops being news.
+  seen() {
+    if (!this.unseenDone) return false;
+    this.unseenDone = false;
+    this.onChange();
+    return true;
+  }
+
+  // This Group Chat's entry on `quartz.chat.groups`; the view adds its place in
+  // the layout document.
+  entry({ tab = null, pane = null, space = null, unseenDone = this.unseenDone } = {}) {
+    return groupEntry({
+      groupId: this.groupId, snapshot: this.state(), tab, pane, space,
+      cwd: this.cwd, rows: this.rows(), unseenDone, now: this.now(),
+    });
+  }
+
+  // What a warm member reports for the sidebar's context bar, or null when it has
+  // no host or nothing to report yet.
+  metrics(id) {
+    const host = this.#alive(id);
+    if (!host) return null;
+    const state = host.store?.state ?? null;
+    const usage = state?.usage ?? null;
+    const model = state?.model ?? null;
+    const telemetry = state?.telemetry ?? null;
+    if (!usage && !model && !telemetry) return null;
+    return { terminal: host.address ?? null, usage, model, telemetry };
   }
 
   #liveState(id) {
@@ -556,10 +732,15 @@ export class GroupController {
   }
 
   // The person's Close: settle its unfinished turns, shut the host down, and
-  // keep every Member Turn it already produced.
+  // keep every Member Turn it already produced. A member that never produced one
+  // (and has no native session to come back to) is reaped instead.
   closeMember(id) {
     const member = this.member(id);
     if (!member || member.status !== "open") return;
+    if (!member.sessionFile && !(this.state()?.turns ?? []).some((turn) => turn.memberId === id)) {
+      void this.#reap(id);
+      return;
+    }
     const live = this.runtimeFor(id);
     const host = live.host;
     live.host = null;
@@ -594,20 +775,29 @@ export class GroupController {
   }
 
   // ↗ Tab: the member leaves the Group Chat as a Primary Chat of its own. Its
-  // warm host is handed over (never killed with the group); a cold member opens
-  // its tab and starts its own host there.
+  // warm host is handed over — relabeled a normal Chat host, never killed with
+  // the group; a cold member opens its tab and starts its own host there, with no
+  // intermediate Group Member launch.
   promoteMember(id) {
     const member = this.member(id);
-    if (!member || member.promoted) return member;
+    if (!member) return null;
     const live = this.runtimeFor(id);
-    const terminal = live.host?.address ?? null;
+    const terminal = member.promoted ? member.terminal ?? null : live.host?.address ?? null;
+    if (member.promoted) return { ...member, warm: Boolean(live.host), terminal };
     live.host = null;
     // The member leaves the shared body: its Peek turns stop flowing back and no
     // later delta reaches its own tab.
     for (const [runId, entry] of this.externalRuns) if (entry.memberId === id) this.externalRuns.delete(runId);
     for (const [runId, pending] of this.externalPending) if (pending.memberId === id) this.externalPending.delete(runId);
     this.store.update((draft, api) => api.updateMember(id, { promoted: true }));
-    const promoted = { ...member, promoted: true, sessionFile: member.sessionFile ?? null, terminal };
+    // A warm host stops labelling a group and starts labelling a Chat, so the
+    // workbench hides it like any top-level host (spec #34 2C). A label that
+    // cannot be written leaves the sweep one hc label's worth of risk: say so.
+    if (terminal) {
+      Promise.resolve(this.adapter.relabelHost?.(terminal))
+        .catch((error) => this.log(`promote ${member.label}: ${error?.message ?? error}`));
+    }
+    const promoted = { ...member, promoted: true, sessionFile: member.sessionFile ?? null, terminal, warm: Boolean(terminal) };
     this.onPromote?.(promoted);
     this.onChange();
     return promoted;

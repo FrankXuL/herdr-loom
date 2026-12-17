@@ -41,7 +41,7 @@ import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { stripGroupContext } from "./group-context.js";
 import { GroupStore } from "./groups.js";
-import { GroupController, planMemberSend, readableMemberText } from "./group-controller.js";
+import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps, readableMemberText } from "./group-controller.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -59,7 +59,7 @@ import { Updater, quiet } from "./update.js";
 import { CodeView, owners } from "./codeview.js";
 import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
-import { ContextPublisher } from "./context-publish.js";
+import { ContextPublisher, GroupCatalog, MemberContextPublisher } from "./context-publish.js";
 import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, hexId, homeRel, icon, message, monoFont, plural, relTime, spansText, skillsOf, uiScale, spinner, tildePath, typedText, unwrapHc } from "./util.js";
 
 const COL_MAX = 800;
@@ -425,6 +425,10 @@ export default class HerdrChat extends View {
       this.membersOpen = false;
       this.groupProviders = [];
       this.groupPersist = new GroupStore({ dir: `${stateDir()}/groups`, groupId: this.groupId, io: groupIo() });
+      // The catalog the workbench draws this Group Chat from (its tab, the project
+      // dot, the Agents sidebar) and the context bars of its warm members.
+      this.groupCatalog = new GroupCatalog({ readShared: (key) => shared(key), setShared: (key, value) => setShared(key, value) });
+      this.memberContext = new MemberContextPublisher({ readShared: (key) => shared(key), setShared: (key, value) => setShared(key, value) });
       this.group = new GroupController({
         groupId: this.groupId,
         cwd: this.cwd,
@@ -432,6 +436,8 @@ export default class HerdrChat extends View {
         startHost: groupAdapter({ cx, cwd: () => this.cwd ?? home(), groupId: this.groupId }),
         settingsFile: `${stateDir()}/settings.json`,
         io: {
+          // A reaped member leaves its group no file to reload (spec #34 2A).
+          unlink: async (file) => { try { await fs.unlink(file); } catch {} },
           readdir: async (dir) => {
             try {
               return (await fs.readdir(dir, { withFileTypes: true })).map((e) => ({ name: e.name, dir: e.isDirectory() }));
@@ -440,13 +446,16 @@ export default class HerdrChat extends View {
             }
           },
         },
-        onChange: () => { this.debug?.mark(); cx.notify(); },
+        onChange: () => { this.publishGroups(); this.debug?.mark(); cx.notify(); },
+        log: (m) => this.log(m),
       });
       this.group.onPromote = (member) => this.openMemberTab(member);
       cx.spawn(async (cx) => {
         await this.group.load();
         this.groupProviders = await this.group.providers();
         this.log(`group ${this.groupId}: ${this.group.members().length} member(s)`);
+        this.publishGroups();
+        this.publishGroupContext();
         this.debug.mark();
         cx.notify();
       });
@@ -1096,21 +1105,35 @@ export default class HerdrChat extends View {
       if (!doc?.spaces) return;
       this.docPanes = modPanes(doc, MOD);
       this.docAt = Date.now();
-      const chats = new Set(this.docPanes.map((x) => x.props?.chat).filter(Boolean));
+      const chats = new Set(); // single-provider Chats with a pane
+      const groups = new Set(); // open Group Chats: their members stay warm while they are
+      for (const x of this.docPanes) {
+        const chat = x.props?.chat;
+        if (!chat) continue;
+        if (x.props?.mode === "group") groups.add(chat);
+        else chats.add(chat);
+      }
       const registries = new Map(); // chat → its registry entry, read once per sweep
       const toEnd = new Map(); // terminal → why it goes
       for (const t of terminals()) {
         const chat = t.labels?.["herdr-chat.chat"];
         if (t.state !== "live" || !chat) continue;
-        // A sub-agent (a parent, or the launcher's role=subagent) has no pane by design and is its parent's.
-        if (runsHost(t) && (t.parent || t.labels?.["herdr-chat.role"] !== "host")) continue;
+        // A Group Member is nobody's child by design: only a Group Chat pane keeps
+        // it alive, and with none open it is an orphan (spec #34 2C).
         let why = null;
-        if (!runsHost(t)) why = `${t.address} is a shell restored in chat ${chat}'s host's place`;
-        else if (!chats.has(chat)) why = `orphan host ${t.address} (chat ${chat} has no pane)`;
-        else {
-          if (!registries.has(chat)) registries.set(chat, await readRegistry(chat));
-          const host = registeredHost(registries.get(chat));
-          if (host && host.address !== t.address) why = `${t.address} is a second host of chat ${chat} (its registry names ${host.address})`;
+        if (t.labels?.["herdr-chat.role"] === "group-member") {
+          why = memberOrphanReason(t, groups);
+          if (!why) continue;
+        } else {
+          // A sub-agent (a parent, or the launcher's role=subagent) has no pane by design and is its parent's.
+          if (runsHost(t) && (t.parent || t.labels?.["herdr-chat.role"] !== "host")) continue;
+          if (!runsHost(t)) why = `${t.address} is a shell restored in chat ${chat}'s host's place`;
+          else if (!chats.has(chat)) why = `orphan host ${t.address} (chat ${chat} has no pane)`;
+          else {
+            if (!registries.has(chat)) registries.set(chat, await readRegistry(chat));
+            const host = registeredHost(registries.get(chat));
+            if (host && host.address !== t.address) why = `${t.address} is a second host of chat ${chat} (its registry names ${host.address})`;
+          }
         }
         if (!why) continue;
         toEnd.set(t.address, why);
@@ -1120,8 +1143,9 @@ export default class HerdrChat extends View {
       }
       this.orphans = toEnd;
       // The host removes the attachments of chats closed while their host was down (protocol.md
-      // "Attachments"). An older host has no sweep_attachments: req logs it.
-      if (this.conn.status === "connected") this.req("sweep_attachments", { open: [...chats] }).catch(() => {});
+      // "Attachments"). An older host has no sweep_attachments: req logs it. A Group
+      // Chat view has no Primary host of its own to ask.
+      if (this.conn?.status === "connected") this.req("sweep_attachments", { open: [...chats] }).catch(() => {});
     });
   }
 
@@ -1451,10 +1475,51 @@ export default class HerdrChat extends View {
 
   // ---- a Group Chat ---------------------------------------------------------------
 
-  // The Group Chat's 400 ms path: nothing to heal, nothing to hide. Only the
-  // flash line and the tab's own name change here.
+  // This Group Chat's entry on `quartz.chat.groups` (spec #34 2C): its place in
+  // the layout document, the title the runtime derives, and the status its
+  // members add up to. Called on every durable change; the catalog writes only
+  // what differs, and a pane that is gone unregisters at once.
+  publishGroups() {
+    if (!this.groupMode || !this.groupCatalog || !this.group) return false;
+    const me = this.myPane();
+    if (!me) return this.groupCatalog.unpublish(this.groupId);
+    return this.groupCatalog.publish(this.group.entry({
+      tab: me.tab,
+      pane: me.pane,
+      space: this.place?.space ?? focused()?.space ?? null,
+    }));
+  }
+
+  // A warm member's own token usage, on the channel the Agents sidebar already
+  // reads: both its terminal address and `chat:<memberId>`, released when it
+  // hibernates, closes or is promoted (spec #34 2C).
+  publishGroupContext() {
+    if (!this.groupMode || !this.memberContext || !this.group) return;
+    const live = new Set();
+    for (const member of this.group.roster()) {
+      if (member.promoted || member.status !== "open" || !member.warm) continue;
+      const metrics = this.group.metrics(member.id);
+      if (!metrics) continue;
+      live.add(member.id);
+      this.memberContext.publish(member.id, {
+        usage: metrics.usage, model: metrics.model, telemetry: metrics.telemetry, terminalAddress: metrics.terminal,
+      });
+    }
+    for (const id of [...this.memberContext.views.keys()]) if (!live.has(id)) this.memberContext.release(id);
+  }
+
+  // The Group Chat's 400 ms path: nothing to heal, nothing to hide. Its place,
+  // its published state, its members' context bars and the flash line.
   groupTick(cx) {
     let changed = false;
+    if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
+    // Only the view knows which tab the person is looking at, so focus is what
+    // clears a finished reply's `done` (spec #34 2D-2).
+    const me = this.myPane();
+    if (me && focused()?.tab === me.tab && this.group?.seen()) changed = true;
+    if (this.publishGroups()) changed = true;
+    this.publishGroupContext();
+    if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
     if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
     if (changed) { this.debug.mark(); cx.notify(); }
@@ -1575,17 +1640,33 @@ export default class HerdrChat extends View {
     if (!member) return;
     cx.spawn(async (cx) => {
       const target = this.group.promoteMember(id) ?? member;
+      // The promoted member is a Chat of its own now: its context bars are that
+      // tab's to publish, and its host left the group's roster.
+      this.memberContext?.release(id);
       await this.openMemberTab(target);
       this.debug.mark();
       cx.notify();
     });
   }
 
-  openMemberTab(member) {
+  // ↗ Tab / Open tab: a promoted member's own standard Primary Chat (spec #34
+  // 2C). The tab already open focuses; otherwise it opens on the member's native
+  // session, or says so when there is nothing to resume.
+  async openMemberTab(member) {
+    const tab = promotedTabProps(member, this.cwd ?? null);
+    if (!tab) return null;
+    let open = null;
+    try {
+      open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === member.id && panes().some((p) => p.pane === x.pane)) ?? null;
+    } catch {}
+    if (!open && !member.warm && !tab.session) {
+      this.flash(`${member.label} has no saved session to open`);
+      return null;
+    }
     return openChatTab({
-      chat: member.id, provider: member.provider, cwd: this.cwd, name: member.label,
+      chat: tab.chat, provider: tab.provider, cwd: tab.cwd ?? null, name: member.label,
       space: this.place?.space ?? focused()?.space ?? null,
-      session: member.sessionFile ?? null, match: "chat",
+      session: tab.session ?? null, match: "chat",
     }).catch((error) => {
       this.log(`open ${member.label}: ${message(error)}`);
       return null;
@@ -1600,6 +1681,7 @@ export default class HerdrChat extends View {
 
   closeMember(id, cx) {
     this.group?.closeMember(id);
+    this.memberContext?.release(id);
     this.debug.mark();
     cx.notify();
   }
@@ -3595,8 +3677,11 @@ export default class HerdrChat extends View {
     if (this.viewer || this.termbar) return;
     if (this.groupMode) {
       // Closing the tab hibernates every unpromoted member (their host ends, the
-      // conversation stays on disk) and flushes the snapshot.
+      // conversation stays on disk), unregisters the group from the workbench at
+      // once, and flushes the snapshot.
       owners.delete(this.uid);
+      this.groupCatalog?.close();
+      this.memberContext?.close();
       this.group?.shutdown().catch((error) => this.log(`group shutdown: ${error?.message ?? error}`));
       this.contextPublisher?.close();
       this.groupScrolls.clear();

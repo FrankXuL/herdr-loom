@@ -64,11 +64,10 @@ function fakeAdapter() {
   };
 }
 
-function controllerWith(adapter, { persist = null, openTab = null, attachHost = null, onChange = null } = {}) {
+function controllerWith(adapter, { persist = null, openTab = null, onChange = null } = {}) {
   return new DelegationController({
     installedProviders: async () => ["codex", "claude"],
     startHost: adapter.startHost,
-    attachHost,
     now: () => 1_000,
     persist,
     openTab,
@@ -225,116 +224,64 @@ test("a card the person Closed reopens from its saved native conversation only w
   await controller.close();
 });
 
-test("a promoted session's tab host is observed from the parent Chat and never shut down by it", async (t) => {
+test("promotion detaches a Delegated Session from the parent Chat; only its own tab ends it", async (t) => {
   const { stateDir } = await stateRoot(t);
-  const chatId = "c-observe";
+  const chatId = "c-detach";
 
-  const adapter = fakeAdapter();
-  const attached = [];
-  const observers = [];
-  const opened = [];
+  const channels = new Map();
+  const starts = [];
+  const opens = [];
+  const hosts = [];
   const persist = sidecar(chatId, stateDir);
-  const controller = controllerWith(adapter, {
-    persist,
-    openTab: async (target) => opened.push(target),
-    attachHost: async ({ id, terminal, onUpdate }) => {
-      attached.push({ id, terminal });
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ id, onUpdate }) => {
       const host = {
-        address: terminal,
-        observer: true,
-        closes: 0,
-        shuts: 0,
-        async send() {},
+        address: `t-${id}`, closes: 0, shuts: 0, onUpdate,
+        async send() { return { disposition: "started" }; },
         async stop() {},
         close() { host.closes += 1; },
-        shutdown() { host.shuts += 1; },
+        shutdown: async () => { host.shuts += 1; },
         isAlive: () => true,
-        onUpdate,
       };
-      observers.push(host);
+      channels.set(id, onUpdate);
+      starts.push(id);
+      hosts.push(host);
       return host;
     },
+    now: () => 1_000,
+    persist,
+    openTab: async (target) => opens.push(target),
   });
   await controller.setPrimarySession(PRIMARY);
   const run = await controller.dispatch({ provider: "codex", text: "Grow up", images: [] });
-  adapter.channel(run.sessionId)({ sessionFile: "/native/promoted-codex.jsonl" }, null);
-  adapter.channel(run.sessionId)({ status: "completed", result: "Grown" }, run.id);
+  channels.get(run.sessionId)({ sessionFile: "/native/detached-codex.jsonl" }, null);
+  channels.get(run.sessionId)({ status: "completed", result: "Grown" }, run.id);
   assert.equal((await controller.promote(run.sessionId)).ok, true);
+  assert.deepEqual(opens.map(({ chat }) => chat), [run.sessionId]);
 
-  // The promoted tab's view owns that host now: the parent has forgotten it.
-  adapter.channel(run.sessionId)({ hostExited: true }, null);
-  assert.equal(controller.sessionState(run.sessionId).terminal, null);
-  assert.equal(await controller.attachPromoted(run.sessionId, "t-tab"), true);
-  assert.deepEqual(attached, [{ id: run.sessionId, terminal: "t-tab" }]);
-  assert.equal(controller.sessionState(run.sessionId).terminal, "t-tab");
-  assert.equal(await controller.attachPromoted(run.sessionId, "t-tab"), false, "one observer per promoted session");
+  // Promotion detaches it: no @ target, no extra host, and the history the
+  // parent already recorded stays on its timeline.
+  assert.deepEqual(controller.openSessions(), [], "a promoted session leaves the @ target list");
+  assert.deepEqual(controller.runs.map(({ id }) => id), [run.id], "pre-promotion history stays in the parent Chat");
+  assert.deepEqual(starts, [run.sessionId], "promotion never starts another host");
+  assert.deepEqual(await controller.peek(run.sessionId), {
+    chat: run.sessionId,
+    provider: "codex",
+    terminal: `t-${run.sessionId}`,
+    label: "codex #1",
+    sessionFile: "/native/detached-codex.jsonl",
+    reason: "promoted",
+  }, "Peek still points at the tab's conversation without mirroring its turns");
 
-  // A turn the person starts in the tab becomes a Delegation Run on the card.
-  const before = controller.runs.length;
-  observers[0].onUpdate({ externalTurn: "start", runId: "x-tab-1", text: "Continue there", progress: "Working" }, null);
-  assert.equal(controller.runs.length, before + 1);
-  assert.equal(controller.runs.at(-1).sessionId, run.sessionId);
-  assert.equal(controller.runs.at(-1).text, "Continue there");
-
-  // Leaving the scope, or closing the Chat, only disconnects the observer.
-  await controller.setPrimarySession("/native/other-primary.jsonl");
-  assert.deepEqual({ closes: observers[0].closes, shuts: observers[0].shuts }, { closes: 1, shuts: 0 },
-    "a scope switch disconnects the client and never ends the tab's host");
+  // Letting go of the scope disconnects the client this Chat started; the tab's
+  // host is never the parent's to end.
+  await controller.setPrimarySession("/native/other-detach.jsonl");
+  assert.deepEqual({ closes: hosts[0].closes, shuts: hosts[0].shuts }, { closes: 1, shuts: 0 },
+    "a scope switch disconnects the parent's client and never ends the tab's host");
   await controller.close();
-  assert.deepEqual({ closes: observers[0].closes, shuts: observers[0].shuts }, { closes: 1, shuts: 0 });
-
-  // Only a promoted session is observed: a manual open session is not.
-  const manualAdapter = fakeAdapter();
-  const manual = controllerWith(manualAdapter, { attachHost: async () => { throw new Error("must not attach"); } });
-  await manual.setPrimarySession(PRIMARY);
-  const plain = await manual.dispatch({ provider: "codex", text: "Plain", images: [] });
-  assert.equal(await manual.attachPromoted(plain.sessionId, "t-plain"), false);
-  await manual.close();
-
-  await persist.close();
-});
-
-test("attachPromoted deduplicates concurrent calls and closes observers arriving after a scope switch", async (t) => {
-  const { stateDir } = await stateRoot(t);
-  const adapter = fakeAdapter();
-  const persist = sidecar("c-race-observe", stateDir);
-  let releaseAttach;
-  const attachGate = new Promise((resolve) => { releaseAttach = resolve; });
-  let attachCalls = 0;
-  let closedCount = 0;
-  const controller = controllerWith(adapter, {
-    persist,
-    openTab: async () => {},
-    attachHost: async ({ terminal }) => {
-      attachCalls += 1;
-      await attachGate;
-      return {
-        address: terminal,
-        observer: true,
-        close() { closedCount += 1; },
-        shutdown() {},
-        isAlive: () => true,
-      };
-    },
-  });
-  await controller.setPrimarySession(PRIMARY);
-  const run = await controller.dispatch({ provider: "codex", text: "Race", images: [] });
-  adapter.channel(run.sessionId)({ sessionFile: "/native/race-codex.jsonl" }, null);
-  adapter.channel(run.sessionId)({ status: "completed", result: "Done" }, run.id);
-  await controller.promote(run.sessionId);
-  adapter.channel(run.sessionId)({ hostExited: true }, null);
-
-  const first = controller.attachPromoted(run.sessionId, "t-tab");
-  const duplicate = await controller.attachPromoted(run.sessionId, "t-tab");
-  assert.equal(duplicate, false, "concurrent attachPromoted calls deduplicate");
-  assert.equal(attachCalls, 1, "only one attachHost call is made");
-
-  // Switch scope before attachHost settles: the late observer must close itself instead of leaking.
-  await controller.setPrimarySession("/native/other-race.jsonl");
-  releaseAttach();
-  assert.equal(await first, false);
-  assert.equal(closedCount, 1, "a late observer after a scope switch closes immediately");
-  await controller.close();
+  assert.deepEqual({ closes: hosts[0].closes, shuts: hosts[0].shuts }, { closes: 1, shuts: 0 },
+    "closing the parent Chat leaves the promoted tab's host alone");
   await persist.close();
 });
 

@@ -260,7 +260,7 @@ test("Open as Tab promotes the session, keeps its cards, and detaches it from th
 
   await controller.close();
   assert.equal(host.shuts, 0, "closing the parent Chat never ends a promoted Delegated Session");
-  assert.equal(host.closes, 0, "nor even its client");
+  assert.equal(host.closes, 1, "the parent only disconnects the client it started: the tab owns the host");
   assert.deepEqual(controller.runs.map(({ id }) => id), [run.id], "historical Delegation Run cards stay in the parent timeline");
 });
 

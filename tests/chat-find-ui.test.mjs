@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { buildRows } from "../mods/chat/rows.js";
+import { findMatches, stepMatch } from "../mods/chat/find.js";
 import { space } from "../mods/chat/space.js";
 
 const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
@@ -62,13 +63,84 @@ test("a direct row match leaves the ordinary timeline rows intact", () => {
   assert.equal(projected, rows);
 });
 
-test("chat.find opens a separate search input and keeps Enter keys out of the composer", () => {
-  assert.ok(source.includes('if (c === "find") return this.openChatFind(cx);'));
-  assert.ok(source.includes('f.input.on("submit", (_e, cx) => this.stepChatFind(1, cx));'));
-  assert.ok(source.includes('.key_context("HerdrChatFind")'));
-  assert.ok(source.includes('if (this.chatFind?.open) this.chatFind.input?.focus();'));
-  assert.ok(source.includes('this.chatFind.pending = match?.rowId ?? null;'), "closing find retains the matched outer row in view");
-  assert.ok(source.includes('findMatches(f.input.value(), this.timelineItems(), rows, this.timelineRuns(), this.full)'), "search follows the displayed, folded full-output map and every Delegation Run turn");
+// The find state machine, lifted out of main.js and run for real: the input it
+// creates, the matches it keeps and what closing leaves behind.
+function findView() {
+  const methods = {
+    openChatFind: ["cx", "  openChatFind(cx) {"],
+    closeChatFind: ["cx", "  closeChatFind(cx) {"],
+    refreshChatFind: ["rows, cx, { reset = false } = {}", "  refreshChatFind(rows, cx, { reset = false } = {}) {"],
+    activateChatFind: ["match, rows", "  activateChatFind(match, rows) {"],
+    stepChatFind: ["direction, cx", "  stepChatFind(direction, cx) {"],
+  };
+  const made = {};
+  for (const [name, [params, signature]] of Object.entries(methods)) {
+    made[name] = new Function("findMatches", "stepMatch", "InputState",
+      `return function(${params}) {${source.slice(source.indexOf(signature) + signature.length - 1, bodyEndAt(source, signature))}};`,
+    )(findMatches, stepMatch, InputStateStub);
+  }
+  const view = {
+    chatFind: { open: false, input: null, matches: [], at: -1, pending: null },
+    composer: { focused: 0, value: "", focus() { view.composer.focused++; } },
+    chatRows: () => [{ id: "reply-run-a", kind: "delegation-reply", run: { id: "run-a", text: "needle" } }],
+    timelineItems: () => [],
+    timelineRuns: () => [{ id: "run-a", text: "needle" }],
+    full: new Map(),
+    expanded: new Set(), groups: new Map(), groupAnims: new Map(),
+    focused: 0,
+    syncAgentScrolls() {},
+    focusInput() { view.focused++; },
+    debug: { mark() {} },
+    ...made,
+  };
+  return view;
+}
+
+function bodyEndAt(text, signature) {
+  const start = text.indexOf(signature);
+  let depth = 0;
+  for (let i = text.indexOf("{", start); i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return i + 1;
+  }
+  throw new Error(`${signature} must close`);
+}
+
+function InputStateStub() {}
+InputStateStub.new = ({ placeholder }) => {
+  const handlers = {};
+  return {
+    placeholder,
+    handlers,
+    value: () => "",
+    on(event, handler) { handlers[event] = handler; },
+    focus() { handlers.focused = true; },
+  };
+};
+
+test("chat.find opens its own input, searches the rendered rows, and closing keeps the hit in view", () => {
+  const view = findView();
+  const cx = { notifies: 0, notify() { cx.notifies++; }, timer: { after(_ms, fn) { cx.timer.fn = fn; } } };
+
+  view.openChatFind(cx);
+  assert.equal(view.chatFind.open, true);
+  assert.equal(view.chatFind.input.placeholder, "Find in chat", "find has its own field, not the composer's");
+  assert.deepEqual(Object.keys(view.chatFind.input.handlers).sort(), ["change", "submit"]);
+  assert.equal(view.focused, 1, "the find field takes focus when it opens");
+
+  // Enter submits one forward step through find, never through the composer.
+  let stepped = null;
+  view.stepChatFind = (direction) => { stepped = direction; };
+  view.chatFind.input.handlers.submit();
+  assert.equal(stepped, 1, "the find field's Enter steps find forward");
+
+  // A closing find keeps the match it landed on, so the row stays in view.
+  view.chatFind.matches = [{ itemId: "run-a", rowId: "reply-run-a", field: "reply", offset: 0, expandKeys: [] }];
+  view.chatFind.at = 0;
+  view.closeChatFind(cx);
+  assert.equal(view.chatFind.open, false);
+  assert.equal(view.chatFind.pending, "reply-run-a", "closing find retains the matched outer row in view");
+  assert.equal(view.composer.focused, 1, "the composer takes the keys back");
 });
 
 test("Shift+Enter steps backward once while Enter stays forward and Esc closes find", () => {

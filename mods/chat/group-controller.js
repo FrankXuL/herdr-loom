@@ -233,7 +233,7 @@ export function groupAggregate(rows = [], { unseenDone = false } = {}) {
   return { status: blockedCount ? "blocked" : working ? "working" : unseenDone ? "done" : "idle", blockedCount };
 }
 
-// One Group Chat on the shared channel: exactly what wb-tabs, wb-projects and
+// One Group Chat in the published catalog: exactly what wb-tabs, wb-projects and
 // wb-agents read (they filter stale panes themselves).
 export function groupEntry({
   groupId, snapshot = null, tab = null, pane = null, space = null, cwd = null, rows = [], unseenDone = false, now = 0,

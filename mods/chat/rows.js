@@ -5,9 +5,9 @@
 //   and so are info notifies (the toast says it);
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
-// - Delegation Runs appear by dispatch time without reordering host items; one
-//   Delegated Session folds all its turns into a single card anchored at its
-//   first run, carrying the newest turn and its turn count;
+// - Delegation Runs appear by dispatch time without reordering host items; each
+//   run is its own pair of turns (the prompt that dispatched it, the reply it
+//   streamed back), and every Delegated Session's newest run is marked latest;
 // - while Pi works (or waits on a dialog), an activity row comes last;
 // - an extension's notify repeated word for word (after a resume) shows once.
 // Pure: the view calls it on every render (O(items + runs), or O(items) without runs).
@@ -83,29 +83,15 @@ export function latestAgentTool(card, children) {
   return latest;
 }
 
-// One Delegated Session owns one card in the parent timeline, however many
-// Delegation Runs it handled. The card stays where the session's first run was
-// anchored (its id is that first run's id) and shows the newest run's state.
-function sessionRuns(allRuns) {
-  const entries = [];
-  const bySession = new Map();
+// Each Delegated Session's newest Delegation Run carries the lifecycle controls
+// (Peek, ↗ Tab, Close, Stop, Reopen): older turns are history only. A run that
+// names no session (a bare dispatch) is a session of its own, so it is latest.
+function latestRuns(allRuns) {
+  const newest = new Map();
   for (const run of allRuns) {
-    if (!run.sessionId) {
-      entries.push({ first: run, run, turns: 1, runs: [run] });
-      continue;
-    }
-    const existing = bySession.get(run.sessionId);
-    if (existing) {
-      existing.run = run;
-      existing.turns++;
-      existing.runs.push(run);
-      continue;
-    }
-    const entry = { first: run, run, turns: 1, runs: [run] };
-    bySession.set(run.sessionId, entry);
-    entries.push(entry);
+    if (run.sessionId) newest.set(run.sessionId, run.id);
   }
-  return entries;
+  return new Set(allRuns.filter((run) => !run.sessionId || newest.get(run.sessionId) === run.id).map((run) => run.id));
 }
 
 // Merge the host's primary stream and the controller's dispatch-ordered runs.
@@ -120,15 +106,15 @@ function orderedEvents(items, allRuns) {
   const ids = new Set(primary.map((it) => it.id));
   const anchored = new Map();
   const runs = [];
-  for (const entry of sessionRuns(allRuns)) {
-    const anchor = entry.first.anchorItemId;
+  for (const run of allRuns) {
+    const anchor = run.anchorItemId;
     if (!anchor || !ids.has(anchor)) {
-      runs.push(entry);
+      runs.push(run);
       continue;
     }
     const list = anchored.get(anchor);
-    if (list) list.push(entry);
-    else anchored.set(anchor, [entry]);
+    if (list) list.push(run);
+    else anchored.set(anchor, [run]);
   }
   const lastAt = new Map();
   for (let i = 0; i < primary.length; i++) {
@@ -140,8 +126,8 @@ function orderedEvents(items, allRuns) {
   while (i < primary.length && j < runs.length) {
     const item = primary[i];
     const itemTime = finiteTs(item.ts);
-    const entry = runs[j];
-    const runTime = finiteTs(entry.first.ts);
+    const run = runs[j];
+    const runTime = finiteTs(run.ts);
     if (itemTime == null || runTime == null) {
       events.push({ kind: "item", item });
       i++;
@@ -152,7 +138,7 @@ function orderedEvents(items, allRuns) {
         events.push({ kind: "item", item });
         i++;
       } else {
-        events.push({ kind: "delegation", entry });
+        events.push({ kind: "run", run });
         j++;
       }
     } else {
@@ -161,29 +147,33 @@ function orderedEvents(items, allRuns) {
     }
     // Equal-time primary records can be non-adjacent in the host stream. Keep
     // consuming primary items until its last occurrence before emitting Delegation Runs.
-    while (j < runs.length && itemTime != null && finiteTs(runs[j].first.ts) === itemTime
+    while (j < runs.length && itemTime != null && finiteTs(runs[j].ts) === itemTime
       && i > (lastAt.get(itemTime) ?? -1)) {
-      events.push({ kind: "delegation", entry: runs[j++] });
+      events.push({ kind: "run", run: runs[j++] });
     }
   }
   while (i < primary.length) events.push({ kind: "item", item: primary[i++] });
-  while (j < runs.length) events.push({ kind: "delegation", entry: runs[j++] });
+  while (j < runs.length) events.push({ kind: "run", run: runs[j++] });
   if (!anchored.size) return events;
   const merged = [];
   for (const event of events) {
     merged.push(event);
     if (event.kind !== "item") continue;
-    for (const entry of anchored.get(event.item.id) ?? []) merged.push({ kind: "delegation", entry });
+    for (const run of anchored.get(event.item.id) ?? []) merged.push({ kind: "run", run });
   }
   return merged;
 }
 
-// state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation"|"footer"|"activity", ...},
-// with `rows.children` (childrenOf) for the agent cards. Delegation Runs are
-// inserted by timestamp without reordering the host's primary item stream.
+// state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation-prompt"|"delegation-reply"|"footer"|"activity", ...},
+// with `rows.children` (childrenOf) for the agent cards and `rows.hasDelegations`
+// for the Primary Agent's speaker header. Delegation Runs are inserted by
+// timestamp without reordering the host's primary item stream.
 export function buildRows(items, state, runs = []) {
   const rows = [];
   rows.children = childrenOf(items);
+  const hasDelegations = runs.length > 0;
+  rows.hasDelegations = hasDelegations;
+  const latest = latestRuns(runs);
   let group = null;
   let agentPhase = null;
   const notified = new Set();
@@ -227,21 +217,18 @@ export function buildRows(items, state, runs = []) {
   const events = runs.length ? orderedEvents(items, runs) : items;
   const working = state.phase === "working" || state.phase === "compacting";
   for (const event of events) {
-    if (runs.length && event.kind === "delegation") {
+    if (hasDelegations && event.kind === "run") {
       flush();
       flushAgentPhase();
-      const entry = event.entry;
-      // One session card shows the newest turn; an approval is the session's,
-      // whichever turn the host is serving it through (a queued follow-up must
-      // not steal the running turn's dialog, but the single card still shows it).
-      const blocked = entry.runs.find((run) => run.dialog || run.waiting) ?? null;
+      // Two turns per run: the prompt that dispatched it and the reply it
+      // streamed back, anchored side by side at the dispatch position. The
+      // approval belongs to the run the host is serving (`run.dialog`).
+      const run = event.run;
+      const isLatest = latest.has(run.id);
+      rows.push({ id: run.id, kind: "delegation-prompt", run, latest: isLatest });
       rows.push({
-        id: entry.first.id,
-        kind: "delegation",
-        run: entry.run,
-        turns: entry.turns,
-        dialog: blocked?.dialog ?? null,
-        waiting: blocked?.waiting ?? null,
+        id: `reply-${run.id}`, kind: "delegation-reply", run, latest: isLatest,
+        dialog: run.dialog ?? null, waiting: run.waiting ?? null,
       });
       continue;
     }
@@ -278,7 +265,9 @@ export function buildRows(items, state, runs = []) {
       continue;
     }
     flush();
-    pushPrimary({ id: it.id, kind: "item", item: it });
+    // Once a Delegation Run exists the Primary Agent names itself: the reply
+    // row carries `speaker`, and cards.js draws its lightweight header.
+    pushPrimary({ id: it.id, kind: "item", item: it, ...(hasDelegations && it.kind === "assistant" ? { speaker: true } : {}) });
   }
   flush();
   flushAgentPhase();

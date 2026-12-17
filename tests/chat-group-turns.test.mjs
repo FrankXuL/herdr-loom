@@ -6,6 +6,7 @@ import test from "node:test";
 import { memberTarget } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
 import { GroupController } from "../mods/chat/group-controller.js";
+import { buildRows } from "../mods/chat/rows.js";
 
 // The snapshot store's file access, in memory: the same CAS contract as main.js.
 function memoryIo() {
@@ -33,10 +34,10 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     async startHost({ memberId, provider, label, onUpdate }) {
       if (gate) await gate.promise;
       const handle = {
-        memberId, provider, label, updates: onUpdate, sent: [], stopped: 0, closed: false,
+        memberId, provider, label, updates: onUpdate, sent: [], answers: [], stopped: 0, closed: false,
         store: { state: { commands: [{ name: "compact" }], model: { name: "GPT-5" }, usage: { percent: 12 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: "started" }; },
-        async answer() {},
+        async answer(payload) { handle.answers.push(payload); },
         async stop() { handle.stopped += 1; },
         async shutdown() { handle.closed = true; },
         close() { handle.closed = true; },
@@ -106,6 +107,58 @@ test("a member's own host finishes a turn: the Member Turn records the reply", a
   assert.equal(settled.durationMs, 42);
   assert.equal(settled.replyBodySeq, 2, "the finalized reply takes the shared body's next cursor");
   assert.equal(controller.status(codex.id), "idle", "a warm host with nothing running is idle");
+});
+
+test("a blocked member's approval rides its running Member Turn and answers through its host", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+
+  host.updates({
+    dialog: {
+      id: "d1", method: "permission", title: "Run rg?",
+      choices: [{ id: "allow", label: "Allow once", kind: "allow" }, { id: "deny", label: "Deny", kind: "deny" }],
+    },
+  }, null);
+
+  const [run] = controller.runs();
+  assert.deepEqual(run.dialog, {
+    id: "d1", title: "Run rg?", message: "",
+    choices: [{ id: "allow", kind: "allow", label: "Allow once" }, { id: "deny", kind: "deny", label: "Deny" }],
+  }, "the Member Turn card gets the inline approval with its host's real ids");
+  assert.deepEqual(run.waiting, { id: "d1", method: "permission", title: "Run rg?" });
+  const replyRow = buildRows([], { phase: "idle", dialog: null }, controller.runs()).find((row) => row.kind === "delegation-reply");
+  assert.equal(replyRow?.dialog?.id, "d1", "the Member Turn's timeline row carries the approval to the card");
+  assert.equal(replyRow?.waiting?.method, "permission");
+
+  assert.equal(await controller.answer(codex.id, { choice: "allow", message: "  go ahead  " }), true);
+  assert.deepEqual(host.answers, [{ dialog: "d1", choice: "allow", message: "go ahead" }],
+    "the choice travels to the member's own host");
+  await assert.rejects(controller.answer(codex.id, { choice: "later" }), /Unknown approval choice: later/);
+
+  host.updates({ dialog: null }, null);
+  assert.equal(controller.runs()[0].dialog, null, "the host clearing its dialog unhighlights the card");
+  await assert.rejects(controller.answer(codex.id, { choice: "allow" }), /not waiting for approval/);
+});
+
+test("a question form points a Member Turn at Peek instead of an inline approval", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+
+  host.updates({ dialog: { id: "d-q", method: "questions", title: "Three things" } }, null);
+
+  const [run] = controller.runs();
+  assert.equal(run.dialog, null, "no inline Allow / Deny for a form the card cannot render");
+  assert.deepEqual(run.waiting, { id: "d-q", method: "questions", title: "Three things" });
+  await assert.rejects(controller.answer(codex.id, { choice: "allow" }), /not waiting for approval/);
+  assert.deepEqual(host.answers, []);
 });
 
 test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {

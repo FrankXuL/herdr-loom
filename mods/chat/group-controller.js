@@ -11,6 +11,7 @@
 
 import { stripClientEnvelopes } from "./autonomous-delegation.js";
 import { composeGroupMessage, encodeGroupContext, loadGroupContextLimits, stripGroupContext } from "./group-context.js";
+import { permissionDialog, waitingDialog } from "./delegation.js";
 
 const WORKING = new Set(["starting", "running"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -663,26 +664,76 @@ export class GroupController {
   }
 
   // Member Turns as the timeline rows read Delegation Runs: the Group Chat
-  // reuses the Phase 1 row kinds, so the shapes must match.
+  // reuses the Phase 1 row kinds, so the shapes must match. The approval a
+  // member's host blocks on belongs to the turn it is serving, exactly as a
+  // Delegated Session's does.
   runs() {
-    return (this.state()?.turns ?? []).map((turn) => ({
-      id: turn.id,
-      ts: turn.ts,
-      provider: turn.provider,
-      label: turn.label,
-      status: turn.status,
-      text: readableMemberText(turn.text),
-      images: turn.images ?? [],
-      imageCount: (turn.images ?? []).length,
-      result: turn.result ?? null,
-      error: turn.error ?? null,
-      sessionId: turn.memberId,
-      steered: turn.steered === true,
-      external: turn.external === true,
-      model: turn.model ?? null,
-      durationMs: turn.durationMs ?? null,
-      progress: null,
-    }));
+    const turns = this.state()?.turns ?? [];
+    const dialogTurn = this.#dialogTurns();
+    return turns.map((turn) => {
+      const carries = dialogTurn.get(turn.memberId) === turn.id;
+      const { dialog, waiting } = carries ? this.#dialogFor(turn.memberId) : { dialog: null, waiting: null };
+      return {
+        id: turn.id,
+        ts: turn.ts,
+        provider: turn.provider,
+        label: turn.label,
+        status: turn.status,
+        text: readableMemberText(turn.text),
+        images: turn.images ?? [],
+        imageCount: (turn.images ?? []).length,
+        result: turn.result ?? null,
+        error: turn.error ?? null,
+        sessionId: turn.memberId,
+        steered: turn.steered === true,
+        external: turn.external === true,
+        model: turn.model ?? null,
+        durationMs: turn.durationMs ?? null,
+        dialog,
+        waiting,
+        progress: null,
+      };
+    });
+  }
+
+  // Which turn of each member the host's dialog belongs to: the one actually
+  // running, else the newest accepted-and-waiting one (a queued follow-up must
+  // never take the approval away from the turn executing).
+  #dialogTurns() {
+    const turns = this.state()?.turns ?? [];
+    const out = new Map();
+    for (let i = turns.length - 1; i >= 0; i--) if (turns[i].status === "running") out.set(turns[i].memberId, turns[i].id);
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      if (!out.has(turn.memberId) && WORKING.has(turn.status)) out.set(turn.memberId, turn.id);
+    }
+    return out;
+  }
+
+  // The approval (or any other dialog) a member's host blocks on, as its turn's
+  // card needs it: an inline permission, else a pointer at Peek.
+  #dialogFor(id) {
+    if (!this.warm(id)) return { dialog: null, waiting: null };
+    const dialog = this.runtimeFor(id).dialog;
+    const permission = permissionDialog(dialog);
+    if (permission) return { dialog: permission, waiting: { id: permission.id, method: "permission", title: permission.title } };
+    return { dialog: null, waiting: waitingDialog(dialog) };
+  }
+
+  // Inline Allow / Deny on a Member Turn card: the choice travels over that
+  // member's own host dialog-answer protocol.
+  async answer(id, { choice, message } = {}) {
+    const member = this.member(id);
+    if (!member || member.status !== "open") throw new Error("The Group Member is closed");
+    const { dialog } = this.#dialogFor(id);
+    if (!dialog) throw new Error("The Group Member is not waiting for approval");
+    const picked = dialog.choices.find((candidate) => candidate.id === choice);
+    if (!picked) throw new Error(`Unknown approval choice: ${choice}`);
+    const host = this.#alive(id);
+    if (!host) throw new Error("The Group Member has no running host");
+    const reason = typeof message === "string" ? message.trim() : "";
+    await host.answer({ dialog: dialog.id, choice: picked.id, ...(reason ? { message: reason } : {}) });
+    return true;
   }
 
   // The prompts the person sent here, newest first (↑ in the composer).

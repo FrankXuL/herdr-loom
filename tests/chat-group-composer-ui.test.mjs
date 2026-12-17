@@ -427,6 +427,25 @@ test("a bare / offers nothing, @member /cmd completes from that member's own hos
   assert.deepEqual(commandList.call(bare), [], "no Primary Agent's host commands leak into a Group Chat");
 });
 
+test("a card's Allow / Deny reaches the Group Member's own dialog answer", async () => {
+  const answerMember = method("  answerMember(id, choice, cx) {", { names: ["message"], values: [(e) => String(e?.message ?? e)], params: "id, choice, cx" });
+  const view = {
+    flashed: [], debug: { mark() {} },
+    group: { answer: async (id, payload) => { view.answered = [id, payload]; } },
+    flash(text) { view.flashed.push(text); },
+  };
+  const cx = fakeCx();
+  answerMember.call(view, "s-1", "allow", cx);
+  await Promise.all(cx.spawned);
+  assert.deepEqual(view.answered, ["s-1", { choice: "allow" }],
+    "the Member Turn's inline approval answers that member, not a Delegated Session");
+
+  view.group.answer = async () => { throw new Error("its host did not start"); };
+  answerMember.call(view, "s-1", "deny", cx);
+  await Promise.all(cx.spawned);
+  assert.match(view.flashed[0], /Answer approval: its host did not start/);
+});
+
 test("editing a Member Turn restores its pill only while the member can still take it", () => {
   const editResendRun = method("editResendRun(run, cx)", { names: ["readableRunText", "parseQuotedMessage", "QUOTE_HEADER"], values: [readableRunText, parseQuotedMessage, QUOTE_HEADER], params: "run, cx" });
   const run = { text: "please retry", provider: "codex", label: "codex #1", sessionId: "s-1" };

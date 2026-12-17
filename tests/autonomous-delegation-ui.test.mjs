@@ -267,8 +267,8 @@ test("edit-and-resend and failed-send restore fold the envelope out of the Compo
   const editEnd = mainSource.indexOf("\n  editResendRun(", editStart);
   assert.ok(editStart >= 0 && editEnd > editStart);
   const editSource = mainSource.slice(editStart, editEnd);
-  const editResend = new Function("stripClientEnvelopes", "parseQuotedMessage", "QUOTE_HEADER", "typedText",
-    `return ({ ${editSource.slice(0, editSource.lastIndexOf("}") + 1)} }).editResend;`)(stripClientEnvelopes, parseQuotedMessage, QUOTE_HEADER, (it) => it.text);
+  const editResend = new Function("stripClientEnvelopes", "parseQuotedMessage", "QUOTE_HEADER", "typedText", "readableRunText",
+    `return ({ ${editSource.slice(0, editSource.lastIndexOf("}") + 1)} }).editResend;`)(stripClientEnvelopes, parseQuotedMessage, QUOTE_HEADER, (it) => it.text, stripClientEnvelopes);
   const toComposer = boundMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", {
     stripClientEnvelopes, parseQuotedMessage, QUOTE_HEADER,
   });

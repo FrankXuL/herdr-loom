@@ -38,7 +38,7 @@ import { keepKeys } from "./keymap.js";
 import { Connection, NotTaken, delegationAdapter, groupAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
-import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, foldClientEnvelopes, stripClientEnvelopes } from "./autonomous-delegation.js";
+import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { stripGroupContext } from "./group-context.js";
 import { GroupStore } from "./groups.js";
 import { GroupController, planMemberSend, readableMemberText } from "./group-controller.js";
@@ -46,7 +46,7 @@ import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
 import { lineOf, planProgress, row, samePlan } from "./cards.js";
-import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
+import { buildRows, cardLive, defaultOpen, groupCards, visibleItem } from "./rows.js";
 import { space } from "./space.js";
 import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFooter, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
 import { openFile as openInExternalEditor } from "./files.js";
@@ -160,12 +160,6 @@ function groupIo() {
       await fs.writeFile(path, text);
     },
   };
-}
-
-// A timeline item with any client directive envelope folded away.
-function visibleItem(item) {
-  const text = foldClientEnvelopes(item.text);
-  return text === item.text ? item : { ...item, text };
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -436,6 +430,7 @@ export default class HerdrChat extends View {
         cwd: this.cwd,
         store: this.groupPersist,
         startHost: groupAdapter({ cx, cwd: () => this.cwd ?? home(), groupId: this.groupId }),
+        settingsFile: `${stateDir()}/settings.json`,
         io: {
           readdir: async (dir) => {
             try {
@@ -2503,8 +2498,8 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_down" && m) this.composer.moveSel(1);
     else if (a === "herdrchat_enter" && m) return this.pickMenu(null, cx);
     else if (a === "herdrchat_tab" && m) return this.pickMenu(null, cx, { complete: true });
-    else if (a === "herdrchat_up") this.composer.recall(this.groupMode ? this.group?.sentPrompts() ?? [] : this.store.sentPrompts(), -1);
-    else if (a === "herdrchat_down") this.composer.recall(this.groupMode ? this.group?.sentPrompts() ?? [] : this.store.sentPrompts(), 1);
+    else if (a === "herdrchat_up") this.composer.recall(this.promptHistory(), -1);
+    else if (a === "herdrchat_down") this.composer.recall(this.promptHistory(), 1);
     else if (a === "herdrchat_enter") this.send(cx);
     else if (a === "herdrchat_stop") { if (!this.groupMode) this.abort(cx); }
     else if (a === "herdrchat_escape") {
@@ -2877,11 +2872,19 @@ export default class HerdrChat extends View {
     return true;
   }
 
+  // The prompts ↑/↓ recall: the Group Chat's own, or this Chat's native history
+  // with the context envelopes a member was sent stripped back to the person's
+  // words (a member's Peek shows prompts the Group Chat dispatched).
+  promptHistory() {
+    if (this.groupMode) return this.group?.sentPrompts() ?? [];
+    return this.store.sentPrompts().map(readableRunText);
+  }
+
   // Edit and resend: the message's instruction back in the composer, with its
   // Quote Chips returned to the tray instead of their raw blocks.
   editResend(it, cx) {
     const env = /^\s*<hc from="[^"]*"[^>]*>([\s\S]*?)<\/hc>\s*$/.exec(it.text ?? "");
-    const typed = stripClientEnvelopes(env ? env[1] : typedText(it));
+    const typed = readableRunText(env ? env[1] : typedText(it));
     const parsed = typed.includes(QUOTE_HEADER) ? parseQuotedMessage(typed) : null;
     this.composer.set(parsed?.quotes.length ? parsed.instruction : typed);
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);

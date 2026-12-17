@@ -227,7 +227,7 @@ test("closing the Chat writes gate.json disabled and releases the watch", async 
 test("autonomousIo retries a stale CAS write instead of swallowing it", async () => {
   const main = await readFile(path.join(ROOT, "mods", "chat", "main.js"), "utf8");
   const start = main.indexOf("function autonomousIo()");
-  const end = main.indexOf("\n}\n\n// A timeline item", start);
+  const end = main.indexOf("\n}\n\n// The Group snapshot's file access", start);
   assert.ok(start >= 0 && end > start);
   const makeIo = new Function("readTextFile", "writeTextFile", "fs",
     `${main.slice(start, end)}\n}\nreturn autonomousIo;`);

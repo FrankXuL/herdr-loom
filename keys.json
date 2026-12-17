@@ -11,7 +11,9 @@
     "cmd-n": "wb-tabs.new_space",
     "cmd-b": "wb-tools.toggle-panel",
     "cmd-i": "mod.open:new-chat",
-    "cmd-shift-h": "wb-tools.history"
+    "cmd-shift-h": "wb-tools.history",
+    "cmd-w": "wb-tabs.close_tab",
+    "cmd-shift-w": "wb-tabs.close_pane"
   },
   "mod:ide-editor": {
     "cmd-f": "ide-editor.find"

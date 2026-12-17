@@ -2,7 +2,7 @@
 // panel, so another project is one click away even with the tool panel collapsed.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, run, spaces, shared, home } from "herdr";
+import { theme, run, spaces, shared, home, openOverlay } from "herdr";
 import { ROOTS } from "./common.js";
 
 // The same tints the space switcher uses, so a space keeps its color in both places.
@@ -15,18 +15,34 @@ const tintOf = (s) => shared("space.colors")?.[s.id] ?? pick(TINTS, s.name);
 const markOf = (s) => `mods/ide-explorer/icons/${pick(MARKS, s.id)}.svg`;
 
 export default class Projects extends View {
+  init() { this.hoverSpace = null; }
+
   row(s, t, shared_name) {
     const root = shared(ROOTS)?.[s.id]?.path ?? s.folder ?? "";
     const tip = [s.name, root ? root.replace(home(), "~") : "no folder", `⌃${s.index}`, s.machine ?? "this Mac"].filter(Boolean).join("\n");
+    const hovered = this.hoverSpace === s.id;
     return h_flex().id(`wb-space-${s.id}`).h(34).flex_none().px(8).gap(8).items_center().rounded(10).cursor_pointer()
       .when(s.active, (e) => e.bg(t.selected)).when(!s.active, (e) => e.hover((x) => x.bg(t.hover)))
+      .on_hover((h, cx) => {
+        const next = h ? s.id : this.hoverSpace === s.id ? null : this.hoverSpace;
+        if (next !== this.hoverSpace) { this.hoverSpace = next; cx.notify(); }
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "space", target: { id: s.id } } });
+      })
       .tooltip(tip).on_click(() => { if (!s.active) run("space.select", { id: s.id }); })
       .child(div().size(20).flex_none().flex().items_center().justify_center().rounded(8).bg(t[tintOf(s)])
         .child(svg(markOf(s)).size(12).text_color(t.background)))
       .child(div().flex_1().min_w(0).truncate().text_size(12.3).when(s.active, (e) => e.font_semibold()).child(s.name))
       // Two spaces can share a folder, and so a name: the number tells them apart.
       .when(shared_name, (e) => e.child(div().flex_none().px(4).rounded(7).bg(t.raised).text_size(9.5).text_color(t.muted).child(`#${s.index}`)))
-      .when(Boolean(s.status) && s.status !== "idle", (e) => e.child(div().size(6).flex_none().rounded(3).bg(t[s.status])));
+      .when(Boolean(s.status) && s.status !== "idle", (e) => e.child(div().size(6).flex_none().rounded(3).bg(t[s.status])))
+      .when(hovered, (e) => e.child(div().id(`wb-space-close-${s.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7)
+        .text_color(t.dim).hover((x) => x.bg(t.raised).text_color(t.foreground)).tooltip("Close project")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); run("space.close", { id: s.id }); })
+        .child(svg("mods/pane/close.svg").size(10))));
   }
 
   render() {

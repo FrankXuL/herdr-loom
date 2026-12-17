@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, openOverlay, theme, run, exec, shared, setShared, notify, pickFolder, focused, panes } from "herdr";
-import { activeSpace, project, setRoot, openInEditor, editorCommand, closeTab, ACTIVE, REVEAL } from "./common.js";
+import { activeSpace, project, setRoot, openInEditor, editorCommand, ACTIVE, REVEAL } from "./common.js";
 
 const view = (child) => () => { run("layout.select", { stack: "sidebar", child }); run("layout.show", { id: "sidebar" }); };
 const search = (mode, line = false) => () => run(`wb-titlebar.${line ? "search-line" : `search-${mode}`}`);
@@ -33,6 +33,7 @@ function commands() {
     ["Show Files", "⌘⇧E", view("view-explorer")],
     ["Show Git", "⌘⇧G", view("view-git")],
     ["Switch space…", "", popup("ide-spaces", 500, 470)],
+    ["Close project", "", () => { if (space) run("space.close", { id: space.id }); }, !space],
     ["Toggle tool panel", "⌘B", () => run("layout.toggle", { id: "sidebar-panel" })],
     ["Go to symbol in file…", "⌘⇧O", () => editorCommand("outline", a.uid), !file],
     ["Find in file", "⌘F", () => editorCommand("find", a.uid), !file],
@@ -40,7 +41,7 @@ function commands() {
     ["Save file", "⌘S", () => editorCommand("save", a.uid), !a?.dirty],
     ["Revert file", "", () => editorCommand("revert", a.uid), !a?.dirty],
     ["Toggle Markdown preview", "", () => editorCommand("preview", a.uid), !/\.(md|markdown)$/i.test(file?.path ?? "")],
-    ["Close tab", "⌘W", () => { const tab = space?.tabs.find((t) => t.active); if (tab) closeTab(tab.id); }],
+    ["Close tab", "⌘W", () => run("wb-tabs.close_tab")],
     ["Open changes of this file", "", () => openInEditor({ kind: "diff", path: file.path, on: file.on, root: p?.path, rel: file.rel }), !file],
     ["Reveal file in Explorer", "", () => { setShared(REVEAL, { path: a.path, at: Date.now() }); view("view-explorer")(); }, !a],
     ["Reveal file in Finder", "", () => exec("open", ["-R", a.path]), !a || a.on],

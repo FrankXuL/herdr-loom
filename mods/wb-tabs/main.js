@@ -1,9 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, terminals, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
+import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
 import { SHORTCUTS, SAVED, USAGE, ACCOUNT_LABEL } from "./config.js";
 import { blockedCount } from "./blocked.js";
-import { project, activeSpace, relTo, languageName, fileTint, closeTab, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
+import { project, activeSpace, relTo, languageName, fileTint, editorCommand, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
+import { createCloseController, isHomeTab } from "./close-controller.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -14,9 +15,6 @@ function find(node, id) {
   return null;
 }
 
-// The workbench has no Home page: a space shows the tabs you opened. Both Home mods are
-// named here so a tab left by either layout is closed rather than drawn as a stray page.
-const HOME_MODS = ["wb-home", "ide-home"];
 const WARN_AT = 10; // percent left
 
 // Usage reset times drift by a fraction of a second between reads, so they're rounded.
@@ -55,9 +53,30 @@ export default class Tabs extends View {
     cx.timer.every(150, (cx) => this.files(cx));
     this.agentState = {}; this.turnStarts = {};
     this.launchAt = shared("ide.launch")?.at;
+    this.closer = createCloseController({
+      spaces,
+      panes,
+      focused,
+      shared,
+      setShared,
+      run,
+      doIt: (name, args) => this.doIt(name, args),
+      openOverlay,
+      editorCommand,
+      notify,
+    });
     if (!checking()) {
-      cx.timer.every(1500, () => this.retireHomes());
-      cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "new_space") this.newSpace(cx); cx.notify(); } });
+      cx.timer.every(150, (cx) => cx.spawn(async () => { await this.closer.tick(); }));
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const c = await nextCommand();
+          if (c === "new_space") this.newSpace(cx);
+          else if (c === "close_tab") cx.spawn(async (cx) => { await this.closer.closeActiveTab(); cx.notify(); });
+          else if (c === "close_pane") cx.spawn(async (cx) => { await this.closer.closePane(null); cx.notify(); });
+          else if (c === "close_request") cx.spawn(async (cx) => { await this.closer.tick(); cx.notify(); });
+          cx.notify();
+        }
+      });
     }
     if (!checking()) cx.timer.every(700, (cx) => this.trackTurns(cx));
   }
@@ -137,16 +156,6 @@ export default class Tabs extends View {
     });
   }
 
-  // A space keeps only the tabs you opened in it: a Home tab is closed here, never the
-  // space's last one.
-  retireHomes() {
-    for (const space of spaces()) {
-      if (space.tabs.length < 2) continue;
-      const ids = new Set(space.tabs.map((t) => t.id));
-      for (const p of panes()) if (HOME_MODS.includes(p.mod) && ids.has(p.tab)) run("tab.close", { id: p.tab, confirmed: true });
-    }
-  }
-
   // A new space on a folder, with the terminal it was made with.
   restore(folder, cx) {
     if (this.starting) return;
@@ -169,12 +178,6 @@ export default class Tabs extends View {
       const open = spaces().find((x) => x.folder === folder || shared("ide.roots")?.[x.id]?.path === folder);
       if (open) run("space.select", { id: open.id }); else this.restore(folder, cx);
     });
-  }
-
-  // Unsaved file tabs ask first (save / don't save / cancel); clean ones just close.
-  closeFile(c, uid, e, isDirty) {
-    if (!isDirty) { closeTab(c.id); return; }
-    openOverlay({ mod: "ide-editor-menu", kind: "dialog", width: 400, props: { mode: "close", uid, tab: c.id, name: e.path.split("/").pop() } });
   }
 
   // ---- Agent turns: what each agent changed between starting and stopping work. ----
@@ -328,9 +331,13 @@ export default class Tabs extends View {
     const icon = (id, path, tip, action, on = false) => div().id(id).size(24).flex_none().flex().items_center().justify_center().rounded(8)
       .text_color(on ? t.foreground : t.dim).when(on, el => el.bg(t.selected)).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_mouse_down("left", stop).on_click(action).child(svg(path).size(13));
-    const reg = shared(FILETABS) ?? {}, dirty = shared(DIRTY) ?? {};
+    const reg = shared(FILETABS) ?? {}, dirty = shared(DIRTY) ?? {}, allPanes = panes();
     const active = space ? shared(ACTIVE)?.[space.id] : null, cursor = shared(CURSOR);
     const fileOf = (tabId) => Object.entries(reg).find(([, e]) => e.tab === tabId) ?? null;
+    const requestCloseTab = (tabId, cx) => {
+      cx.stop_propagation();
+      cx.spawn(async (cx) => { await this.closer.closeTab(tabId); cx.notify(); });
+    };
     const fileItem = (c, i, [uid, e]) => {
       const name = e.path.split("/").pop(), isDirty = Boolean(dirty[uid]), hovered = this.hoverTab === c.id;
       return h_flex().id(`tab-${c.id}`).pl(10).pr(5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
@@ -344,39 +351,46 @@ export default class Tabs extends View {
           if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
           else run("tab.select", { id: c.id });
         })
-        .on_mouse_down("middle", () => this.closeFile(c, uid, e, isDirty))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "ide-editor-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root, dirty: isDirty } }); })
+        .on_mouse_down("middle", (_e, cx) => requestCloseTab(c.id, cx))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "wb-tab-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { mode: "file", uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root, dirty: isDirty } }); })
         .child(e.kind === "changes" ? svg(pageIcon(e.ref)).size(12).flex_none().text_color(t.accent)
           : e.kind === "diff" ? svg("mods/workspace-chrome/git-compare.svg").size(12).flex_none().text_color(t.blocked) : div().size(8).flex_none().rounded(2).bg(fileTint(name, t)))
         .child(div().max_w(200).truncate().when(Boolean(e.preview), el => el.italic()).child(c.name))
         .child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.closeFile(c, uid, e, isDirty); })
+          .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
           .child(isDirty && !hovered ? div().size(7).rounded(7).bg(c.active ? t.foreground : t.muted) : (c.active || hovered) ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div()));
     };
     const item = (c, i) => {
       const file = fileOf(c.id);
       if (file) return fileItem(c, i, file);
-      const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
-      return h_flex().id(`tab-${c.id}`).pl(10).pr(5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
+      const isHome = isHomeTab(c.id, allPanes);
+      const program = isHome ? null : (allPanes.find(p => p.tab === c.id && p.program?.agent)?.program ?? allPanes.find(p => p.tab === c.id)?.program);
+      const name = isHome ? "Welcome" : (/^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name);
+      return h_flex().id(`tab-${c.id}`).pl(10).pr(isHome ? 10 : 5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
         .on_hover((h, cx) => { const next = h ? c.id : this.hoverTab === c.id ? null : this.hoverTab; if (next !== this.hoverTab) { this.hoverTab = next; cx.notify(); } })
         .when(c.active, lit)
         .when(!c.active, el => el.text_color(t.muted).hover(s => s.bg(t.hover)))
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (!isHome && e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
           else run("tab.select", { id: c.id });
         })
-        .on_mouse_down("middle", () => run("tab.close", { id: c.id }))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(t.muted) : image(program.icon).size(13)))
+        .when(!isHome, el => el.on_mouse_down("middle", (_e, cx) => requestCloseTab(c.id, cx)))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          openOverlay(isHome
+            ? { mod: "wb-tab-menu", kind: "popup", width: 180, height: 44, props: { mode: "home", tab: c.id, space: space.id } }
+            : { mod: "wb-tab-menu", kind: "popup", width: 200, height: 104, props: { mode: "tab", tab: c.id, space: space.id } });
+        })
+        .when(isHome, el => el.child(svg("mods/ide-explorer/icons/home.svg").size(12).text_color(t.muted)))
+        .when(!isHome && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(t.muted) : image(program.icon).size(13)))
         .child(div().max_w(160).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); })
-          .child(c.active || this.hoverTab === c.id ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div()));
+        .when(!isHome, el => el.child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
+          .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
+          .child(c.active || this.hoverTab === c.id ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div())));
     };
         const textButton = (id, label, on, action) => h_flex().id(id).h(24).px(7).gap(5).flex_none().items_center().rounded(8)
       .text_size(11.8).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)

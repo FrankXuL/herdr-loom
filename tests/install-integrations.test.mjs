@@ -169,6 +169,8 @@ async function assertSelection(fixture, optionalList) {
   const expectedQuartz = { ...baseKeys["layout:quartz"], ...initialKeys["layout:quartz"] };
   assert.equal(expectedQuartz["cmd-i"], "mod.open:new-chat");
   assert.equal(expectedQuartz["cmd-shift-h"], "wb-tools.history");
+  assert.equal(expectedQuartz["cmd-w"], "wb-tabs.close_tab");
+  assert.equal(expectedQuartz["cmd-shift-w"], "wb-tabs.close_pane");
   if (optional.has("nvim")) {
     expectedQuartz["cmd-e"] = "mod.open:herdr-nvim";
     expectedQuartz["cmd-o"] = "herdr-nvim.pick";
@@ -198,7 +200,7 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
   try {
     assertInstalled(runInstaller(fixture));
     await assertSelection(fixture, []);
-    for (const mod of ["wb-history", "wb-session-restore"]) {
+    for (const mod of ["wb-history", "wb-session-restore", "wb-home", "wb-tab-menu"]) {
       assert.deepEqual(
         await json(join(fixture.app, "mods", mod, "mod.json")),
         await json(join(fixture.repo, "mods", mod, "mod.json")),

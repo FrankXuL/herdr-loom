@@ -73,6 +73,8 @@ test("a fresh install adds Quartz find routes and leaves terminal and global bin
   try {
     const first = await installKeys(fixture);
     assert.equal(first["layout:quartz"]["cmd-f"], "wb-titlebar.noop");
+    assert.equal(first["layout:quartz"]["cmd-w"], "wb-tabs.close_tab");
+    assert.equal(first["layout:quartz"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
     assert.deepEqual(first["mod:chat"], { "cmd-f": "chat.find" });
     assert.deepEqual(first.global, initialKeys.global);
@@ -94,6 +96,7 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
       "cmd-f": "terminal.search",
       "cmd-p": "user.quartz.files",
       "cmd-shift-m": "user.quartz.mark",
+      "cmd-w": "user.quartz.close",
     },
     "mod:ide-editor": { "cmd-f": "terminal.search", "cmd-s": "user.editor.save" },
     "mod:chat": { "cmd-f": "terminal.search", "cmd-k": "user.chat.action" },
@@ -105,6 +108,8 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
     assert.equal(first["layout:quartz"]["cmd-f"], "terminal.search");
     assert.equal(first["layout:quartz"]["cmd-p"], "user.quartz.files");
     assert.equal(first["layout:quartz"]["cmd-shift-m"], "user.quartz.mark");
+    assert.equal(first["layout:quartz"]["cmd-w"], "user.quartz.close");
+    assert.equal(first["layout:quartz"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], {
       "cmd-f": "terminal.search",
       "cmd-s": "user.editor.save",

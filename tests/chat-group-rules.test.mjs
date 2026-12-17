@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -78,4 +79,16 @@ test("the tab strip and the project rail pick the same most-urgent Group Chat", 
   delete groups["g-blocked"];
   assert.equal(groupTabStatus(Object.values(groups)), "working");
   assert.equal(spaceDotStatus(space, groups, panes), "working");
+});
+
+test("every mod carries the same copy of the shared rules, byte for byte", async () => {
+  const canonical = await readFile(new URL("../mods/chat/group-rules.js", import.meta.url), "utf8");
+  for (const mod of ["wb-tabs", "wb-projects", "wb-agents", "new-chat"]) {
+    const copy = await readFile(new URL(`../mods/${mod}/group-rules.js`, import.meta.url), "utf8");
+    assert.equal(copy, canonical, `${mod}/group-rules.js drifted from mods/chat/group-rules.js`);
+  }
+
+  const canonicalFile = await readFile(new URL("../mods/chat/group-file.js", import.meta.url), "utf8");
+  const restoreCopy = await readFile(new URL("../mods/wb-session-restore/group-file.js", import.meta.url), "utf8");
+  assert.equal(restoreCopy, canonicalFile, "wb-session-restore/group-file.js drifted from mods/chat/group-file.js");
 });

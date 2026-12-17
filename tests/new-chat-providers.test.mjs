@@ -27,7 +27,7 @@ function loadNewChatModule(dependencies) {
     "knownAgents", "nextCommand", "notify", "openOverlay", "panes", "props", "readTextFile", "run", "setShared",
     "shared", "spaces", "terminals", "theme", "fs", "randomBytes", "randomUUID", "os", "UpdateQuestion",
     "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "splitNewGroup", "providerChoices",
-    "readProviderRegistry", "newGroupId", "GROUP_TITLE",
+    "readProviderRegistry", "GROUP_TITLE",
   ];
   const values = {
     View: class {}, div() {}, image() {}, svg() {}, v_flex() {}, h_flex() {},
@@ -43,7 +43,7 @@ function loadNewChatModule(dependencies) {
     splitNewChat: dependencies.splitNewChat ?? (async () => ({})),
     splitNewGroup: dependencies.splitNewGroup ?? (async () => ({})),
     providerChoices: dependencies.providerChoices, readProviderRegistry: dependencies.readProviderRegistry,
-    newGroupId: dependencies.newGroupId ?? (() => "g-1a2b3c4d"), GROUP_TITLE,
+    GROUP_TITLE,
   };
   const module = new Function(...names, `${source}\nreturn { NewChat, choiceIcon };`)(...names.map((name) => values[name]));
   return { NewChat: module.NewChat, choiceIcon: module.choiceIcon };

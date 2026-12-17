@@ -33,8 +33,7 @@ import os from "os";
 import { UpdateQuestion, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { captureSplitOrigin, splitNewChat } from "./split-chat.js";
 import { providerChoices, readProviderRegistry } from "./providers.js";
-import { newGroupId } from "../chat/groups.js";
-import { GROUP_TITLE } from "../chat/group-rules.js";
+import { GROUP_TITLE } from "./group-rules.js";
 
 // `n` random hex digits (chat's util.js has the same: mods can't import each other). Buffer.toString("hex") comes back empty in the app's runtime on Windows (Herdr 0.1.18):
 // randomUUID there, else Math.random (ids, not secrets).
@@ -49,6 +48,11 @@ function hexId(n) {
   while (s.length < n) s += Math.random().toString(16).slice(2);
   return s.slice(0, n);
 }
+
+// A Group Chat id is the Group Store's (`g-<8hex>`, mods/chat/groups.js newGroupId):
+// the store keys `<stateDir>/groups/<groupId>.json` by it. The format lives here too
+// because Herdr loads a mod's imports from its own folder only.
+const newGroupId = () => `g-${hexId(8)}`;
 
 const TERMINAL = { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true };
 // The Group Chat glyph (the tab strip, the sidebar and this row share it: mods can't import each other).

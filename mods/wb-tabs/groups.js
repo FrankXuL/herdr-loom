@@ -9,9 +9,10 @@
 // The status order is the spec's: blocked (a member waiting on the person, or a member's error)
 // > working > done > idle. mods/wb-agents/groups.js orders the sidebar's sections its own way
 // (Done above Working): the two views read differently on purpose. The status order itself,
-// the tab's 32-character name budget and the default title are shared (mods/chat/group-rules.js).
+// the tab's 32-character name budget and the default title come from group-rules.js, an
+// identical copy of mods/chat/group-rules.js (a mod may only import its own folder).
 
-import { GROUP_TITLE, groupTitleText, statusRank } from "../chat/group-rules.js";
+import { GROUP_TITLE, groupTitleText, statusRank } from "./group-rules.js";
 
 export const GROUP_ICON = "mods/wb-tabs/group.svg";
 export { GROUP_TITLE };

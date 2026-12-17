@@ -1,3 +1,8 @@
+// Shared by every mod that reads a Group Chat's published rules. Each mod folder
+// carries an identical copy of this file: Herdr resolves a mod's imports inside
+// its own folder only (`herdr-app check` rejects "../"), so the copied module is
+// how mods share code here — as mods/ide-* do with their common.js.
+// tests/chat-group-rules.test.mjs keeps every copy byte-identical.
 // The rules every Group Chat surface shares (spec #34 2D-2/2D-3).
 //
 // The chat runtime names a Group Chat, ranks its status and orders its roster by

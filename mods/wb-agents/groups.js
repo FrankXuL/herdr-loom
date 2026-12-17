@@ -10,9 +10,9 @@
 // call site. The section order below is this sidebar's own (Done above Working, as for agents) —
 // mods/wb-tabs/groups.js orders tab statuses the spec's way (Working above Done): the two views
 // answer different questions. The default title and its 32-character clamp are shared
-// (mods/chat/group-rules.js).
+// (group-rules.js, an identical copy of mods/chat/group-rules.js).
 
-import { GROUP_TITLE, groupDisplayTitle } from "../chat/group-rules.js";
+import { GROUP_TITLE, groupDisplayTitle } from "./group-rules.js";
 
 export const GROUP_ICON = "mods/wb-tabs/group.svg";
 export { GROUP_TITLE };

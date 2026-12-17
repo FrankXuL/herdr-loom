@@ -1,5 +1,5 @@
 import { createSnapshot, normalizeSnapshot, providerForTerminal, providerSessionId } from "./state.js";
-import { groupFileName } from "../chat/group-file.js";
+import { groupFileName } from "./group-file.js";
 
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value) => typeof value === "string" && value.length ? value : null;

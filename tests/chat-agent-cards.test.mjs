@@ -34,7 +34,8 @@ test("active, failed, and cancelled agent cards sit outside folded work while co
     ["user", "item"],
     ["before", "item"],
     ["ap-active", "group"],
-    ["dispatch", "delegation"],
+    ["dispatch", "delegation-prompt"],
+    ["reply-dispatch", "delegation-reply"],
     ["g-after", "group"],
     ["answer", "item"],
     ["activity", "activity"],
@@ -61,7 +62,8 @@ test("twenty-five active agents share one visible phase row alongside timestampe
   ]);
 
   assert.deepEqual(rows.map(({ id, kind }) => [id, kind]), [
-    ["user", "item"], ["ap-agent-1", "group"], ["delegate-1", "delegation"], ["answer", "item"], ["activity", "activity"],
+    ["user", "item"], ["ap-agent-1", "group"], ["delegate-1", "delegation-prompt"], ["reply-delegate-1", "delegation-reply"],
+    ["answer", "item"], ["activity", "activity"],
   ]);
   assert.equal(rows[1].agentPhase, true);
   assert.deepEqual(rows[1].items.map(({ id }) => id), agents.map(({ id }) => id));

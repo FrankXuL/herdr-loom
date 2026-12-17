@@ -3,7 +3,7 @@
 // session or start the provider's TUI in a terminal.
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { appHome, exec, nextCommand, notify, readTextFile, run, shared, spaces, theme, checking } from "herdr";
+import { appHome, exec, nextCommand, notify, panes, readTextFile, run, shared, spaces, theme, checking } from "herdr";
 
 const ROOTS = "ide.roots";
 const PAGE_SIZE = 100;
@@ -21,9 +21,19 @@ function providerIcon(provider, size, fallbackColor, providers = null) {
   return (details.tint ? svg(path).text_color(fallbackColor) : image(path)).size(size).flex_none();
 }
 
+// A Group Chat has no provider glyph: `mods/chat/icons/providers/group.svg` does
+// not exist, so fall through to the chat bubble with the active accent.
+function sessionIcon(session, size, t, providers = null) {
+  if (isGroup(session)) return svg(GROUP_ICON).size(size).flex_none().text_color(t.accent);
+  return providerIcon(session?.provider, size, t.muted, providers);
+}
+
 const activeSpace = () => spaces().find((space) => space.active) ?? null;
 const workspaceFolder = (space) => space ? shared(ROOTS)?.[space.id]?.path ?? space.folder ?? null : null;
 const cliPath = () => `${appHome().replace(/\/+$/, "")}/mods/wb-history/history-cli.mjs`;
+const GROUP_FILTER = "groups";
+const GROUP_ICON = "mods/chat/icons/message.svg";
+const isGroup = (session) => session?.kind === "group";
 const sessionKey = (session) => `${session.provider}:${session.id ?? session.sessionRef}`;
 const oneLine = (value, max = 120) => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -110,8 +120,13 @@ async function stateCommand(pane, options) {
   if (options.spaceId && action.args.space !== options.spaceId) throw new Error("恢复命令没有指向当前空间");
   if (pane.kind === "chat") {
     const props = action.args.props;
-    if (action.args.mod !== "chat" || props?.chat !== pane.chat || props?.provider !== pane.provider
-      || props?.cwd !== pane.cwd || props?.session !== pane.sessionFile) throw new Error("Chat 恢复参数不完整");
+    const chatProps = { mod: action.args.mod === "chat", chat: props?.chat === pane.chat, cwd: props?.cwd === pane.cwd };
+    // A Group Chat has no Primary Agent, provider or session file: its restore
+    // props are `{ chat, mode: "group", cwd }` and nothing else is required.
+    const matched = pane.mode === "group"
+      ? chatProps.mod && chatProps.chat && chatProps.cwd && props?.mode === "group"
+      : chatProps.mod && chatProps.chat && chatProps.cwd && props?.provider === pane.provider && props?.session === pane.sessionFile;
+    if (!matched) throw new Error("Chat 恢复参数不完整");
   }
   if (pane.kind === "agent" && (!Array.isArray(action.args.argv) || !action.args.argv.length)) throw new Error("终端恢复命令缺少启动参数");
   return action;
@@ -258,7 +273,8 @@ export default class History extends View {
   filteredSessions() {
     const query = this.query.toLocaleLowerCase().trim();
     if (!query) return this.sessions;
-    return this.sessions.filter((session) => [session.title, session.firstMessage, session.cwd, session.provider, session.sessionRef]
+    return this.sessions.filter((session) => [session.title, session.firstMessage, session.cwd, session.provider, session.sessionRef, session.body,
+      ...(session.members ?? []).map((member) => member.label)]
       .some((value) => String(value ?? "").toLocaleLowerCase().includes(query)));
   }
 
@@ -272,7 +288,8 @@ export default class History extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const args = await historyCliArgs("preview", ["--provider", session.provider, "--ref", session.sessionRef, "--turns", "8", "--app-home", appHome()]);
+        const group = isGroup(session);
+        const args = await historyCliArgs("preview", ["--provider", group ? GROUP_FILTER : session.provider, "--ref", group ? session.chat : session.sessionRef, "--turns", "8", "--app-home", appHome()]);
         const result = await exec(args.command, args.args);
         if (this.previewToken !== token) return;
         if (result.code !== 0) throw new Error((result.stderr || result.stdout || "Preview command failed").trim());
@@ -309,6 +326,38 @@ export default class History extends View {
       return;
     }
     if (!space?.id) return;
+    if (isGroup(session)) {
+      // One writer per group: focus the open pane if it is still live, else cold-open
+      // the original groupId. Group panes publish themselves on `quartz.chat.groups`.
+      const open = shared("quartz.chat.groups")?.[session.chat];
+      if (open?.tab && open?.pane && panes().some((pane) => pane.pane === open.pane)) {
+        run("tab.select", { id: open.tab });
+        run("pane.focus", { pane: open.pane });
+        return;
+      }
+      const folder = session.cwd || workspaceFolder(space);
+      if (!folder) {
+        notify({ title: "无法打开群聊", body: "当前空间没有项目文件夹。", level: "warning" });
+        return;
+      }
+      const name = oneLine(session.title || "群聊", 48);
+      (async () => {
+        try {
+          const action = await stateCommand({
+            key: `history:${sessionKey(session)}`,
+            kind: "chat",
+            chat: session.chat,
+            mode: "group",
+            cwd: folder,
+            title: name,
+          }, { spaceId: space.id, name });
+          run(action.kind, action.args);
+        } catch (error) {
+          notify({ title: "无法打开群聊", body: String(error?.message ?? error), level: "error" });
+        }
+      })();
+      return;
+    }
     const folder = session.cwd || workspaceFolder(space);
     const chat = `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     (async () => {
@@ -331,7 +380,7 @@ export default class History extends View {
   }
 
   openTerminal(session) {
-    if (!session) return;
+    if (!session || isGroup(session)) return;
     const space = activeSpace();
     if (space?.machine) {
       notify({ title: "历史会话位于本机", body: `当前空间位于 ${space.machine}，请切换到本机空间后恢复会话。`, level: "warning" });
@@ -370,7 +419,8 @@ export default class History extends View {
     const selected = this.selectedSession();
     const filtered = this.filteredSessions();
     const activeSpaceId = activeSpace()?.id ?? "none";
-    const filters = [{ id: "all", label: "全部" }, ...this.providers.map((provider) => ({ ...provider, label: provider.label || provider.id }))];
+    const filters = [{ id: "all", label: "全部" }, { id: GROUP_FILTER, label: "群聊" },
+      ...this.providers.map((provider) => ({ ...provider, label: provider.label || provider.id }))];
     const stop = (_e, cx) => cx.stop_propagation();
     const restoreAction = (id, session, icon, label, fn, primary = false) => h_flex().id(id).h(28).min_w(0).flex_1().px(8).gap(6).items_center().justify_center().rounded(9)
       .cursor_pointer().bg(primary ? t.selected : t.raised).text_size(11.5).text_color(t.foreground)
@@ -384,7 +434,7 @@ export default class History extends View {
       .child(svg(icon).size(12));
     const row = (session) => {
       const key = sessionKey(session), hovered = key === this.hovered;
-      const title = session.title || session.firstMessage || "未命名会话";
+      const title = session.title || session.firstMessage || (isGroup(session) ? "群聊" : "未命名会话");
       const count = session.messageCount != null && Number.isFinite(Number(session.messageCount)) ? `${Number(session.messageCount)} 条` : "";
       return h_flex().id(`history-${session.id ?? key}`).w_full().flex_none().min_w(0).px(8).py(7).gap(8).items_center().rounded(10).cursor_pointer()
         .hover((s) => s.bg(t.hover))
@@ -393,7 +443,7 @@ export default class History extends View {
           if (next !== this.hovered) { this.hovered = next; cx.notify(); }
         })
         .on_click((_e, cx) => this.select(session, cx))
-        .child(providerIcon(session.provider, 15, t.muted, this.providers))
+        .child(sessionIcon(session, 15, t, this.providers))
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(div().w_full().min_w(0).truncate().text_size(12.3).text_color(t.foreground).child(oneLine(title, 120)))
           .child(h_flex().min_w(0).gap(4).items_center().text_size(10.5).text_color(t.muted)
@@ -401,7 +451,8 @@ export default class History extends View {
             .when(Boolean(count), (e) => e.child(div().flex_none().child(count)))))
         .when(hovered, (e) => e
           .child(quickRestore(`history-row-chat-${key}`, session, "mods/chat/icons/message.svg", "在聊天中继续", (item) => this.openChat(item)))
-          .child(quickRestore(`history-row-terminal-${key}`, session, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item))));
+          .when(!isGroup(session), (e2) => e2
+            .child(quickRestore(`history-row-terminal-${key}`, session, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item)))));
     };
     const shell = v_flex().id(`wb-history-${activeSpaceId}`).size_full().min_w(0).min_h(0).p(8).gap(7).bg(t.chrome).text_color(t.foreground).text_size(12);
     if (selected) {
@@ -413,13 +464,14 @@ export default class History extends View {
             .child(svg("mods/workspace-chrome/chevron-left.svg").size(13))
             .child(div().text_size(11.5).child("返回")))
           .child(div().flex_1())
-          .child(providerIcon(selected.provider, 14, t.muted, this.providers))
+          .child(sessionIcon(selected, 14, t, this.providers))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(selected.updatedAt))))
         .child(div().id("history-detail-title").w_full().min_w(0).whitespace_normal().font_semibold().text_size(15).text_color(t.foreground)
-          .child(oneLine(selected.title || selected.firstMessage || "未命名会话", 160)))
+          .child(oneLine(selected.title || selected.firstMessage || (isGroup(selected) ? "群聊" : "未命名会话"), 160)))
         .child(h_flex().id("history-detail-actions").w_full().flex_none().gap(7)
           .child(restoreAction("history-open-chat", selected, "mods/chat/icons/message.svg", "在聊天中继续", (item) => this.openChat(item), true))
-          .child(restoreAction("history-open-terminal", selected, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item))))
+          .when(!isGroup(selected), (e) => e
+            .child(restoreAction("history-open-terminal", selected, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item)))))
         .child(v_flex().id("history-turns").flex_1().min_h(0).gap(7).overflow_y_scrollbar().track_scroll(this.previewScroll)
           .when(this.previewStatus, (e) => e.child(div().p(7).text_size(11).text_color(t.dim).child(this.previewStatus)))
           .children(turns.map((turn, i) => {

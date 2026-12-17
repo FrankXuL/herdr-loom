@@ -107,12 +107,13 @@ test("chat.find searches rows built with the rendered delegation runs", () => {
       ],
       state: { phase: "idle", dialog: null },
     },
-    delegation: { runs: [{ id: "delegated", ts: 20 }] },
+    delegation: { runs: [{ id: "delegated", ts: 20, provider: "codex", label: "codex #1", text: "task", status: "running" }] },
     timelineItems() { return this.store.items; },
     timelineRuns() { return this.delegation.runs; },
   });
 
-  assert.deepEqual(rows.map(({ id }) => id), ["user", "delegated", "assistant"]);
+  assert.deepEqual(rows.map(({ id }) => id), ["user", "delegated", "reply-delegated", "assistant"],
+    "a rendered Delegation Run is a prompt turn and its reply turn");
 });
 
 test("a work-group match exposes its cards as individually measurable timeline rows", () => {

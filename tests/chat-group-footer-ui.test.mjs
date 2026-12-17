@@ -62,7 +62,8 @@ test("the Members popover holds active members, new members, and history", () =>
   assert.deepEqual(fresh.rows.map((row) => row.label), ["Codex", "Claude"]);
   assert.deepEqual(fresh.rows[0].actions, [], "adding a member never spawns a host");
   assert.deepEqual(history.rows.map((row) => [row.label, row.actions]), [
-    ["codex #3", ["reopen", "tab"]],
+    // A closed member has no host, so Open tab could never work for it: Reopen only.
+    ["codex #3", ["reopen"]],
     ["codex #4", ["tab"]],
   ]);
 });
@@ -73,3 +74,4 @@ test("the empty Group Chat says what it is and where it runs", () => {
     "Group Chat · @codex #1, @codex #2 · /work/tree");
   assert.equal(groupEmptyStateText({ cwd: "", members: [] }), "Group Chat");
 });
+

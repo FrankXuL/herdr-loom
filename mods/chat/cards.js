@@ -821,9 +821,11 @@ export function delegationReply(r, c) {
   const body = replyBody(run);
   const errorText = active ? "" : detailText(run.error ?? "");
   const pill = statePill(run, blocked, active, t);
-  // A speaker header jumps to the Delegated Session: Peek while it is warm,
-  // the owning tab once promoted, its saved conversation once closed.
-  const jumpable = Boolean(session) && (session.promoted || session.reopenable || (!run.sessionClosed && session.status !== "closed"));
+  // A speaker header jumps to the Delegated Session: Peek while it is warm, the
+  // owning tab once promoted. A closed session is not a jump target — its saved
+  // conversation comes back through the Reopen button, never by a stray click
+  // (spec #34 story 17).
+  const jumpable = Boolean(session) && (session.promoted || (!run.sessionClosed && session.status !== "closed"));
   const controls = sessionLifecycle(run, session, c, Boolean(r.latest));
   const head = h_flex().id(`delegation-${run.id}`).h(28).gap(7).items_center()
     .when(jumpable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))

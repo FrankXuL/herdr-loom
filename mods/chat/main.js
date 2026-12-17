@@ -436,6 +436,9 @@ export default class HerdrChat extends View {
         startHost: groupAdapter({ cx, cwd: () => this.cwd ?? home(), groupId: this.groupId }),
         settingsFile: `${stateDir()}/settings.json`,
         io: {
+          // The folder's own `.git` (the branch chip, story 30) and the extension
+          // settings whose group context limits are read once.
+          readFile: async (file) => { try { return await fs.readFile(file, "utf8"); } catch { return null; } },
           // A reaped member leaves its group no file to reload (spec #34 2A).
           unlink: async (file) => { try { await fs.unlink(file); } catch {} },
           readdir: async (dir) => {
@@ -456,6 +459,7 @@ export default class HerdrChat extends View {
         this.log(`group ${this.groupId}: ${this.group.members().length} member(s)`);
         this.publishGroups();
         this.publishGroupContext();
+        this.refreshGroupBranch(cx);
         this.debug.mark();
         cx.notify();
       });
@@ -1490,6 +1494,29 @@ export default class HerdrChat extends View {
     }));
   }
 
+  // The branch the footer's chip shows (spec #34 story 30): a Chat reads the
+  // branch its host reported; a Group Chat has no host of its own, so it reads
+  // its folder's `.git` (or a warm member's report) instead.
+  branchInfo() {
+    if (!this.groupMode) return this.store.state.git ?? null;
+    return this.groupGit ?? null;
+  }
+
+  // Read the Group Chat's branch again, off render: the folder's own `.git`,
+  // else a warm member's host. One small file, so the 400 ms tick refreshes it
+  // every few seconds and the chip is right before any member is warm.
+  refreshGroupBranch(cx) {
+    if (!this.groupMode || !this.group) return;
+    this.groupGitAt = Date.now();
+    cx.spawn(async (cx) => {
+      let next = null;
+      try { next = await this.group.branch(); } catch { next = null; }
+      const before = this.groupGit?.name ?? null;
+      this.groupGit = next;
+      if ((next?.name ?? null) !== before) { this.debug.mark(); cx.notify(); }
+    });
+  }
+
   // A warm member's own token usage, on the channel the Agents sidebar already
   // reads: both its terminal address and `chat:<memberId>`, released when it
   // hibernates, closes or is promoted (spec #34 2C).
@@ -1519,6 +1546,7 @@ export default class HerdrChat extends View {
     if (me && focused()?.tab === me.tab && this.group?.seen()) changed = true;
     if (this.publishGroups()) changed = true;
     this.publishGroupContext();
+    if (Date.now() - (this.groupGitAt ?? 0) > 5000) this.refreshGroupBranch(cx);
     if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
     if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
@@ -1592,10 +1620,14 @@ export default class HerdrChat extends View {
     // No bulk Stop: a Group Chat stops one member's turn at a time.
     if (name === "stop") return;
     if (name === "branch") {
-      const branch = this.store.state.git?.name;
-      if (!branch) return;
-      cx.write_to_clipboard(branch);
-      return this.flash(`Copied ${branch}`, cx);
+      // The same action the single-chat chip has: copy the branch to the
+      // clipboard, so pasting it in a prompt addresses the right tree.
+      const what = this.branchInfo()?.name;
+      if (!what) return;
+      cx.write_to_clipboard(what);
+      this.copied = what.length;
+      this.lastCopy = { id: "branch", len: what.length, text: what };
+      return this.flash(`Copied ${what}`, cx);
     }
     if (name.startsWith("member:pill:")) {
       const id = name.slice("member:pill:".length);
@@ -1612,15 +1644,32 @@ export default class HerdrChat extends View {
     if (name.startsWith("member:stop:")) return this.stopMember(name.slice("member:stop:".length), cx);
     if (name.startsWith("member:close:")) return this.closeMember(name.slice("member:close:".length), cx);
     if (name.startsWith("member:reopen:")) return this.reopenMember(name.slice("member:reopen:".length), cx);
+    if (name === "rename") return this.openGroupRename(cx);
+    if (name === "rename:cancel") return this.closeGroupRename(cx);
     this.log(`unknown control ${name}`);
   }
 
   // Peek: the member's own conversation, attached to its warm host (started
-  // first if it is cold), exactly as a Delegated Session's Peek reads.
+  // first if it is cold), exactly as a Delegated Session's Peek reads. A
+  // promoted member is a Chat tab of its own and a closed one has no host to
+  // warm: each routes to the action that can actually reach it (spec #34 2C).
   peekMember(id, cx) {
     cx.spawn(async (cx) => {
       const member = this.group?.member(id);
       if (!member) return;
+      if (member.promoted) {
+        // Its own tab already owns the conversation: focus (or open) that tab.
+        await this.openMemberTab(member);
+        this.debug.mark();
+        return cx.notify();
+      }
+      if (member.status !== "open") {
+        // Closed: nothing to attach to. Reopen it cold; the next @ wakes it.
+        this.group?.reopenMember(id);
+        this.flash(`@${member.label} is closed · reopened cold`, cx);
+        this.debug.mark();
+        return cx.notify();
+      }
       try {
         const host = await this.group.warmMember(id);
         if (!host) throw new Error("its host did not start");
@@ -1639,7 +1688,12 @@ export default class HerdrChat extends View {
     const member = this.group?.member(id);
     if (!member) return;
     cx.spawn(async (cx) => {
-      const target = this.group.promoteMember(id) ?? member;
+      const target = this.group.promoteMember(id);
+      if (!target) {
+        this.flash(`@${member.label} is closed · Reopen it before opening a tab`, cx);
+        this.debug.mark();
+        return cx.notify();
+      }
       // The promoted member is a Chat of its own now: its context bars are that
       // tab's to publish, and its host left the group's roster.
       this.memberContext?.release(id);
@@ -1707,8 +1761,79 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
+  // The Group Chat's name as its own header shows it: the person's locked rename
+  // first, else the title the runtime derived from the first instruction.
+  groupTitleText() {
+    return this.group?.entry?.()?.title || "Group Chat";
+  }
+
+  // The person's name for this Group Chat (spec #34 story 45): an input over the
+  // timeline. Enter saves it and locks the title; Esc leaves the auto title alone.
+  openGroupRename(cx) {
+    const state = (this.groupRename ??= { open: false, input: null });
+    if (!state.input) {
+      state.input = InputState.new({ placeholder: "Group Chat name", value: this.group?.entry?.()?.title ?? "" });
+      state.input.on("change", (_e, cx) => cx.notify());
+      state.input.on("submit", (_e, cx) => this.commitGroupRename(cx));
+    }
+    state.open = true;
+    state.input.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  closeGroupRename(cx) {
+    if (!this.groupRename?.open) return;
+    this.groupRename.open = false;
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  commitGroupRename(cx) {
+    const name = this.groupRename?.input?.value?.() ?? "";
+    this.groupRename && (this.groupRename.open = false);
+    const title = String(name ?? "").trim();
+    if (!title || !this.group) return this.closeGroupRename(cx);
+    cx.spawn(async (cx) => {
+      try {
+        await this.group.rename(title);
+        this.publishGroups();
+        this.flash(`Renamed to ${title}`, cx);
+      } catch (error) {
+        this.flash(`Rename: ${message(error)}`, cx);
+      }
+      this.composer.focus();
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // The rename field, floating over the timeline like the in-page find bar.
+  groupRenameBar(t) {
+    const state = this.groupRename;
+    return div().id("group-rename-overlay").key_context("HerdrChatRename").absolute().top(8).left(0).right(0).flex().justify_center()
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        this.closeGroupRename(cx);
+        cx.stop_propagation();
+      })
+      .child(this.column(h_flex().id("group-rename-bar").w_full().h(40).px(8).gap(7).items_center().rounded(9)
+        .border_1().border_color(t.input).bg(t.popover).text_color(t.foreground).shadow_md()
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child("Group Chat name"))
+        .child(div().id("group-rename-input").flex_1().min_w(0).h(28).px(7).flex().items_center().rounded(5).bg(t.background)
+          .child(Input.new(state.input).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
+        .child(div().id("group-rename-save").h(24).px(9).flex().items_center().rounded(6).cursor_pointer()
+          .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).text_size(11.5)
+          .hover((e) => e.opacity(0.88)).tooltip("Save the name (Enter)").child("Rename")
+          .on_click((_e, cx) => this.commitGroupRename(cx)))
+        .child(div().id("group-rename-cancel").size(24).flex().items_center().justify_center().rounded(5).cursor_pointer()
+          .text_color(t.dim).hover((e) => e.bg(t.hover).text_color(t.foreground)).tooltip("Cancel (Esc)")
+          .on_click((_e, cx) => this.closeGroupRename(cx)).child(icon("x", 12)))));
+  }
+
   // A Group Chat's read-only banner: a snapshot this build cannot read is never
-  // overwritten, so the person is told instead.
+  // overwritten, so the person is told instead — with the file and the reason.
   groupBanner(t) {
     const problem = this.groupPersist?.error?.();
     if (!problem) return null;
@@ -1716,7 +1841,11 @@ export default class HerdrChat extends View {
     return h_flex().id("group-banner").w_full().px(12).py(8).gap(10).items_center().rounded(10).border_1()
       .border_color(alpha(t.blocked, 0.35)).bg(alpha(t.blocked, 0.08)).text_size(12.5).text_color(t.foreground)
       .child(icon("alert", 13).text_color(t.blocked))
-      .child(div().flex_1().min_w(0).child(`This Group Chat's history was written by ${what} and is read-only here.`));
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().child(`This Group Chat's history was written by ${what} and is read-only here.`))
+        .child(div().id("group-banner-detail").text_size(11).text_color(t.muted).truncate()
+          .tooltip(problem.path ?? "")
+          .child([problem.reason, problem.path].filter(Boolean).join(" · "))));
   }
 
   groupDump() {
@@ -1925,11 +2054,15 @@ export default class HerdrChat extends View {
         this.composer.menu = null;
         return;
       }
-      const list = w.skillsOnly ? this.commandList().filter((c) => c.source === "skill") : this.commandList();
+      // Mid-message `/name` is a skill unless a member pill leads the prompt: then
+      // the command belongs to that member's own host, builtins included, so
+      // `@codex #1 /comp` completes `/compact` (spec #34 story 34).
+      const skillsOnly = Boolean(w.skillsOnly) && !this.composer.delegationPill();
+      const list = skillsOnly ? this.commandList().filter((c) => c.source === "skill") : this.commandList();
       const items = slashItems(list, w.query);
       const same = prev?.kind === "slash" && prev.query === w.query && prev.start === w.start;
       const sel = same ? Math.min(prev.sel, Math.max(0, items.length - 1)) : 0;
-      this.composer.menu = items.length ? { kind: "slash", query: w.query, items, sel, start: w.start, skillsOnly: Boolean(w.skillsOnly) } : null;
+      this.composer.menu = items.length ? { kind: "slash", query: w.query, items, sel, start: w.start, skillsOnly } : null;
       return;
     }
     if (prev?.kind === w.kind && prev.query === w.query && prev.start === w.start) return;
@@ -2599,8 +2732,8 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_down" && m) this.composer.moveSel(1);
     else if (a === "herdrchat_enter" && m) return this.pickMenu(null, cx);
     else if (a === "herdrchat_tab" && m) return this.pickMenu(null, cx, { complete: true });
-    else if (a === "herdrchat_up") this.composer.recall(this.promptHistory(), -1);
-    else if (a === "herdrchat_down") this.composer.recall(this.promptHistory(), 1);
+    else if (a === "herdrchat_up") this.recallPrompt(-1, cx);
+    else if (a === "herdrchat_down") this.recallPrompt(1, cx);
     else if (a === "herdrchat_enter") this.send(cx);
     else if (a === "herdrchat_stop") { if (!this.groupMode) this.abort(cx); }
     else if (a === "herdrchat_escape") {
@@ -2883,12 +3016,16 @@ export default class HerdrChat extends View {
           this.lastPeek = opened;
           return;
         }
-        // A closed card keeps its saved conversation: Reopen brings the session
-        // back to open before Peek attaches to it.
-        if (state?.reopenable) this.flash("Reopening Delegated Session…", cx);
+        // A closed card is a snapshot, not a door: the person's Close stays
+        // closed until they press Reopen (spec #34 story 17). A click on the
+        // speaker header must never bring a session back by itself.
+        if (state?.reopenable) {
+          this.flash("This Delegated Session is closed · use Reopen to bring it back", cx);
+          return;
+        }
         // Relaunching a cold session takes a moment: say so before the wait.
-        else if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
-        const target = await this.delegation?.peek(sessionId, { reopenClosed: true });
+        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
+        const target = await this.delegation?.peek(sessionId);
         if (!target?.terminal) {
           this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
             : "That Delegated Session isn't running yet", cx);
@@ -2977,8 +3114,35 @@ export default class HerdrChat extends View {
   // with the context envelopes a member was sent stripped back to the person's
   // words (a member's Peek shows prompts the Group Chat dispatched).
   promptHistory() {
-    if (this.groupMode) return this.group?.sentPrompts() ?? [];
+    if (this.groupMode) {
+      return (this.group?.sentPrompts() ?? []).map((entry) => ({
+        text: entry.text,
+        memberId: entry.memberId,
+        label: entry.label,
+        // The member's pill comes back only while it can still take a prompt
+        // (open and not promoted); a closed or promoted one gets the @ menu.
+        target: this.group?.pill(entry.memberId) ?? null,
+      }));
+    }
     return this.store.sentPrompts().map(readableRunText);
+  }
+
+  // ↑/↓ in the Composer. A recalled Group Chat prompt keeps its member's pill
+  // when that member is still active; otherwise the words come back alone and
+  // the @ menu opens, so the prompt never falls through to nobody.
+  recallPrompt(dir, cx) {
+    if (!this.composer.recall(this.promptHistory(), dir)) return;
+    if (!this.groupMode) return;
+    const entry = this.composer.history?.entry ?? null;
+    if (!entry || entry.target) return;
+    // The `@` the person would type, caret right after it (editResendRun does
+    // the same): picking a member replaces it with that member's pill.
+    this.composer.set(`@${entry.text}`);
+    this.composer.cursor = 1;
+    this.composer.ta?.set_selected_range?.({ start: 1, end: 1 });
+    this.composer.history.text = this.composer.value;
+    this.updateMenu(cx);
+    this.flash(`@${entry.label ?? entry.memberId} can't take this prompt · @ a member to resend`, cx);
   }
 
   // Edit and resend: the message's instruction back in the composer, with its
@@ -4239,6 +4403,7 @@ export default class HerdrChat extends View {
     const activeFind = this.chatFind.open ? this.chatFind.matches[this.chatFind.at] ?? null : null;
     const timelineRows = activeFind ? space(projectFindRows(rows, this.children, activeFind)) : rows;
     const findBar = this.chatFind.open ? this.chatFindBar(t) : null;
+    const renameBar = this.groupMode && this.groupRename?.open ? this.groupRenameBar(t) : null;
     const empty = this.isEmpty();
     const banner = this.banner(t);
     const widgets = s.capabilities?.extensionUi === false ? [] : s.widgets;
@@ -4294,8 +4459,10 @@ export default class HerdrChat extends View {
       // Primary Chat's names its agent.
       const groupHead = this.groupMode
         ? v_flex().items_center().gap(6).pb(20)
-          .child(h_flex().gap(10).items_center().text_color(t.foreground)
-            .child(icon("bot", 26)).child(div().text_size(28).font_semibold().child("Group Chat")))
+          .child(h_flex().id("group-title").gap(10).items_center().text_color(t.foreground).rounded(8).px(6).py(2)
+            .cursor_pointer().hover((e) => e.bg(t.hover)).tooltip("Click to rename this Group Chat")
+            .on_click((_e, cx) => this.groupControl("rename", cx))
+            .child(icon("bot", 26)).child(div().text_size(28).font_semibold().child(this.groupTitleText())))
           .child(div().text_size(12.5).text_color(t.dim).child((groupEmptyStateText({ cwd: this.cwd, members: this.group?.members() ?? [] }) ?? "").replace(/^Group Chat · /, "")))
         : emptyState(this, t);
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
@@ -4306,6 +4473,7 @@ export default class HerdrChat extends View {
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
       let emptyRoot = root.child(emptyView).children(this.columnWidthHandles(t));
       if (findBar) emptyRoot = emptyRoot.child(findBar);
+      if (renameBar) emptyRoot = emptyRoot.child(renameBar);
       return this.hud(emptyRoot);
     }
     const projectionContext = activeFind ? { ...c, expanded: new Set([...this.expanded].filter((key) => !key.startsWith("kids:"))) } : c;
@@ -4348,6 +4516,7 @@ export default class HerdrChat extends View {
       .when(Boolean(jumpPill), (e) => e.child(h_flex().id("chat-jump-bar").w_full().pb(6).flex().justify_center().child(jumpPill)))
       .child(bottomFrame).children(this.columnWidthHandles(t));
     if (findBar) chatRoot = chatRoot.child(findBar);
+    if (renameBar) chatRoot = chatRoot.child(renameBar);
     return this.hud(chatRoot);
   }
 

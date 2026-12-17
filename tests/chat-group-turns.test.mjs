@@ -345,7 +345,9 @@ test("the composer's ↑ history is the Group Chat's own prompts, envelopes stri
   const [codex] = controller.active();
   await controller.dispatch({ target: memberTarget(codex), text: "first" });
   await controller.dispatch({ target: memberTarget(codex), text: "second\n\n[[herdr:group-context v=1 mode=full]]\nold turns\n[[/herdr:group-context]]" });
-  assert.deepEqual(controller.sentPrompts(), ["second", "first"]);
+  assert.deepEqual(controller.sentPrompts().map(({ text }) => text), ["second", "first"]);
+  assert.deepEqual(controller.sentPrompts().map(({ memberId, label }) => [memberId, label]),
+    [[codex.id, "codex #1"], [codex.id, "codex #1"]], "each recalled prompt names the member it was addressed to");
 });
 
 test("files come from a warm member's own workspace, else from the Group Chat's cwd", async () => {

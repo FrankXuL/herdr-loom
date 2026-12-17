@@ -449,7 +449,10 @@ export class Composer {
     return "HerdrChatComposer";
   }
 
-  // Up/Down through the prompts sent before (newest first).
+  // Up/Down through the prompts sent before (newest first). An entry is the
+  // prompt's text, or `{text, target, label}` when it names a route (a Group
+  // Chat's leading `@pill`): the route is restored only where the caller says it
+  // still applies.
   recall(list, dir) {
     if (!list.length) return false;
     if (!this.history) {
@@ -465,8 +468,15 @@ export class Composer {
     }
     if (i >= this.history.list.length) return false;
     this.history.i = i;
-    this.history.text = this.history.list[i];
-    this.set(this.history.text);
+    const entry = this.history.list[i];
+    const text = typeof entry === "string" ? entry : String(entry?.text ?? "");
+    const target = typeof entry === "string" ? null : entry?.target ?? null;
+    this.history.entry = typeof entry === "string" ? null : entry;
+    this.history.target = target;
+    const pill = target ? delegationToken(target)?.text : null;
+    this.set(pill ? `${pill} ${text}` : text, target ?? {});
+    // The value on screen is what ↑↓ walk against, pill included.
+    this.history.text = this.value;
     return true;
   }
 

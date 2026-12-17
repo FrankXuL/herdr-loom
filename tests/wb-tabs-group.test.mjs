@@ -7,8 +7,8 @@ import {
 } from "../mods/wb-tabs/groups.js";
 
 // What the chat runtime publishes on `quartz.chat.groups` (spec #34 2C), keyed by group id.
-const group = (groupId, { pane = `pane-${groupId}`, tab = "tab-1", space = "space-1", status = "idle", title = null, updatedAt = 1, blockedCount = 0, members = [] } = {}) => ({
-  groupId, title, tab, pane, space, cwd: "/work/repo", status, blockedCount, members, updatedAt,
+const group = (groupId, { pane = `pane-${groupId}`, tab = "tab-1", space = "space-1", status = "idle", title = null, titleLocked = false, updatedAt = 1, blockedCount = 0, members = [] } = {}) => ({
+  groupId, title, titleLocked, tab, pane, space, cwd: "/work/repo", status, blockedCount, members, updatedAt,
 });
 const panesOf = (...entries) => entries.map((entry) => ({ pane: entry.pane, tab: entry.tab, mod: "chat" }));
 
@@ -36,6 +36,17 @@ test("a group tab shows the store's title, clamped to what a tab strip can carry
   assert.equal(shown.length, 32);
   assert.ok(shown.endsWith("…"), "an over-long title is cut, never silently overflowing");
   assert.equal(groupTabTitle("Group Chat", group("g-1", { title: "x".repeat(32) })), "x".repeat(32), "32 fits as it is");
+});
+
+test("a manual rename is never overwritten by the auto title", () => {
+  const auto = group("g-1", { title: "fix the recall menu" });
+  assert.equal(groupTabTitle("Design", auto), "Design",
+    "a tab the person renamed by hand keeps that name over the title derived from the first instruction");
+
+  const locked = group("g-1", { title: "Design review", titleLocked: true });
+  assert.equal(groupTabTitle("Group Chat", locked), "Design review", "a locked rename is the person's own name");
+  assert.equal(groupTabTitle("An older name", locked), "Design review", "and it wins over a stale tab name");
+  assert.equal(groupTabTitle("tb4", locked), "Design review", "an automatic tab number never competes");
 });
 
 test("a group tab's status is its most urgent member's", () => {

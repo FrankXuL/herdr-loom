@@ -1935,7 +1935,11 @@ export default class HerdrChat extends View {
       if (token !== this.filesToken || this.composer.menu !== menu) return;
       const labelFor = (provider) => PROVIDER_NAMES[provider] ?? modelTab(provider);
       menu.group = this.groupMode;
-      menu.items = this.groupMode
+      // A leading `@` is the member menu; a mid-message `@` is still the
+      // workspace's `@file` completion (ADR-0005), so only `mentions` swaps in
+      // the member builder. `files` keeps the path items `pickMenu` inserts as
+      // real workspace paths.
+      menu.items = w.kind === "mentions" && this.groupMode
         ? groupMentionItems(targets, this.groupProviders ?? [], w.query, labelFor)
         : mentionItems(targets, files, w.query, this.providerId(), labelFor);
       menu.loading = false;

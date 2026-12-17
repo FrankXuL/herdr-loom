@@ -1,18 +1,20 @@
 // new-chat: the "New chat with…" launcher, and the commands that open chats.
 //
 // As an overlay (`mod.open:new-chat`, the "open" key: cmd-i): the installed providers from
-// Quartz's shared Registry, then Terminal. A new tab with the chat (mod chat, props {chat,
-// cwd, provider}), or a shell, for the focused terminal's folder (else the space's). Keys:
-// provider shortcut letters, the numbered rows, ↑↓ move, Enter opens the selected one (the last
-// choice, kept in <appHome>/data/herdr-chat/launcher.json), Esc closes. The dialog
-// fits its rows. Its commands: `new-chat.pick:<id>` (a row on screen), `new-chat.enter`.
+// Quartz's shared Registry, then Group Chat, then Terminal. A new tab with the chat (mod chat,
+// props {chat, cwd, provider}; a Group Chat is props {chat: g-…, mode: "group", cwd} and has no
+// Primary Agent), or a shell, for the focused terminal's folder (else the space's). Keys:
+// provider shortcut letters (g for Group Chat), the numbered rows, ↑↓ move, Enter opens the
+// selected one (the last choice, kept in <appHome>/data/herdr-chat/launcher.json), Esc closes.
+// The dialog fits its rows. Its commands: `new-chat.pick:<id>` (a row on screen), `new-chat.enter`.
 //
 // As the layout's empty floating block (props {role: "commands"},
 // install/layout.ts): always on screen at no size, so it takes the commands a
 // key or another mod runs while no launcher is open:
 // - `new-chat.open`: the launcher (as mod.open:new-chat; again: closes it);
 // - `new-chat.<provider id>`: that provider's chat, in a new tab (not in another machine's space
-//   or terminal: it says so); `new-chat.terminal`: a shell tab;
+//   or terminal: it says so); `new-chat.group`: a Group Chat (no Primary Agent); `new-chat.terminal`:
+//   a shell tab;
 // - `new-chat.continue:<terminal>`: chat-menu's Continue as chat (an agent's
 //   TUI handed over to a chat on its session, see continueAsChat);
 //   `new-chat.continue`: the same on the focused terminal (the "continue" key);
@@ -47,13 +49,20 @@ function hexId(n) {
 }
 
 const TERMINAL = { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true };
-const FALLBACK_CHOICES = [TERMINAL];
+// The Group Chat glyph (the tab strip, the sidebar and this row share it: mods can't import each other).
+const GROUP_ICON = "mods/wb-tabs/group.svg";
+// A Group Chat is a peer Chat with no Primary Agent: no provider, no installed agent to wait for.
+const GROUP = { id: "group", label: "Group Chat", icon: null, iconPath: GROUP_ICON, tint: true, letter: "g", isGroup: true };
+const FALLBACK_CHOICES = [GROUP, TERMINAL];
 const PREFS = () => `${appHome()}/data/herdr-chat/launcher.json`;
 const PROVIDERS_CACHE = "new-chat.providers";
 const PROVIDER_REGISTRY_CACHE = "quartz.providers.registry";
 
-const openChoice = (c) => (c.isTerminal ? openTerminal() : openChat(c.id));
-const failTitle = (c) => (c?.isTerminal ? "New terminal" : "New chat");
+// The glyph a row draws: a terminal or an agent's provider icon, or the Group Chat's own.
+const choiceIcon = (c) => c.iconPath ?? (c.isTerminal || !c.icon ? "mods/chat/icons/terminal.svg" : `mods/chat/icons/providers/${c.icon}.svg`);
+
+const openChoice = (c) => (c.isGroup ? openGroup() : c.isTerminal ? openTerminal() : openChat(c.id));
+const failTitle = (c) => (c?.isGroup ? "New Group Chat" : c?.isTerminal ? "New terminal" : "New chat");
 
 async function rememberLast(id) {
   await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
@@ -81,6 +90,23 @@ async function openChat(provider) {
   const chat = `c-${hexId(8)}`;
   run("tab.new", { name: provider, mod: "chat", props: { chat, provider, ...(cwd ? { cwd } : {}) } });
   await rememberLast(provider);
+}
+
+/**
+ * A Group Chat in a new tab, in the focused terminal's folder (else the space's). It is the same
+ * chat mod with `mode: "group"`: no Primary Agent host, members are `hc run --no-parent` hosts of
+ * its own. Ids are the Group Chat store's (`g-<8hex>`, mods/chat/groups.js newGroupId): the store
+ * keys `<stateDir>/groups/<groupId>.json` by it, so reopening this tab always lands on the file.
+ */
+async function openGroup() {
+  const f = focused();
+  const space = spaces().find((s) => s.id === f?.space);
+  const [what, machine] = f?.pane === null ? ["This terminal", machineOf(f.terminal)] : ["This space", space?.machine ?? null];
+  if (machine) throw new Error(`${what} is on ${machine}: chats run on this computer only.`);
+  const cwd = f?.cwd || space?.folder || null;
+  const chat = `g-${hexId(8)}`;
+  run("tab.new", { name: GROUP.label, mod: "chat", props: { chat, mode: "group", ...(cwd ? { cwd } : {}) } });
+  await rememberLast(GROUP.id);
 }
 
 // Each toast this mod posts, also as a JSON line in <appHome>/data/herdr-chat/debug/new-chat-toasts.jsonl while
@@ -154,7 +180,7 @@ async function launcherChoices() {
     knownAgents().catch(() => []),
   ]);
   setShared(PROVIDER_REGISTRY_CACHE, records);
-  return [...providerChoices(records, known), TERMINAL];
+  return [...providerChoices(records, known), GROUP, TERMINAL];
 }
 
 /**
@@ -334,11 +360,12 @@ class Commands {
         const choice = this.choices.find((x) => x.id === c && (x.isTerminal || x.installed !== false));
         try {
           if (c === "open") run("mod.open", { name: "new-chat" });
+          else if (c === GROUP.id) await openGroup();
           else if (choice) await openChoice(choice);
           else if (c === "continue" || c.startsWith("continue:")) await continueAsChat(c.slice(9), cx);
           else if (c === "update-check") await updates(true);
         } catch (e) {
-          toast({ title: c.startsWith("continue") ? "Continue as chat" : failTitle(choice), body: String(e?.message ?? e), level: "error" });
+          toast({ title: c.startsWith("continue") ? "Continue as chat" : failTitle(c === GROUP.id ? GROUP : choice), body: String(e?.message ?? e), level: "error" });
         }
       }
     });
@@ -436,13 +463,12 @@ export default class NewChat extends View {
     const choice = list[i];
     const overlay = props()?.overlay;
     cx.spawn(async () => {
+      const api = { panes, spaces, run, hexId, sleep: (ms) => cx.sleep(ms), rememberLast, win: WIN, exec, appHome, readTextFile, fs };
       try {
-        await splitNewChat(choice.id, this.splitOrigin, {
-          panes, spaces, run, hexId, sleep: (ms) => cx.sleep(ms), rememberLast,
-          win: WIN, exec, appHome, readTextFile, fs,
-        });
+        if (choice.isGroup) await splitNewGroup(this.splitOrigin, api);
+        else await splitNewChat(choice.id, this.splitOrigin, api);
       } catch (e) {
-        toast({ title: "Split chat right", body: String(e?.message ?? e), level: "error" });
+        toast({ title: choice.isGroup ? "Split Group Chat right" : "Split chat right", body: String(e?.message ?? e), level: "error" });
       }
       if (overlay) closeOverlay(overlay);
     });
@@ -469,7 +495,7 @@ export default class NewChat extends View {
     if (this.update) return this.update.render(this.handle);
     const t = theme();
     const mark = (c) => {
-      const path = c.isTerminal || !c.icon ? "mods/chat/icons/terminal.svg" : `mods/chat/icons/providers/${c.icon}.svg`;
+      const path = choiceIcon(c);
       return (c.tint ? svg(path).text_color(t.foreground) : image(path)).size(18).flex_none();
     };
     const badge = (text) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(text);

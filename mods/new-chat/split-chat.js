@@ -86,8 +86,8 @@ async function chatPaneCwd(origin, api) {
   }
 }
 
-/** Create a distinct Chat mod pane to the right of the captured source pane. */
-export async function splitNewChat(provider, origin, api) {
+/** The source pane and folder both split actions share, from the captured origin. */
+async function splitTarget(origin, api) {
   if (!origin?.pane || !origin.tab) {
     throw new Error("Focus a pane in a tab before choosing Split right.");
   }
@@ -109,19 +109,25 @@ export async function splitNewChat(provider, origin, api) {
 
   // A mod pane has no cwd in panes(); read Chat's own props by this exact pane
   // id, otherwise use the captured terminal cwd, live pane cwd, then space folder.
-  const cwd = chatCwd || origin.cwd || source.cwd || space?.folder || null;
-  const chat = `c-${api.hexId(8)}`;
+  return { source, cwd: chatCwd || origin.cwd || source.cwd || space?.folder || null };
+}
+
+// One Chat mod pane to the right of the captured source pane, its props made from the folder that
+// pane (or its space) is in. Focused once it appears, in the source's own tab.
+async function splitPane(origin, api, propsFor) {
+  const { source, cwd } = await splitTarget(origin, api);
+  const props = propsFor(cwd);
   api.run("pane.split", {
     direction: "right",
     pane: source.pane,
     mod: "chat",
-    props: { chat, provider, ...(cwd ? { cwd } : {}) },
+    props,
   });
 
   let created = null;
   for (let i = 0; i < 50 && !created; i++) {
     try {
-      const node = chatPaneNode(await readLayoutDoc(api), { space: origin.space, tab: source.tab, chat });
+      const node = chatPaneNode(await readLayoutDoc(api), { space: origin.space, tab: source.tab, chat: props.chat });
       created = node ? api.panes().find((p) => p.pane === node.id && p.tab === source.tab && p.mod === "chat") ?? null : null;
     } catch {}
     if (!created) await api.sleep(100);
@@ -129,6 +135,23 @@ export async function splitNewChat(provider, origin, api) {
   if (!created) throw new Error("The new chat pane did not appear beside the source pane.");
 
   api.run("pane.focus", { pane: created.pane });
+  return { chat: props.chat, pane: created.pane };
+}
+
+/** Create a distinct Chat mod pane to the right of the captured source pane. */
+export async function splitNewChat(provider, origin, api) {
+  const made = await splitPane(origin, api, (cwd) => ({ chat: `c-${api.hexId(8)}`, provider, ...(cwd ? { cwd } : {}) }));
   await api.rememberLast(provider);
-  return { chat, pane: created.pane };
+  return made;
+}
+
+/**
+ * The same for a Group Chat: one more peer Chat pane beside the source, `mode: "group"` and no
+ * provider (it has no Primary Agent). The id is the Group Chat store's (`g-<8hex>`,
+ * mods/chat/groups.js newGroupId), so the pane and `<stateDir>/groups/<id>.json` name the same group.
+ */
+export async function splitNewGroup(origin, api) {
+  const made = await splitPane(origin, api, (cwd) => ({ chat: `g-${api.hexId(8)}`, mode: "group", ...(cwd ? { cwd } : {}) }));
+  await api.rememberLast("group");
+  return made;
 }

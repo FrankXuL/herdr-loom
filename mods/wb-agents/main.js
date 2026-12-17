@@ -4,6 +4,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking } from "herdr";
 import { routeSubagentClick } from "./chat-routing.js";
+import { GROUP_ICON, agentOrder, groupMembers, groupParents, providerIconPath } from "./groups.js";
 import { contextFor, contextPercent, contextPresentation, contextTerminals, supportedProviderForTerminal } from "./context.js";
 
 function find(node, id) {
@@ -280,6 +281,14 @@ export default class Agents extends View {
     else this.peek(action.terminal);
   }
 
+  // A Group Chat's virtual parent row: focus the pane the group lives in, its tab first, so a row
+  // in the Priority view reaches a group whose tab is not the one on screen.
+  openGroup(parent) {
+    if (!parent?.pane) return;
+    if (parent.tab) run("tab.select", { id: parent.tab });
+    run("pane.focus", { pane: parent.pane });
+  }
+
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
   tree(all, addr, lead = []) {
     const kids = all.filter((k) => k.parent === addr && k.state === "live");
@@ -295,7 +304,11 @@ export default class Agents extends View {
   subRow(t, s, shown, compact, contextStore) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    const pic = icon(k.program, 14, t.foreground);
+    // A Group Member's program is the chat host: the row shows the agent it is, not its host.
+    const member = k.labels?.["herdr-chat.group"];
+    const provider = k.labels?.["herdr-chat.provider"];
+    const pic = icon(k.program, 14, t.foreground)
+      ?? (member && provider ? icon({ icon: providerIconPath(provider, shared("quartz.providers.registry")), tint: false }, 14, t.foreground) : null);
     const on = k.address === shown;
     const context = this.contextForTerminal(k, contextStore);
     const meter = this.contextMeter(t, context, `sub-context-${k.address}`, s.lines.length * 13 + (pic ? 22 : 0));
@@ -343,6 +356,7 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    const allPanes = panes();
     const terminalsByAddress = new Map(all.map((terminal) => [terminal.address, terminal]));
     const contextStore = shared("quartz.chat.context") ?? {};
     this.migratePins(all);
@@ -355,6 +369,9 @@ export default class Agents extends View {
     list = list.filter((a) => a.pinned || !nested.has(a.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+    // Every open Group Chat is a parent row of its own (spec #34 2D-3): not an agent, always shown
+    // while its pane lives, so a live group is never invisible, even with no member warm.
+    list = [...list, ...groupParents(shared("quartz.chat.groups"), allPanes, spaces())];
     const byPriority = sort.id === "priority";
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
@@ -364,9 +381,21 @@ export default class Agents extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    // The core numbers terminals: a group id means nothing there, so only agents are handed over —
+    // the sidebar's own numbering below still counts the groups.
+    setAgentOrder(agentOrder(list));
+
+    // A Group Chat's children are its live warm unpromoted members, not a terminal tree: each is
+    // one `provider #N` with its own status and context bar, and clicking it opens its Peek.
+    const groupKids = (a, i) => {
+      const members = collapsed ? [] : groupMembers(a.address, all).map((terminal) => ({ t: terminal, lines: [] }));
+      const head = groupRow(a, i, members);
+      if (collapsed || this.folded.has(a.address)) return [head];
+      return [head, ...members.map((s) => this.subRow(t, s, shown, byPriority, contextStore))];
+    };
 
     const withKids = (a, i) => {
+      if (a.group) return groupKids(a, i);
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
@@ -399,11 +428,66 @@ export default class Agents extends View {
         .when(!open, (el) => el.child(String(subs.length)));
     };
 
+    // A Group Chat's virtual parent row: the group glyph, its title, its aggregated urgency and the
+    // fold for its members. It is not an agent, so it has no Pin (v1), no turn duration and no tree.
+    const groupRow = (a, i, members) => {
+      const idle = a.status === "idle";
+      if (collapsed) {
+        return h_flex()
+          .id(`ag-${a.address}`)
+          .h(26)
+          .mx(6)
+          .px(2)
+          .rounded(9)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .when(a.pane === focused()?.pane, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => this.openGroup(a))
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
+          .child(div().flex_none().px(2).child(svg(GROUP_ICON).size(12).text_color(t.muted)))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+      }
+      const top = h_flex()
+        .w_full()
+        .h(30)
+        .flex_none()
+        .items_center()
+        .gap(9)
+        .child(div().id(`agent-fold-${a.address}`)
+          .when(members.length > 0, (el) => el.on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
+            cx.notify();
+          })).child(svg(GROUP_ICON).size(16).flex_none().text_color(t.muted)))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .child(div().min_w(0).max_w(200).truncate().text_color(idle ? t.muted : t.foreground).child(a.title))
+          // Under a space header the space goes without saying: only Priority names it.
+          .when(byPriority && Boolean(a.space_name), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${a.space_name}`))))
+        .when(members.length > 0, (el) => el.child(fold(a, members)))
+        .child(this.status(t, a, byPriority));
+      return v_flex()
+        .id(`ag-${a.address}`)
+        .mx(4)
+        .px(8)
+        .h(30)
+        .flex_none()
+        .rounded(10)
+        .items_center()
+        .gap(0)
+        .when(a.pane === focused()?.pane, (el) => el.bg(t.selected))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => this.openGroup(a))
+        .child(top);
+    };
+
     // A row reads "space \u00b7 detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const leads = leadPanes(allPanes);
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);

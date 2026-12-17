@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { captureSplitOrigin, splitNewChat } from "../mods/new-chat/split-chat.js";
+import { captureSplitOrigin, splitNewChat, splitNewGroup } from "../mods/new-chat/split-chat.js";
 
 function chatNode(id, chat, cwd, children = []) {
   return { id, content: { mod: "chat", props: { chat, cwd } }, children };
@@ -154,4 +154,38 @@ test("split reports if the created pane disappears before it can be found", asyn
   );
   assert.equal(polls, 50);
   assert.equal(calls[0][0], "pane.split");
+});
+
+test("a Group Chat splits beside the source pane as a peer Chat with no provider", async () => {
+  const panes = [{ pane: "source", tab: "tab-1", mod: "terminal", cwd: "/captured/source" }];
+  const sourceNode = { id: "source", content: { mod: "terminal" } };
+  const calls = [];
+  let doc = layoutDoc(sourceNode);
+  const made = await splitNewGroup({
+    pane: "source", tab: "tab-1", space: "space-1", cwd: "/captured/source",
+  }, {
+    panes: () => panes,
+    spaces: () => [{ id: "space-1", machine: null, folder: "/space/fallback", tabs: [{ id: "tab-1" }] }],
+    readLayoutDoc: async () => doc,
+    hexId: () => "9f3a1c2d",
+    run: (name, args) => {
+      calls.push([name, args]);
+      if (name === "pane.split") {
+        panes.push({ pane: "new-pane", tab: "tab-1", mod: "chat" });
+        doc = layoutDoc(sourceNode, [chatNode("new-pane", args.props.chat, args.props.cwd)]);
+      }
+    },
+    sleep: async () => {},
+    rememberLast: async (id) => calls.push(["remember", id]),
+  });
+
+  assert.deepEqual(made, { chat: "g-9f3a1c2d", pane: "new-pane" });
+  assert.deepEqual(calls, [
+    ["pane.split", {
+      direction: "right", pane: "source", mod: "chat",
+      props: { chat: "g-9f3a1c2d", mode: "group", cwd: "/captured/source" },
+    }],
+    ["pane.focus", { pane: "new-pane" }],
+    ["remember", "group"],
+  ], "a Group Chat pane carries no provider: it has no Primary Agent");
 });

@@ -1,0 +1,4118 @@
+<!-- THROWAWAY PROTOTYPE for Issue #31 (not production): Three structurally distinct UI variants (A: Editorial Stream, B: Paired Turn Cards, C: Flat Team Feed) of the unified multi-agent Chat timeline & inline approval UX, switchable via ?variant=A|B|C and the floating bottom switcher. -->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Herdr Loom Prototype · Multi-Agent Chat Timeline &amp; Inline Approvals (Issue #31)</title>
+<style>
+  /* ── Theme Tokens: exact quartz-light & quartz-dark palettes ── */
+  :root,
+  [data-theme="light"] {
+    --outer-frame: #eceff4;
+    --app-bg: #f8f9fb;
+    --fg: #1d1f24;
+    --surface: #ffffff;
+    --raised: #eef1f6;
+    --hover: rgba(29, 31, 36, 0.06);
+    --popover: rgba(252, 253, 255, 0.97);
+    --border: rgba(29, 31, 36, 0.11);
+    --line: rgba(29, 31, 36, 0.08);
+    --input: rgba(0, 0, 0, 0.18);
+    --muted: #4b505a;
+    --dim: #7a808b;
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.12);
+    --solid: #0a84ff;
+    --solid-fg: #ffffff;
+    --working: #0a84ff;
+    --blocked: #c98a12;
+    --blocked-soft: rgba(201, 138, 18, 0.10);
+    --blocked-border: rgba(201, 138, 18, 0.45);
+    --done: #1f9d55;
+    --done-soft: rgba(31, 157, 85, 0.12);
+    --error: #d7372f;
+    --error-soft: rgba(215, 55, 47, 0.10);
+    --error-border: rgba(215, 55, 47, 0.40);
+    --code-bg: #f2f4f8;
+    --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
+    --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.12);
+    --p-claude: #d97757;
+    --p-codex: #5e7bff;
+    --p-agy: #0e8a9b;
+    --p-pi: #8e44ad;
+    --p-myflicker: #18a999;
+    --switcher-bg: #181b22;
+    --switcher-fg: #f3f5f8;
+    --switcher-border: rgba(255, 255, 255, 0.14);
+  }
+
+  [data-theme="dark"] {
+    --outer-frame: #0d0f13;
+    --app-bg: #15171c;
+    --fg: #e8eaef;
+    --surface: rgba(255, 255, 255, 0.04);
+    --raised: rgba(255, 255, 255, 0.095);
+    --hover: rgba(255, 255, 255, 0.08);
+    --popover: rgba(32, 35, 44, 0.97);
+    --border: rgba(255, 255, 255, 0.13);
+    --line: rgba(255, 255, 255, 0.08);
+    --input: rgba(255, 255, 255, 0.22);
+    --muted: #b6bbc6;
+    --dim: #878d9a;
+    --accent: #64a8ff;
+    --accent-soft: rgba(100, 168, 255, 0.15);
+    --solid: #64a8ff;
+    --solid-fg: #0b0d12;
+    --working: #64a8ff;
+    --blocked: #ffcf5c;
+    --blocked-soft: rgba(255, 207, 92, 0.10);
+    --blocked-border: rgba(255, 207, 92, 0.48);
+    --done: #5ed492;
+    --done-soft: rgba(94, 212, 146, 0.14);
+    --error: #ff6b6b;
+    --error-soft: rgba(255, 107, 107, 0.11);
+    --error-border: rgba(255, 107, 107, 0.42);
+    --code-bg: rgba(0, 0, 0, 0.30);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.46);
+    --p-claude: #d97757;
+    --p-codex: #7a9dff;
+    --p-agy: #5ad1e6;
+    --p-pi: #c58bff;
+    --p-myflicker: #72e5d5;
+    --switcher-bg: #f4f6fa;
+    --switcher-fg: #12151c;
+    --switcher-border: rgba(15, 23, 42, 0.16);
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--outer-frame);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 22px;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  code, pre, .mono {
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  /* ── Top Prototype Control Strip (outside Herdr Loom pane) ── */
+  .proto-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  .proto-strip {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 14px;
+    background: var(--outer-frame);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 16px;
+    z-index: 30;
+  }
+
+  .proto-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: var(--fg);
+    margin-right: 4px;
+  }
+
+  .proto-badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .seg-btn {
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--muted);
+    transition: background 120ms ease, color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .seg-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .seg-btn.active {
+    background: var(--solid);
+    color: var(--solid-fg);
+    font-weight: 600;
+  }
+
+  .strip-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .strip-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .strip-btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .strip-spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  /* ── Workspace Area: Simulated Herdr Loom Pane + Optional State Inspector ── */
+  .workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .pane-stage {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px 14px 66px;
+    overflow: hidden;
+    background: var(--outer-frame);
+  }
+
+  .loom-pane {
+    width: 100%;
+    max-width: var(--col-max, 800px);
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--app-bg);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+    position: relative;
+    transition: max-width 180ms ease;
+  }
+
+  .loom-pane.is-narrow {
+    --pad-x: 12px;
+  }
+
+  .loom-pane:not(.is-narrow) {
+    --pad-x: 24px;
+  }
+
+  /* Simulated Pane Header */
+  .pane-header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px var(--pad-x);
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+    min-height: 44px;
+  }
+
+  .pane-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .pane-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mode-pill {
+    flex: none;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .pane-meta-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    font-size: 11.5px;
+    color: var(--dim);
+  }
+
+  /* ── Variant B Top Filter Ribbon & Variant C Top-Right Attention Pill ── */
+  .sticky-ribbon {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px var(--pad-x);
+    border-bottom: 1px solid var(--line);
+    background: var(--app-bg);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sticky-ribbon::-webkit-scrollbar {
+    display: none;
+  }
+
+  .filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .filter-chip:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .filter-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex: none;
+  }
+
+  .dot-working { background: var(--working); animation: pulse 1.3s ease-in-out infinite; }
+  .dot-blocked { background: var(--blocked); animation: pulse 1.1s ease-in-out infinite; }
+  .dot-done { background: var(--done); }
+  .dot-idle { background: var(--dim); }
+  .dot-error { background: var(--error); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 0.45; }
+    50% { opacity: 1; }
+  }
+
+  /* Timeline Scroller */
+  .timeline-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .timeline-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px var(--pad-x) 24px;
+    scroll-behavior: smooth;
+  }
+
+  .timeline-scroll::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  .timeline-scroll::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 999px;
+  }
+
+  .spotlight-banner {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px var(--pad-x);
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--accent);
+  }
+
+  .attention-anchor {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+    z-index: 15;
+  }
+
+  .attention-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--popover);
+    border: 1px solid var(--blocked-border);
+    box-shadow: var(--shadow-sm);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--blocked);
+  }
+
+  .attention-pill:hover {
+    background: var(--raised);
+  }
+
+  .attention-popover {
+    position: absolute;
+    top: 34px;
+    right: 0;
+    width: 280px;
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-md);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    z-index: 25;
+  }
+
+  .attention-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .attention-item:hover {
+    background: var(--hover);
+  }
+
+  /* ── Shared Turn & Element Atoms ── */
+  .turn-block {
+    margin-top: 28px;
+    scroll-margin-top: 16px;
+    transition: opacity 160ms ease, box-shadow 220ms ease;
+  }
+
+  .turn-block:first-child {
+    margin-top: 4px;
+  }
+
+  .turn-block.dimmed {
+    opacity: 0.34;
+  }
+
+  .turn-block.flash-jump {
+    box-shadow: 0 0 0 2px var(--accent);
+    border-radius: 12px;
+  }
+
+  .provider-icon {
+    width: 15px;
+    height: 15px;
+    flex: none;
+    display: inline-block;
+    vertical-align: middle;
+    border-radius: 3px;
+  }
+
+  .provider-icon-sm {
+    width: 13px;
+    height: 13px;
+  }
+
+  .provider-icon-lg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .user-bubble-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .user-bubble {
+    max-width: 85%;
+    padding: 10px 16px;
+    border-radius: 16px;
+    background: var(--raised);
+    color: var(--fg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 14px;
+    line-height: 22px;
+  }
+
+  .is-narrow .user-bubble {
+    max-width: 92%;
+  }
+
+  .bubble-tags {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .target-pill-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .source-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    color: var(--dim);
+    background: var(--hover);
+  }
+
+  .prompt-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .hover-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    opacity: 0.72;
+    transition: opacity 120ms ease;
+    flex: none;
+  }
+
+  .turn-block:hover .hover-actions,
+  .hover-actions:focus-within {
+    opacity: 1;
+  }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .icon-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .icon-btn.accent {
+    color: var(--accent);
+  }
+
+  .icon-btn.danger {
+    color: var(--error);
+  }
+
+  /* Quote Chips */
+  .quote-chip-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 2px;
+  }
+
+  .quote-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .quote-chip:hover {
+    filter: brightness(1.06);
+  }
+
+  .quote-preview-box {
+    padding: 6px 10px;
+    border-left: 2px solid var(--accent);
+    background: var(--surface);
+    border-radius: 0 6px 6px 0;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--muted);
+    white-space: pre-wrap;
+  }
+
+  /* Speaker Headers & Status Badges */
+  .speaker-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-height: 26px;
+    margin-bottom: 6px;
+  }
+
+  .speaker-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+    padding: 2px 6px 2px 2px;
+    border-radius: 6px;
+  }
+
+  .speaker-btn:hover {
+    background: var(--hover);
+  }
+
+  .role-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--dim);
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--hover);
+  }
+
+  .state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .state-working { background: var(--accent-soft); color: var(--working); }
+  .state-blocked { background: var(--blocked-soft); color: var(--blocked); }
+  .state-done { background: var(--done-soft); color: var(--done); }
+  .state-error { background: var(--error-soft); color: var(--error); }
+  .state-muted { background: var(--hover); color: var(--dim); }
+
+  .head-spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  .session-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+  }
+
+  .mini-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--muted);
+    background: transparent;
+  }
+
+  .mini-btn:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .mini-btn.accent {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .mini-btn.danger {
+    color: var(--error);
+    font-weight: 500;
+  }
+
+  .mini-popover {
+    position: absolute;
+    top: 26px;
+    right: 0;
+    min-width: 152px;
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    box-shadow: var(--shadow-md);
+    padding: 4px;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .mini-popover-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--fg);
+    text-align: left;
+  }
+
+  .mini-popover-item:hover {
+    background: var(--hover);
+  }
+
+  .mini-popover-item.danger {
+    color: var(--error);
+  }
+
+  /* Folded Work Group */
+  .work-group {
+    margin: 4px 0 8px;
+  }
+
+  .work-group-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 8px 0 4px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .work-group-head:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .phase-tile {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+  }
+
+  .work-group-body {
+    margin: 4px 0 4px 9px;
+    padding-left: 14px;
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* Markdown Reply & Long Reply Clamping */
+  .md-wrap {
+    position: relative;
+  }
+
+  .md-wrap.clamped {
+    overflow: hidden;
+  }
+
+  .md-fade {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 54px;
+    background: linear-gradient(to bottom, transparent, var(--app-bg) 88%);
+    pointer-events: none;
+  }
+
+  .card-surface .md-fade {
+    background: linear-gradient(to bottom, transparent, var(--surface) 88%);
+  }
+
+  .expand-row {
+    margin-top: 6px;
+  }
+
+  .expand-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11.5px;
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .expand-pill:hover {
+    background: var(--hover);
+  }
+
+  .md-body {
+    font-size: 14px;
+    line-height: 22px;
+    color: var(--fg);
+  }
+
+  .md-body h3, .md-body h4 {
+    margin: 14px 0 6px;
+    font-size: 14.5px;
+    line-height: 21px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .md-body h3:first-child, .md-body h4:first-child {
+    margin-top: 2px;
+  }
+
+  .md-body p {
+    margin: 0 0 10px;
+  }
+
+  .md-body p:last-child {
+    margin-bottom: 0;
+  }
+
+  .md-body ul {
+    margin: 6px 0 10px;
+    padding-left: 20px;
+  }
+
+  .md-body li {
+    margin: 3px 0;
+  }
+
+  .md-body code:not(pre code) {
+    font-size: 12.5px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--raised);
+  }
+
+  .md-body pre {
+    margin: 10px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    font-size: 12px;
+    line-height: 18px;
+    overflow-x: auto;
+  }
+
+  .md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 12.5px;
+  }
+
+  .md-body th, .md-body td {
+    text-align: left;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .md-body th {
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  /* Live Activity Pulse + Orthogonal Streaming Body */
+  .activity-pulse {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    border: 1.8px solid var(--border);
+    border-top-color: var(--working);
+    animation: spin 0.8s linear infinite;
+    flex: none;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .streaming-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 14px;
+    background: var(--accent);
+    vertical-align: -2px;
+    margin-left: 3px;
+    border-radius: 1px;
+    animation: pulse 0.9s ease-in-out infinite;
+  }
+
+  /* Inline Permission Card & Answer in Peek Bar */
+  .approval-card {
+    margin: 8px 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--blocked-border);
+    background: var(--blocked-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .approval-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--blocked);
+  }
+
+  .approval-cmd {
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--fg);
+    overflow-x: auto;
+    white-space: pre-wrap;
+  }
+
+  .approval-diff {
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    line-height: 17px;
+  }
+
+  .diff-add { color: var(--done); }
+  .diff-del { color: var(--error); }
+
+  .approval-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .btn-choice {
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--input);
+    background: var(--raised);
+    color: var(--fg);
+  }
+
+  .btn-choice:hover { opacity: 0.88; }
+
+  .btn-choice.allow {
+    background: var(--solid);
+    border-color: var(--solid);
+    color: var(--solid-fg);
+  }
+
+  .btn-choice.deny {
+    background: var(--error-soft);
+    border-color: var(--error-border);
+    color: var(--error);
+  }
+
+  .waiting-bar {
+    margin: 8px 0;
+    padding: 8px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--blocked-border);
+    background: var(--blocked-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .waiting-text {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--fg);
+  }
+
+  .btn-peek-answer {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--blocked-border);
+    background: var(--surface);
+    color: var(--fg);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .btn-peek-answer:hover {
+    background: var(--hover);
+  }
+
+  .error-box {
+    margin: 6px 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--error-border);
+    background: var(--error-soft);
+    font-size: 12.5px;
+    color: var(--error);
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+
+  .stub-note {
+    font-size: 12px;
+    color: var(--dim);
+    padding: 2px 0;
+  }
+
+  /* Bottom Utility Slot */
+  .turn-slot {
+    margin-top: 6px;
+    min-height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  /* ── Variant-Specific Structural Styles ── */
+
+  /* Variant A: Editorial Stream */
+  .va-reply {
+    margin-top: 12px;
+  }
+
+  .va-member-rail {
+    padding-left: 14px;
+    border-left: 2px solid var(--rail-color, var(--border));
+  }
+
+  /* Variant B: Paired Turn Cards */
+  .vb-card {
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    overflow: hidden;
+  }
+
+  .vb-card.is-blocked {
+    border-color: var(--blocked-border);
+  }
+
+  .vb-card.is-error {
+    border-color: var(--error-border);
+  }
+
+  .vb-prompt-strip {
+    padding: 10px 14px;
+    background: var(--raised);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .vb-prompt-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .vb-reply-body {
+    padding: 12px 14px 10px;
+  }
+
+  /* Variant B Pinned Multi-Approval Triage Dock */
+  .triage-dock {
+    flex: none;
+    margin: 0 var(--pad-x) 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--blocked-border);
+    background: var(--blocked-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .triage-dock-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--blocked);
+  }
+
+  .triage-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-size: 12px;
+  }
+
+  .triage-summary {
+    flex: 1;
+    min-width: 140px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--muted);
+  }
+
+  /* Variant C: Flat Team Feed */
+  .vc-row {
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+  }
+
+  .vc-gutter {
+    width: 24px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .vc-avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--raised);
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--muted);
+    flex: none;
+  }
+
+  .vc-avatar.clickable:hover {
+    border-color: var(--accent);
+  }
+
+  .vc-connector {
+    width: 1.5px;
+    flex: 1;
+    min-height: 10px;
+    margin: 4px 0;
+    background: var(--border);
+  }
+
+  .vc-col {
+    flex: 1;
+    min-width: 0;
+    padding-bottom: 4px;
+  }
+
+  .vc-user-box {
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--raised);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-bottom: 12px;
+  }
+
+  .vc-user-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* Variant A Floating Off-Screen Jump Pill */
+  .va-jump-bar {
+    flex: none;
+    display: flex;
+    justify-content: center;
+    padding: 0 var(--pad-x) 6px;
+  }
+
+  .va-jump-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--popover);
+    border: 1px solid var(--blocked-border);
+    color: var(--blocked);
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .va-jump-pill:hover {
+    background: var(--raised);
+  }
+
+  /* ── Composer Area ── */
+  .composer-area {
+    flex: none;
+    padding: 0 var(--pad-x) 10px;
+    position: relative;
+  }
+
+  .composer-menu {
+    position: absolute;
+    left: var(--pad-x);
+    right: var(--pad-x);
+    bottom: calc(100% + 6px);
+    max-height: 290px;
+    overflow-y: auto;
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow-md);
+    padding: 6px;
+    z-index: 40;
+  }
+
+  .menu-section-title {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .menu-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    text-align: left;
+  }
+
+  .menu-item:hover, .menu-item.selected {
+    background: var(--hover);
+  }
+
+  .menu-item-meta {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .composer-box {
+    border-radius: 14px;
+    border: 1px solid var(--input);
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .composer-box:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .composer-input-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 11px 14px 4px;
+  }
+
+  .composer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    flex: none;
+    margin-top: 1px;
+  }
+
+  .composer-pill-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    font-size: 11px;
+  }
+
+  .composer-pill-x:hover {
+    background: var(--hover);
+  }
+
+  .composer-textarea {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    resize: none;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 14px;
+    line-height: 22px;
+    min-height: 26px;
+    max-height: 110px;
+  }
+
+  .composer-textarea::placeholder {
+    color: var(--dim);
+  }
+
+  .composer-quotes {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 12px 2px;
+  }
+
+  .composer-quote-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
+    color: var(--accent);
+    font-size: 11.5px;
+  }
+
+  .composer-footer {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 40px;
+    padding: 4px 8px 6px 10px;
+  }
+
+  .footer-scroll {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    position: relative;
+  }
+
+  .footer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .footer-chip:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .footer-chip.active {
+    background: var(--hover);
+    color: var(--fg);
+    font-weight: 600;
+  }
+
+  .send-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--solid);
+    color: var(--solid-fg);
+    font-weight: 700;
+    font-size: 14px;
+  }
+
+  .send-btn.muted {
+    background: var(--raised);
+    color: var(--dim);
+  }
+
+  .composer-subhint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 4px 0;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  /* Members Popover */
+  .members-popover {
+    position: absolute;
+    left: var(--pad-x);
+    bottom: 58px;
+    width: min(370px, calc(100% - 2 * var(--pad-x)));
+    max-height: 340px;
+    overflow-y: auto;
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow-md);
+    padding: 8px;
+    z-index: 45;
+  }
+
+  .members-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 7px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+
+  .members-row:hover {
+    background: var(--hover);
+  }
+
+  /* ── Modals & Toasts (Peek Overlay, State Inspector, Floating Switcher) ── */
+  .peek-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 800;
+  }
+
+  .peek-modal {
+    width: min(640px, 100%);
+    max-height: 84vh;
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .peek-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .peek-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 13px;
+  }
+
+  .peek-controls {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .peek-log {
+    padding: 9px 11px;
+    border-radius: 9px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    line-height: 17px;
+    color: var(--muted);
+  }
+
+  .peek-form {
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--blocked-border);
+    background: var(--blocked-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .peek-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .peek-input {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--input);
+    background: var(--surface);
+    color: var(--fg);
+    font: inherit;
+    font-size: 12.5px;
+  }
+
+  .flash-toast {
+    position: fixed;
+    top: 54px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--switcher-bg);
+    color: var(--switcher-fg);
+    border: 1px solid var(--switcher-border);
+    box-shadow: var(--shadow-md);
+    font-size: 12px;
+    font-weight: 500;
+    z-index: 950;
+    pointer-events: none;
+  }
+
+  /* State Inspector Panel */
+  .inspector-panel {
+    width: 320px;
+    flex: none;
+    border-left: 1px solid var(--border);
+    background: var(--surface);
+    overflow-y: auto;
+    padding: 12px 14px 72px;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  @media (max-width: 900px) {
+    .inspector-panel {
+      position: fixed;
+      right: 0;
+      top: 48px;
+      bottom: 0;
+      z-index: 600;
+      box-shadow: var(--shadow-md);
+    }
+  }
+
+  .insp-section {
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .insp-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--dim);
+    margin-bottom: 6px;
+  }
+
+  .insp-kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 2px 0;
+  }
+
+  .insp-k { color: var(--dim); }
+  .insp-v { color: var(--fg); font-weight: 500; text-align: right; }
+
+  /* Floating Bottom-Center Switcher Bar */
+  .floating-switcher {
+    position: fixed;
+    left: 50%;
+    bottom: 12px;
+    transform: translateX(-50%);
+    z-index: 900;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 999px;
+    background: var(--switcher-bg);
+    color: var(--switcher-fg);
+    border: 1px solid var(--switcher-border);
+    box-shadow: var(--shadow-md);
+    font-size: 12px;
+    max-width: calc(100vw - 24px);
+  }
+
+  .sw-tag {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(127, 127, 127, 0.25);
+  }
+
+  .sw-arrow {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+  }
+
+  .sw-arrow:hover {
+    background: rgba(127, 127, 127, 0.22);
+  }
+
+  .sw-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .sw-pill {
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    opacity: 0.72;
+  }
+
+  .sw-pill:hover { opacity: 1; }
+  .sw-pill.active {
+    background: var(--accent);
+    color: #fff;
+    opacity: 1;
+  }
+
+  .sw-label {
+    font-weight: 600;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="proto-shell" id="app"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const VARIANT_META = {
+    A: { key: "A", name: "Editorial Stream", zh: "极简无框流式 + 左侧细轨" },
+    B: { key: "B", name: "Paired Turn Cards", zh: "成对轮次容器 + 顶部筛选与审批托盘" },
+    C: { key: "C", name: "Flat Team Feed", zh: "左对齐全流头像 + 点选聚光灯" },
+  };
+  const VARIANT_ORDER = ["A", "B", "C"];
+
+  // Raw SVG sources verbatim from mods/chat/icons/providers/*.svg
+  // Multi-element / ID-bearing SVGs are isolated via data:image/svg+xml <img> tags
+  // so repeated provider icons on the page never collide on internal SVG <defs> IDs.
+  const PROVIDER_SVG_RAW = {
+    claude: '<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Claude Code</title><path clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z" fill="#D97757" fill-rule="evenodd"></path></svg>',
+    codex: '<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Codex</title><path d="M19.503 0H4.496A4.496 4.496 0 000 4.496v15.007A4.496 4.496 0 004.496 24h15.007A4.496 4.496 0 0024 19.503V4.496A4.496 4.496 0 0019.503 0z" fill="#fff"></path><path d="M9.064 3.344a4.578 4.578 0 012.285-.312c1 .115 1.891.54 2.673 1.275.01.01.024.017.037.021a.09.09 0 00.043 0 4.55 4.55 0 013.046.275l.047.022.116.057a4.581 4.581 0 012.188 2.399c.209.51.313 1.041.315 1.595a4.24 4.24 0 01-.134 1.223.123.123 0 00.03.115c.594.607.988 1.33 1.183 2.17.289 1.425-.007 2.71-.887 3.854l-.136.166a4.548 4.548 0 01-2.201 1.388.123.123 0 00-.081.076c-.191.551-.383 1.023-.74 1.494-.9 1.187-2.222 1.846-3.711 1.838-1.187-.006-2.239-.44-3.157-1.302a.107.107 0 00-.105-.024c-.388.125-.78.143-1.204.138a4.441 4.441 0 01-1.945-.466 4.544 4.544 0 01-1.61-1.335c-.152-.202-.303-.392-.414-.617a5.81 5.81 0 01-.37-.961 4.582 4.582 0 01-.014-2.298.124.124 0 00.006-.056.085.085 0 00-.027-.048 4.467 4.467 0 01-1.034-1.651 3.896 3.896 0 01-.251-1.192 5.189 5.189 0 01.141-1.6c.337-1.112.982-1.985 1.933-2.618.212-.141.413-.251.601-.33.215-.089.43-.164.646-.227a.098.098 0 00.065-.066 4.51 4.51 0 01.829-1.615 4.535 4.535 0 011.837-1.388zm3.482 10.565a.637.637 0 000 1.272h3.636a.637.637 0 100-1.272h-3.636zM8.462 9.23a.637.637 0 00-1.106.631l1.272 2.224-1.266 2.136a.636.636 0 101.095.649l1.454-2.455a.636.636 0 00.005-.64L8.462 9.23z" fill="url(#lobe-icons-codex-_R_0_)"></path><defs><linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-codex-_R_0_" x1="12" x2="12" y1="3" y2="21"><stop stop-color="#B1A7FF"></stop><stop offset=".5" stop-color="#7A9DFF"></stop><stop offset="1" stop-color="#3941FF"></stop></linearGradient></defs></svg>',
+    agy: '<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Antigravity</title><mask height="23" id="lobe-icons-antigravity-0-_R_0_" maskUnits="userSpaceOnUse" width="24" x="0" y="1"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff"></path></mask><g mask="url(#lobe-icons-antigravity-0-_R_0_)"><g filter="url(#lobe-icons-antigravity-1-_R_0_)"><path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432"></path></g><g filter="url(#lobe-icons-antigravity-2-_R_0_)"><path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D"></path></g><g filter="url(#lobe-icons-antigravity-3-_R_0_)"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C"></path></g><g filter="url(#lobe-icons-antigravity-4-_R_0_)"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C"></path></g><g filter="url(#lobe-icons-antigravity-5-_R_0_)"><path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C"></path></g><g filter="url(#lobe-icons-antigravity-6-_R_0_)"><path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF"></path></g><g filter="url(#lobe-icons-antigravity-7-_R_0_)"><path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04"></path></g><g filter="url(#lobe-icons-antigravity-8-_R_0_)"><path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF"></path></g><g filter="url(#lobe-icons-antigravity-9-_R_0_)"><path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF"></path></g><g filter="url(#lobe-icons-antigravity-10-_R_0_)"><path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D"></path></g><g filter="url(#lobe-icons-antigravity-11-_R_0_)"><path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48"></path></g></g><defs><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id="lobe-icons-antigravity-1-_R_0_" width="19.838" x="-3.288" y="-11.917"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="1.117"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id="lobe-icons-antigravity-2-_R_0_" width="38.9" x="4.251" y="-13.493"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="5.4"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="lobe-icons-antigravity-3-_R_0_" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="lobe-icons-antigravity-4-_R_0_" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id="lobe-icons-antigravity-5-_R_0_" width="36.632" x="-19.099" y="-10.278"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id="lobe-icons-antigravity-6-_R_0_" width="33.533" x=".981" y="8.758"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.363"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id="lobe-icons-antigravity-7-_R_0_" width="35.978" x="-6.143" y="-21.659"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.954"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id="lobe-icons-antigravity-8-_R_0_" width="45.114" x="-11.96" y="-.46"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.531"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id="lobe-icons-antigravity-9-_R_0_" width="25.094" x="10.485" y=".58"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.159"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id="lobe-icons-antigravity-10-_R_0_" width="33.508" x="5.833" y="-12.467"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="2.669"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id="lobe-icons-antigravity-11-_R_0_" width="22.194" x="-8.355" y="-8.876"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.303"></feGaussianBlur></filter></defs></svg>',
+    myflicker: '<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>MyFlicker</title><path d="M12 20C7.6 20 4 16.4 4 12c0-2.2.9-4.3 2.5-5.8.2-.2.5-.1.6.1.4.6.8 1.3 1 2 .3 1 .3 2-.3 2.9-.6 1.1-1.7 1.5-2.8 1.5 0 2.8 2.5 5.3 6 5.3 1.5 0 2.8-.5 3.8-1.3 1 .9 2.3 1.3 3.8 1.3 3.5 0 6-2.5 6-5.3-1.1 0-2.2-.4-2.8-1.5-.6-.9-.6-1.9-.3-2.9.2-.7.6-1.4 1-2 .1-.2.4-.3.6-.1C19.1 7.7 20 9.8 20 12c0 4.4-3.6 8-8 8Z" fill="#72E5D5"/><path d="M12 1c1.5 0 2.8 1.2 2.8 2.8v1.5c0 .8-.3 1.5-.8 2-.5.6-1.2 1-2 1s-1.5-.4-2-1c-.5-.5-.8-1.2-.8-2V3.8C9.2 2.2 10.5 1 12 1Z" fill="#FFC857"/></svg>',
+  };
+
+  const PROVIDER_DATA_URI = Object.fromEntries(
+    Object.entries(PROVIDER_SVG_RAW).map(([k, svg]) => [k, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`])
+  );
+
+  const PROVIDERS = [
+    { id: "claude", label: "Claude Code", colorVar: "var(--p-claude)" },
+    { id: "codex", label: "Codex", colorVar: "var(--p-codex)" },
+    { id: "agy", label: "Antigravity", colorVar: "var(--p-agy)" },
+    { id: "pi", label: "Pi", colorVar: "var(--p-pi)" },
+    { id: "myflicker", label: "MyFlicker", colorVar: "var(--p-myflicker)" },
+  ];
+
+  const LONG_CODEX_REPLY = `### 统一多 Agent 时间线渲染边界梳理
+
+已完成对 \`mods/chat/rows.js\` 与 \`mods/chat/cards.js\` 的结构核对。从折叠首轮锚点卡片迁移为**按轮次展开的成对自然聊天条目**后，需要注意以下渲染契约：
+
+- **派发位锚定**：每条 \`Delegation Run\` 与 \`Member Turn\` 严格停留在派发时刻插入的位置，不因晚完成而跳至时间线底端。
+- **单行活动脉冲与流式正文正交拆分**：运行中保留工具脉冲（含经过秒数），一旦收到正文 delta 立即在下方就地流式渲染 Markdown。
+- **\`stopped\` 终态清理**：用户终止后主时间线仅展示轻量 \`Stopped\` 标注，不保留半截流式文本，重启冷加载保持同口径。
+- **无状态兼容**：\`SIDECAR_VERSION = 1\` 保持不变，直接按每条 run 已记录的 \`anchorItemId\` 顺序展开。
+
+\`\`\`js
+// mods/chat/rows.js (示意)
+export function expandTurns(runs) {
+  return runs.map((run) => ({
+    id: run.id,
+    kind: "turn",
+    anchorItemId: run.anchorItemId ?? null,
+    steered: Boolean(run.steered),
+    external: Boolean(run.external),
+  }));
+}
+\`\`\`
+
+### 关键边界核查清单
+
+| 检查项 | Primary Chat | Group Chat | 说明 |
+| --- | --- | --- | --- |
+| Quote Chip | 支持（双向显式） | 禁用 | 群聊靠共享正文增量同步 |
+| 会话级控制归属 | 仅挂最新轮次 | 最新轮次 + Footer Popover | 避免历史多轮重复堆叠按钮 |
+| Promote 行为 | 彻底脱钩 | 彻底脱钩 | 移除 \`attachPromoted\` 只读回流 |
+| 冷态 Reopen | 恢复为冷态 open | 恢复为冷态 open | 不强制拉起宿主弹 Peek |
+
+1. 活跃温态优先复用 \`blocks()\`（带代码块复制与高亮）。
+2. 重启冷恢复无高亮 token span，走分段 \`markdown()\` 排版。
+3. 顶部或底部元信息槽展示轻量 \`model · 耗时\`，token 拆分留在 Peek 与 \`wb-agents\`。`;
+
+  function buildPrimaryFixture() {
+    return {
+      title: "herdr-quartz · 多 Agent 时间线方案讨论",
+      branch: "main",
+      primaryProvider: "claude",
+      primaryName: "Claude Code",
+      primaryModel: "Opus 4.6",
+      primaryThinking: "High",
+      primaryPermission: "Accept edits",
+      autoRemaining: 8,
+      autoMax: 10,
+      autoEnabled: true,
+      contextPct: 34,
+      sessions: {
+        "codex-1": { id: "codex-1", provider: "codex", label: "codex #1", status: "open", promoted: false, warm: true, model: "gpt-5.4", ctxPct: 28, mru: 5, blockedReason: "permission", sessionFile: "codex-s1.jsonl" },
+        "agy-1": { id: "agy-1", provider: "agy", label: "agy #1", status: "open", promoted: false, warm: true, model: "gemini-3-pro", ctxPct: 19, mru: 4, blockedReason: null, sessionFile: "agy-s1.jsonl" },
+        "claude-1": { id: "claude-1", provider: "claude", label: "claude #1", status: "open", promoted: false, warm: true, model: "claude-sonnet-4", ctxPct: 41, mru: 3, blockedReason: "questions", sessionFile: "claude-s1.jsonl" },
+        "pi-1": { id: "pi-1", provider: "pi", label: "pi #1", status: "closed", promoted: false, warm: false, model: "pi-default", ctxPct: 12, mru: 2, blockedReason: null, sessionFile: "pi-s1.jsonl" },
+        "myflicker-1": { id: "myflicker-1", provider: "myflicker", label: "myflicker #1", status: "open", promoted: true, warm: true, model: "flicker-2", ctxPct: 22, mru: 1, blockedReason: null, sessionFile: "mf-s1.jsonl" },
+      },
+      turns: [
+        {
+          id: "p-turn-1",
+          kind: "primary",
+          speakerKey: "primary",
+          label: "Claude Code",
+          roleLabel: "Primary Agent",
+          provider: "claude",
+          tsLabel: "15:10",
+          prompt: "先帮我看一下 `mods/chat/rows.js`、`cards.js` 和 `sidecar.js` 现在的折叠结构，然后我们拆成几条 Delegation Run 分头评估。",
+          quotes: [],
+          fromPeek: false,
+          status: "completed",
+          workGroup: {
+            summary: "Read 3 files · 2.4s",
+            items: [
+              "Read mods/chat/rows.js (364 lines)",
+              "Read mods/chat/cards.js (961 lines)",
+              "Read mods/chat/sidecar.js (218 lines)",
+            ],
+          },
+          reply: "已核对三份核心文件。当前 `rows.js` 的 `sessionRuns()` 会把同一 `Delegated Session` 的多次 `Delegation Run` 折叠进首轮锚点卡片；`sidecar.js` 已持久化每条 run 的 `anchorItemId` 与 `ts`，因此展开为按派发位锚定的成对聊天轮次时无需迁移旧 sidecar。",
+          model: "Opus 4.6",
+          duration: "4.2s",
+          tokens: "840 tok",
+          cost: "$0.03",
+        },
+        {
+          id: "p-turn-2",
+          kind: "delegation",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:14",
+          prompt: "请基于我引用的分析，从状态兼容和 Markdown 长回复渲染边界给出完整评估清单。\n要求：覆盖 warm `blocks()` 与冷态恢复差异，并确认 `SIDECAR_VERSION = 1` 零迁移。",
+          quotes: [
+            { id: "q-p1", source: "Primary Agent", label: "Claude Code · 15:10", text: "当前 rows.js 的 sessionRuns() 会把同一 Delegated Session 的多次 Delegation Run 折叠进首轮锚点卡片；sidecar.js 已持久化每条 run 的 anchorItemId 与 ts。" },
+          ],
+          fromPeek: false,
+          status: "completed",
+          reply: LONG_CODEX_REPLY,
+          model: "gpt-5.4",
+          duration: "11.4s",
+          offscreenCapable: true,
+        },
+        {
+          id: "p-turn-3",
+          kind: "delegation",
+          sessionId: "agy-1",
+          speakerKey: "agy-1",
+          label: "agy #1",
+          provider: "agy",
+          tsLabel: "15:18",
+          prompt: "同步检查 `mods/chat/timeline.js` 的高度缓存与 `sticky` 滚动，在流式正文增长期间会不会引发旧锚点抖动。",
+          quotes: [],
+          fromPeek: false,
+          status: "running",
+          activityTool: "Read mods/chat/sidecar.js",
+          elapsedSec: 12,
+          reply: "正在追踪 `Timeline.view()` 的 `on_size_change` 高度回写逻辑：\n\n- 当新轮次位于视口底部且处于 `sticky` 状态时，直接通过 `bottom(0)` 固定到底部，不会产生首帧空洞。\n- 若用户向上翻阅历史（`!sticky`），上方节点高度变化会补偿 `this.top += h - was`。",
+          model: "gemini-3-pro",
+          duration: null,
+        },
+        {
+          id: "p-turn-4",
+          kind: "delegation",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:21",
+          prompt: "顺便跑一下 `tests/chat-rows.test.mjs` 看下现有行数与锚点断言。",
+          quotes: [],
+          fromPeek: false,
+          status: "steered",
+          reply: "",
+          model: "gpt-5.4",
+          duration: null,
+        },
+        {
+          id: "p-turn-5",
+          kind: "delegation",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:22",
+          prompt: "改用更精确的范围：直接运行 `node --test tests/chat-rows.test.mjs` 并核对 `sessionRuns` 相关用例。",
+          quotes: [],
+          fromPeek: false,
+          status: "blocked",
+          approval: {
+            id: "perm-p-codex",
+            kind: "permission",
+            title: "Run shell command",
+            command: "node --test tests/chat-rows.test.mjs",
+            choices: [
+              { id: "allow", label: "Allow", kind: "allow" },
+              { id: "allow_always", label: "Allow always", kind: "allow_always" },
+              { id: "deny", label: "Deny", kind: "deny" },
+            ],
+          },
+          reply: "",
+          model: "gpt-5.4",
+          duration: null,
+        },
+        {
+          id: "p-turn-6",
+          kind: "delegation",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:23",
+          prompt: "测试通过后顺便整理一份 `find.js` 需要补充索引的字段列表。",
+          quotes: [],
+          fromPeek: false,
+          status: "queued",
+          queuedNote: "Queued (`⌥↩` followUp) · waiting on current run",
+          reply: "",
+          model: "gpt-5.4",
+          duration: null,
+        },
+        {
+          id: "p-turn-7",
+          kind: "delegation",
+          sessionId: "claude-1",
+          speakerKey: "claude-1",
+          label: "claude #1",
+          provider: "claude",
+          tsLabel: "15:25",
+          prompt: "在设计 `Answer in Peek` 时，多成员并发表单应该怎么处理键盘焦点与默认确认选项？",
+          quotes: [],
+          fromPeek: true,
+          status: "blocked",
+          waiting: {
+            id: "q-p-claude",
+            title: "请选择多成员并发问答时的默认提交策略",
+            question: "当 2 个以上 Delegated Session 同时进入 questions 表单等待时，主时间线点击 Answer in Peek 后应优先展示哪一项？",
+            options: [
+              "按点击来源精准聚焦该成员的 Peek 弹窗，一次只答一个",
+              "在 Peek 顶部增加 Pending Switcher 顺序切换多个待答成员",
+              "保持 Peek 独立弹窗，但允许 Esc 暂存未提交草稿",
+            ],
+          },
+          reply: "",
+          model: "claude-sonnet-4",
+          duration: null,
+        },
+        {
+          id: "p-turn-8",
+          kind: "delegation",
+          sessionId: "pi-1",
+          speakerKey: "pi-1",
+          label: "pi #1",
+          provider: "pi",
+          tsLabel: "15:27",
+          prompt: "帮我批量扫描所有 `tests/*.test.mjs` 中的 delegation 断言。",
+          quotes: [],
+          fromPeek: false,
+          status: "stopped",
+          reply: "",
+          model: "pi-default",
+          duration: null,
+        },
+        {
+          id: "p-turn-9",
+          kind: "delegation",
+          sessionId: "myflicker-1",
+          speakerKey: "myflicker-1",
+          label: "myflicker #1",
+          provider: "myflicker",
+          tsLabel: "15:29",
+          prompt: "把工作区集成清单也拉一份对比，看看 `wb-history` 怎么展示群聊和单主 Chat。",
+          quotes: [],
+          fromPeek: false,
+          status: "failed",
+          error: "Provider Runtime timeout while reading workspace index (exit 143). Promoted tab remains open for direct inspection.",
+          reply: "",
+          model: "flicker-2",
+          duration: "5.8s",
+        },
+      ],
+    };
+  }
+
+  function buildGroupFixture() {
+    return {
+      title: "herdr-quartz · 架构评审群聊",
+      branch: "main",
+      sessions: {
+        "claude-1": { id: "claude-1", provider: "claude", label: "claude #1", status: "open", promoted: false, warm: true, model: "claude-sonnet-4", ctxPct: 38, mru: 6, blockedReason: "permission", sessionFile: "g-claude-1.jsonl" },
+        "codex-1": { id: "codex-1", provider: "codex", label: "codex #1", status: "open", promoted: false, warm: true, model: "gpt-5.4", ctxPct: 31, mru: 5, blockedReason: "permission", sessionFile: "g-codex-1.jsonl" },
+        "agy-1": { id: "agy-1", provider: "agy", label: "agy #1", status: "open", promoted: false, warm: true, model: "gemini-3-pro", ctxPct: 21, mru: 4, blockedReason: null, sessionFile: "g-agy-1.jsonl" },
+        "myflicker-1": { id: "myflicker-1", provider: "myflicker", label: "myflicker #1", status: "open", promoted: false, warm: true, model: "flicker-2", ctxPct: 15, mru: 3, blockedReason: "questions", sessionFile: "g-mf-1.jsonl" },
+        "pi-1": { id: "pi-1", provider: "pi", label: "pi #1", status: "closed", promoted: false, warm: false, model: "pi-default", ctxPct: 9, mru: 2, blockedReason: null, sessionFile: "g-pi-1.jsonl" },
+        "codex-2": { id: "codex-2", provider: "codex", label: "codex #2", status: "open", promoted: true, warm: true, model: "gpt-5.4", ctxPct: 44, mru: 1, blockedReason: null, sessionFile: "g-codex-2.jsonl" },
+      },
+      turns: [
+        {
+          id: "g-turn-1",
+          kind: "member",
+          sessionId: "claude-1",
+          speakerKey: "claude-1",
+          label: "claude #1",
+          provider: "claude",
+          tsLabel: "15:12",
+          prompt: "先由你起草群聊正文上下文信封 `[[herdr:group-context v=1 ...]]` 的裁剪边界和增量游标语义。",
+          quotes: [],
+          fromPeek: false,
+          status: "completed",
+          reply: "已收敛上下文共享增量契约：仅同步用户发言、已定稿非空 `Member Turn` 回复、`failed`/`stopped` 极简存根与历史图片路径占位；通过 `bodySeq` 与成员持久化游标 `syncedBodySeq` 实现有界增量同步，零增量与宿主 `/builtin` 自动短路。",
+          model: "claude-sonnet-4",
+          duration: "3.1s",
+        },
+        {
+          id: "g-turn-2",
+          kind: "member",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:15",
+          prompt: "基于刚才的群上下文规则，给出统一多 Agent 时间线渲染边界与 `SIDECAR_VERSION = 1` 的完整核查表。",
+          quotes: [],
+          fromPeek: false,
+          status: "completed",
+          reply: LONG_CODEX_REPLY,
+          model: "gpt-5.4",
+          duration: "10.8s",
+          offscreenCapable: true,
+        },
+        {
+          id: "g-turn-3",
+          kind: "member",
+          sessionId: "claude-1",
+          speakerKey: "claude-1",
+          label: "claude #1",
+          provider: "claude",
+          tsLabel: "15:19",
+          prompt: "回来接力一下：对比 `codex #1` 的清单，确认如果中途有成员被 Close 再 Reopen，时间线展示和 `syncedBodySeq` 怎么衔接？",
+          quotes: [],
+          fromPeek: false,
+          status: "completed",
+          reply: "Close 时保留所有历史 `Member Turn` 并停机置 `closed`；点击 `Reopen` 仅恢复为冷态 `open` 重新进入 `@` 候选与 Footer，不强制拉起宿主。下次被 `@` 时按其保留的 `syncedBodySeq` 自动补齐关闭期间的全部群正文增量。",
+          model: "claude-sonnet-4",
+          duration: "2.9s",
+        },
+        {
+          id: "g-turn-4",
+          kind: "member",
+          sessionId: "agy-1",
+          speakerKey: "agy-1",
+          label: "agy #1",
+          provider: "agy",
+          tsLabel: "15:22",
+          prompt: "帮我看下 `mods/chat/composer.js` 里行首 `@pill` 移除与草稿恢复在无 Primary Host 时的处理路径。",
+          quotes: [],
+          fromPeek: false,
+          status: "running",
+          activityTool: "Read mods/chat/composer.js",
+          elapsedSec: 12,
+          reply: "已定位 `Composer.delegationPill()` 与 `Composer.recoveries`：\n\n- 群聊下无 `@pill` 按 Enter 不发送，保留输入正文并弹出 `@` 成员菜单。\n- 若失败/阻塞保留草稿时用户已转向写给另一位成员，隔离放入恢复条防止 `@pill` 串台。",
+          model: "gemini-3-pro",
+          duration: null,
+        },
+        {
+          id: "g-turn-5",
+          kind: "member",
+          sessionId: "codex-1",
+          speakerKey: "codex-1",
+          label: "codex #1",
+          provider: "codex",
+          tsLabel: "15:24",
+          prompt: "跑一下全量静态守卫与单测 `node scripts/check.mjs`，验证有没有遗漏约束。",
+          quotes: [],
+          fromPeek: false,
+          status: "blocked",
+          approval: {
+            id: "perm-g-codex",
+            kind: "permission",
+            title: "Run repository check",
+            command: "node scripts/check.mjs",
+            choices: [
+              { id: "allow", label: "Allow", kind: "allow" },
+              { id: "allow_always", label: "Allow always", kind: "allow_always" },
+              { id: "deny", label: "Deny", kind: "deny" },
+            ],
+          },
+          reply: "",
+          model: "gpt-5.4",
+          duration: null,
+        },
+        {
+          id: "g-turn-6",
+          kind: "member",
+          sessionId: "claude-1",
+          speakerKey: "claude-1",
+          label: "claude #1",
+          provider: "claude",
+          tsLabel: "15:25",
+          prompt: "同时先起草一版 `mods/chat/rows.js` 的锚点展开小补丁，给我确认 diff。",
+          quotes: [],
+          fromPeek: false,
+          status: "blocked",
+          approval: {
+            id: "perm-g-claude",
+            kind: "permission",
+            title: "Edit mods/chat/rows.js",
+            diff: [
+              "- for (const entry of sessionRuns(allRuns)) {",
+              "+ for (const run of allRuns) {",
+              "+   const entry = { first: run, run, turns: 1, runs: [run] };",
+            ],
+            choices: [
+              { id: "allow", label: "Allow", kind: "allow" },
+              { id: "allow_always", label: "Allow always", kind: "allow_always" },
+              { id: "deny", label: "Deny", kind: "deny" },
+            ],
+          },
+          reply: "",
+          model: "claude-sonnet-4",
+          duration: null,
+        },
+        {
+          id: "g-turn-7",
+          kind: "member",
+          sessionId: "myflicker-1",
+          speakerKey: "myflicker-1",
+          label: "myflicker #1",
+          provider: "myflicker",
+          tsLabel: "15:27",
+          prompt: "顺便问一下，在 Peek 里修改成员模型或权限后，群聊 Footer Tooltip 的显示要跟着即时刷新吗？",
+          quotes: [],
+          fromPeek: true,
+          status: "blocked",
+          waiting: {
+            id: "q-g-mf",
+            title: "确认 Peek 调参后的群聊 Footer 同步范围",
+            question: "成员在 Peek 内切换 Model 或 Thinking 后，群聊主界面的 Footer Chip Tooltip 是否需要即时同步？",
+            options: [
+              "即时同步模型名称与上下文百分比到 Footer Chip Tooltip",
+              "仅在成员下一次发言完成后更新 Tooltip",
+              "在时间线成员标题栏一并显示当前模型简称",
+            ],
+          },
+          reply: "",
+          model: "flicker-2",
+          duration: null,
+        },
+        {
+          id: "g-turn-8",
+          kind: "member",
+          sessionId: "pi-1",
+          speakerKey: "pi-1",
+          label: "pi #1",
+          provider: "pi",
+          tsLabel: "15:28",
+          prompt: "整理一份历史侧边栏 `wb-history` 预览条目的截断示例。",
+          quotes: [],
+          fromPeek: false,
+          status: "stopped",
+          reply: "",
+          model: "pi-default",
+          duration: null,
+        },
+        {
+          id: "g-turn-9",
+          kind: "member",
+          sessionId: "codex-2",
+          speakerKey: "codex-2",
+          label: "codex #2",
+          provider: "codex",
+          tsLabel: "15:30",
+          prompt: "独立深挖一下 `runtime/herdr-chat/host/acp-adapter.js` 对多成员并发时的端口占用。",
+          quotes: [],
+          fromPeek: false,
+          status: "failed",
+          error: "ACP handshake interrupted before first token (code ECONNRESET). Continue inside the promoted tab.",
+          reply: "",
+          model: "gpt-5.4",
+          duration: "2.1s",
+        },
+      ],
+    };
+  }
+
+  function readInitialVariant() {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const q = (sp.get("variant") || "").toUpperCase();
+      if (VARIANT_META[q]) return q;
+    } catch (_) {}
+    try {
+      const hm = /variant=([ABC])/i.exec(window.location.hash || "");
+      if (hm && VARIANT_META[hm[1].toUpperCase()]) return hm[1].toUpperCase();
+    } catch (_) {}
+    return "A";
+  }
+
+  function syncUrlVariant(v) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("variant", v);
+      window.history.replaceState(null, "", url.toString());
+    } catch (_) {
+      try { window.location.hash = `variant=${v}`; } catch (__) {}
+    }
+  }
+
+  const state = {
+    variant: readInitialVariant(),
+    mode: "group", // Start in Group Chat or Primary Chat (both easily switchable)
+    theme: "dark",
+    width: 800,
+    inspectorOpen: false,
+    fixtures: {
+      primary: buildPrimaryFixture(),
+      group: buildGroupFixture(),
+    },
+    expandedWorkGroups: new Set(),
+    expandedQuotes: new Set(),
+    expandedReplies: new Set(), // For A and C soft-clamped replies
+    foldedRepliesB: new Set(),  // For B where long replies default expanded
+    openPopoverTurnId: null,    // For Variant A ⋯ menu or B narrow ⋯ menu
+    attentionPopoverOpen: false,
+    filterMember: "all",        // Variant B sticky ribbon
+    spotlightMember: null,      // Variant C spotlight speakerKey
+    composerText: "",
+    composerTarget: null,       // { kind: "session"|"provider", sessionId?, provider, label }
+    composerQuotes: [],         // Primary Chat only
+    composerQuoteExpanded: new Set(),
+    composerMenuOpen: false,
+    composerMenuQuery: "",
+    composerMenuSel: 0,
+    membersPopoverOpen: false,
+    peekSessionId: null,
+    peekSelectedOption: 0,
+    peekCustomInput: "",
+    offscreenInjected: false,
+    offscreenTurnIds: new Set(),
+    flashText: "",
+    flashTimer: null,
+    jumpFlashTurnId: null,
+    actionLog: [],
+    nextTurnSeq: 100,
+  };
+
+  function currentFixture() {
+    return state.fixtures[state.mode];
+  }
+
+  function logAction(msg) {
+    const t = new Date().toTimeString().slice(0, 8);
+    state.actionLog.unshift(`[${t}] ${msg}`);
+    if (state.actionLog.length > 8) state.actionLog.length = 8;
+  }
+
+  function showFlash(msg) {
+    state.flashText = msg;
+    if (state.flashTimer) clearTimeout(state.flashTimer);
+    state.flashTimer = setTimeout(() => {
+      state.flashText = "";
+      render();
+    }, 2600);
+  }
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderProviderIcon(providerId, sizeClass = "") {
+    if (providerId === "pi") {
+      return `<svg class="provider-icon ${sizeClass}" style="color:var(--p-pi)" viewBox="0 0 800 800" fill="currentColor" aria-label="Pi"><path fill-rule="evenodd" d="M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z"/><path d="M517.36 400 H634.72 V634.72 H517.36 Z"/></svg>`;
+    }
+    const uri = PROVIDER_DATA_URI[providerId] || PROVIDER_DATA_URI.claude;
+    return `<img class="provider-icon ${sizeClass}" src="${uri}" alt="${esc(providerId)}" />`;
+  }
+
+  function providerColor(providerId) {
+    return `var(--p-${providerId}, var(--accent))`;
+  }
+
+  function formatMarkdown(md) {
+    const lines = String(md ?? "").split("\n");
+    let html = "";
+    let i = 0;
+    const inline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.startsWith("```")) {
+        const lang = line.slice(3).trim();
+        const buf = [];
+        i++;
+        while (i < lines.length && !lines[i].startsWith("```")) {
+          buf.push(lines[i]);
+          i++;
+        }
+        i++;
+        html += `<pre><code data-lang="${esc(lang)}">${esc(buf.join("\n"))}</code></pre>`;
+        continue;
+      }
+      if (line.startsWith("### ")) {
+        html += `<h3>${inline(line.slice(4))}</h3>`;
+        i++;
+        continue;
+      }
+      if (line.startsWith("#### ")) {
+        html += `<h4>${inline(line.slice(5))}</h4>`;
+        i++;
+        continue;
+      }
+      if (line.trim().startsWith("|") && i + 1 < lines.length && lines[i + 1].includes("---")) {
+        const parseCells = (row) => row.split("|").slice(1, -1).map((c) => inline(c.trim()));
+        const headers = parseCells(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          rows.push(parseCells(lines[i]));
+          i++;
+        }
+        html += `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+        continue;
+      }
+      if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
+        const ordered = /^\d+\.\s+/.test(line);
+        const tag = ordered ? "ol" : "ul";
+        const items = [];
+        while (i < lines.length && (ordered ? /^\d+\.\s+/.test(lines[i]) : /^[-*]\s+/.test(lines[i]))) {
+          items.push(`<li>${inline(lines[i].replace(/^([-*]|\d+\.)\s+/, ""))}</li>`);
+          i++;
+        }
+        html += `<${tag}>${items.join("")}</${tag}>`;
+        continue;
+      }
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !lines[i].startsWith("```") && !lines[i].startsWith("### ") && !/^[-*]\s+/.test(lines[i]) && !/^\d+\.\s+/.test(lines[i]) && !lines[i].trim().startsWith("|")) {
+        pLines.push(inline(lines[i]));
+        i++;
+      }
+      html += `<p>${pLines.join("<br>")}</p>`;
+    }
+    return html;
+  }
+
+  function latestTurnIdBySession(fixture) {
+    const map = new Map();
+    for (const turn of fixture.turns) {
+      if (turn.sessionId) map.set(turn.sessionId, turn.id);
+    }
+    return map;
+  }
+
+  function sessionLiveStatus(session, fixture) {
+    if (session.promoted) return { label: "In a tab", cls: "state-muted", dot: "dot-idle" };
+    if (session.status === "closed") return { label: "Closed", cls: "state-muted", dot: "dot-idle" };
+    const runs = fixture.turns.filter((t) => t.sessionId === session.id);
+    if (runs.some((t) => t.status === "blocked")) return { label: "Needs you", cls: "state-blocked", dot: "dot-blocked" };
+    if (runs.some((t) => t.status === "running" || t.status === "starting")) return { label: "Working", cls: "state-working", dot: "dot-working" };
+    if (!session.warm) return { label: "Cold", cls: "state-muted", dot: "dot-idle" };
+    return { label: "Idle", cls: "state-done", dot: "dot-done" };
+  }
+
+  function turnStatusBadge(turn, session) {
+    if (turn.status === "blocked") return { text: "Needs you", cls: "state-blocked" };
+    if (turn.status === "running") return { text: "Working", cls: "state-working" };
+    if (turn.status === "starting") return { text: "Starting…", cls: "state-working" };
+    if (turn.status === "queued") return { text: "Queued", cls: "state-muted" };
+    if (turn.status === "steered") return { text: "Steered", cls: "state-muted" };
+    if (turn.status === "stopped") return { text: "Stopped", cls: "state-muted" };
+    if (turn.status === "failed") return { text: "Failed", cls: "state-error" };
+    if (session?.promoted) return { text: "Completed", cls: "state-done" };
+    return null;
+  }
+
+  function activeMembersMru(fixture) {
+    return Object.values(fixture.sessions)
+      .filter((s) => s.status === "open" && !s.promoted)
+      .sort((a, b) => b.mru - a.mru);
+  }
+
+  function isLongReply(text) {
+    const str = String(text ?? "");
+    return str.split("\n").length > 14 || str.length > 720;
+  }
+
+  function lineCountOf(text) {
+    return String(text ?? "").split("\n").length;
+  }
+
+  function pendingBlockers(fixture) {
+    return fixture.turns.filter((t) => t.status === "blocked" && (t.approval || t.waiting));
+  }
+
+  function computeOffscreenBlocked() {
+    const scroller = document.getElementById("timeline-scroll");
+    const fix = currentFixture();
+    const blockers = pendingBlockers(fix);
+    if (!scroller) {
+      state.offscreenTurnIds = new Set();
+      state.offscreenDir = "↑";
+      return [];
+    }
+    const vRect = scroller.getBoundingClientRect();
+    const out = [];
+    const ids = new Set();
+    let firstDir = "↑";
+    for (const t of blockers) {
+      const el = document.querySelector(`[data-turn-id="${t.id}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.bottom < vRect.top + 18) {
+        if (!out.length) firstDir = "↑";
+        out.push(t);
+        ids.add(t.id);
+      } else if (r.top > vRect.bottom - 18) {
+        if (!out.length) firstDir = "↓";
+        out.push(t);
+        ids.add(t.id);
+      }
+    }
+    state.offscreenTurnIds = ids;
+    state.offscreenDir = firstDir;
+    return out;
+  }
+
+  function renderSessionLifecycle(turn, session, latestMap, place) {
+    if (!session || latestMap.get(session.id) !== turn.id) return "";
+    const isLatest = true;
+    const active = turn.status === "running" || turn.status === "starting" || turn.status === "queued";
+    const v = state.variant;
+    const isNarrow = state.width <= 400;
+
+    if (session.promoted) {
+      return `
+        <span class="state-pill state-muted">in a tab</span>
+        <button class="mini-btn accent" data-action="open-tab" data-session="${esc(session.id)}">Open tab</button>
+      `;
+    }
+    if (session.status === "closed") {
+      return `
+        <span class="state-pill state-muted">Closed</span>
+        <button class="mini-btn accent" data-action="reopen" data-session="${esc(session.id)}">Reopen</button>
+      `;
+    }
+
+    // Variant A always collapses latest-turn session controls into ⋯;
+    // Variant B renders flat inline on wide/default and collapses at Narrow 380px;
+    // Variant C places them flat in the bottom utility slot (never top header).
+    const usePopover = (v === "A" && place === "header") || (v === "B" && place === "header" && isNarrow);
+    if (usePopover) {
+      const open = state.openPopoverTurnId === turn.id;
+      return `
+        ${active ? `<button class="mini-btn danger" data-action="stop-turn" data-turn="${esc(turn.id)}">Stop</button>` : ""}
+        <div class="session-bar">
+          <button class="mini-btn" title="Session actions" data-action="toggle-turn-popover" data-turn="${esc(turn.id)}">⋯</button>
+          ${open ? `
+            <div class="mini-popover">
+              <button class="mini-popover-item" data-action="peek" data-session="${esc(session.id)}"><span>Peek history &amp; tuning</span></button>
+              <button class="mini-popover-item" data-action="promote" data-session="${esc(session.id)}"><span>↗ Tab (Promote)</span></button>
+              <button class="mini-popover-item danger" data-action="close-session" data-session="${esc(session.id)}"><span>Close member</span></button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    return `
+      ${active ? `<button class="mini-btn danger" data-action="stop-turn" data-turn="${esc(turn.id)}">Stop</button>` : ""}
+      <button class="mini-btn" data-action="peek" data-session="${esc(session.id)}">Peek</button>
+      <button class="mini-btn" data-action="promote" data-session="${esc(session.id)}">↗ Tab</button>
+      <button class="mini-btn" data-action="close-session" data-session="${esc(session.id)}">Close</button>
+    `;
+  }
+
+  function renderQuoteChipsInMessage(turn) {
+    if (state.mode !== "primary" || !turn.quotes?.length) return "";
+    return `
+      <div class="quote-chip-wrap">
+        ${turn.quotes.map((q) => {
+          const open = state.expandedQuotes.has(`${turn.id}:${q.id}`);
+          return `
+            <button class="quote-chip" data-action="toggle-quote" data-key="${esc(`${turn.id}:${q.id}`)}">
+              <span>↳</span>
+              <span>Quote Chip · ${esc(q.label)}</span>
+              <span>${open ? "▴" : "▾"}</span>
+            </button>
+            ${open ? `<div class="quote-preview-box">${esc(q.text)}</div>` : ""}
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  function renderWorkGroup(turn) {
+    if (!turn.workGroup) return "";
+    const open = state.expandedWorkGroups.has(turn.id);
+    return `
+      <div class="work-group">
+        <button class="work-group-head" data-action="toggle-workgroup" data-turn="${esc(turn.id)}">
+          <span class="phase-tile">${open ? "▾" : "▸"}</span>
+          <span>${esc(turn.workGroup.summary)}</span>
+        </button>
+        ${open ? `
+          <div class="work-group-body">
+            ${turn.workGroup.items.map((item) => `<div class="mono">${esc(item)}</div>`).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  function renderReplyContent(turn, session, { clampHeightPx = null, defaultExpanded = false, cardSurface = false } = {}) {
+    if (turn.status === "steered") {
+      return `<div class="stub-note">Steered — absorbed into the follow-up instruction below.</div>`;
+    }
+    if (turn.status === "queued") {
+      return `<div class="stub-note">${esc(turn.queuedNote || "Queued · waiting on current run")}</div>`;
+    }
+    if (turn.status === "stopped") {
+      return `<div class="stub-note">Stopped</div>`;
+    }
+
+    const parts = [];
+
+    if (turn.workGroup) {
+      parts.push(renderWorkGroup(turn));
+    }
+
+    if (turn.status === "running") {
+      parts.push(`
+        <div class="activity-pulse">
+          <span class="spinner"></span>
+          <span class="mono">${esc(turn.activityTool || "Working…")}</span>
+          <span style="color:var(--dim)" data-elapsed-turn="${esc(turn.id)}">· ${turn.elapsedSec ?? 0}s</span>
+        </div>
+      `);
+    }
+
+    if (turn.status === "blocked" && turn.approval) {
+      const a = turn.approval;
+      parts.push(`
+        <div class="approval-card">
+          <div class="approval-head">
+            <span>⚑</span>
+            <span>Permission needed · ${esc(a.title)}</span>
+          </div>
+          ${a.command ? `<div class="approval-cmd">$ ${esc(a.command)}</div>` : ""}
+          ${a.diff ? `<div class="approval-diff">${a.diff.map((l) => `<div class="${l.startsWith("+") ? "diff-add" : l.startsWith("-") ? "diff-del" : ""}">${esc(l)}</div>`).join("")}</div>` : ""}
+          <div class="approval-actions">
+            ${a.choices.map((ch) => `
+              <button class="btn-choice ${ch.kind.startsWith("allow") ? "allow" : ch.kind === "deny" ? "deny" : ""}"
+                data-action="approve-choice" data-turn="${esc(turn.id)}" data-choice="${esc(ch.id)}">${esc(ch.label)}</button>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (turn.status === "blocked" && turn.waiting) {
+      parts.push(`
+        <div class="waiting-bar">
+          <div class="waiting-text">
+            <span style="color:var(--blocked);font-weight:700">?</span>
+            <span>${esc(turn.waiting.title)}</span>
+          </div>
+          <button class="btn-peek-answer" data-action="peek" data-session="${esc(session.id)}">Answer in Peek</button>
+        </div>
+      `);
+    }
+
+    if (turn.status === "failed" && turn.error) {
+      parts.push(`
+        <div class="error-box">
+          <span>✕</span>
+          <span>${esc(turn.error)}</span>
+        </div>
+      `);
+    }
+
+    if (turn.reply && turn.reply.trim()) {
+      const isLong = isLongReply(turn.reply);
+      let isClamped = false;
+      if (isLong) {
+        if (defaultExpanded) {
+          isClamped = state.foldedRepliesB.has(turn.id);
+        } else if (clampHeightPx) {
+          isClamped = !state.expandedReplies.has(turn.id);
+        }
+      }
+      const renderedMd = formatMarkdown(turn.reply) + (turn.status === "running" ? `<span class="streaming-cursor"></span>` : "");
+      parts.push(`
+        <div class="md-wrap ${isClamped ? "clamped" : ""} ${cardSurface ? "card-surface" : ""}" ${isClamped && clampHeightPx ? `style="max-height:${clampHeightPx}px"` : isClamped ? `style="max-height:220px"` : ""}>
+          <div class="md-body">${renderedMd}</div>
+          ${isClamped ? `<div class="md-fade"></div>` : ""}
+        </div>
+        ${isLong && !defaultExpanded && clampHeightPx ? `
+          <div class="expand-row">
+            <button class="expand-pill" data-action="toggle-reply-expand" data-turn="${esc(turn.id)}">
+              ${isClamped ? `Expand full reply (${lineCountOf(turn.reply)} lines) ▾` : `Fold reply ▴`}
+            </button>
+          </div>
+        ` : ""}
+        ${isLong && defaultExpanded && isClamped ? `
+          <div class="expand-row">
+            <button class="expand-pill" data-action="toggle-reply-fold-b" data-turn="${esc(turn.id)}">
+              Expand full reply (${lineCountOf(turn.reply)} lines) ▾
+            </button>
+          </div>
+        ` : ""}
+      `);
+    }
+
+    return parts.join("");
+  }
+
+  function renderUtilitySlot(turn, session, latestMap, { includeSessionControls = false } = {}) {
+    if (turn.status === "running" || turn.status === "starting") {
+      return includeSessionControls ? `<div class="turn-slot">${renderSessionLifecycle(turn, session, latestMap, "slot")}</div>` : "";
+    }
+    const meta = [turn.model, turn.duration, turn.tokens, turn.cost].filter(Boolean).join(" · ");
+    const canQuote = state.mode === "primary" && Boolean(turn.reply?.trim() || turn.error);
+    const quoteLabel = turn.kind === "primary" ? "Quote" : "Quote back";
+    const sessionHtml = includeSessionControls ? renderSessionLifecycle(turn, session, latestMap, "slot") : "";
+    return `
+      <div class="turn-slot">
+        ${meta ? `<span>${esc(meta)}</span>` : ""}
+        ${turn.reply?.trim() ? `<button class="icon-btn" data-action="copy-turn" data-turn="${esc(turn.id)}">Copy</button>` : ""}
+        ${canQuote ? `<button class="icon-btn accent" data-action="quote-turn" data-turn="${esc(turn.id)}">↳ ${quoteLabel}</button>` : ""}
+        ${sessionHtml ? `<span class="head-spacer"></span>${sessionHtml}` : ""}
+      </div>
+    `;
+  }
+
+  function renderSpeakerHeader(turn, session, latestMap, { showSessionControls = true, allowFoldB = false, allowSpotlightC = false } = {}) {
+    const badge = turnStatusBadge(turn, session);
+    const isPrimarySpeaker = turn.kind === "primary";
+    const canPeek = Boolean(session && session.status === "open" && !session.promoted);
+    const isLongB = allowFoldB && isLongReply(turn.reply);
+    const isFoldedB = isLongB && state.foldedRepliesB.has(turn.id);
+    return `
+      <div class="speaker-head">
+        <button class="speaker-btn"
+          data-action="${allowSpotlightC && !isPrimarySpeaker ? "toggle-spotlight" : canPeek ? "peek" : isPrimarySpeaker ? "noop" : "peek"}"
+          data-speaker="${esc(turn.speakerKey)}"
+          data-session="${esc(session?.id || "")}"
+          title="${allowSpotlightC && !isPrimarySpeaker ? "Click to spotlight turns from this member" : canPeek ? "Open Peek" : ""}">
+          ${renderProviderIcon(turn.provider, "provider-icon-sm")}
+          <span>${esc(turn.label)}</span>
+        </button>
+        ${isPrimarySpeaker ? `<span class="role-tag">Primary Agent</span>` : ""}
+        <span style="font-size:11px;color:var(--dim)">${esc(turn.tsLabel)}</span>
+        ${badge ? `<span class="state-pill ${badge.cls}">${esc(badge.text)}</span>` : ""}
+        <span class="head-spacer"></span>
+        ${isLongB ? `<button class="mini-btn" data-action="toggle-reply-fold-b" data-turn="${esc(turn.id)}">${isFoldedB ? "Expand" : "Fold"}</button>` : ""}
+        ${showSessionControls ? renderSessionLifecycle(turn, session, latestMap, "header") : ""}
+      </div>
+    `;
+  }
+
+  function renderUserBubble(turn, session) {
+    const hasTarget = turn.kind !== "primary";
+    return `
+      <div class="user-bubble-row">
+        <div class="hover-actions">
+          <span style="font-size:11px;color:var(--dim)">${esc(turn.tsLabel)}</span>
+          <button class="icon-btn" data-action="copy-prompt" data-turn="${esc(turn.id)}" title="Copy prompt">Copy</button>
+          <button class="icon-btn" data-action="edit-resend" data-turn="${esc(turn.id)}" title="Edit and resend">✎</button>
+        </div>
+        <div class="user-bubble">
+          ${(hasTarget || turn.fromPeek) ? `
+            <div class="bubble-tags">
+              ${hasTarget ? `<span class="target-pill-inline">${renderProviderIcon(turn.provider, "provider-icon-sm")}@${esc(turn.label)}</span>` : ""}
+              ${turn.fromPeek ? `<span class="source-tag">from Peek</span>` : ""}
+            </div>
+          ` : ""}
+          <div class="prompt-text">${esc(turn.prompt)}</div>
+          ${renderQuoteChipsInMessage(turn)}
+        </div>
+      </div>
+    `;
+  }
+
+  // ── Variant A: Editorial Stream ──
+  function renderVariantA(fixture, latestMap) {
+    return fixture.turns.map((turn) => {
+      const session = turn.sessionId ? fixture.sessions[turn.sessionId] : null;
+      const isPrimary = turn.kind === "primary";
+      const railColor = turn.status === "blocked" ? "var(--blocked)" : turn.status === "failed" ? "var(--error)" : providerColor(turn.provider);
+      const jumpCls = state.jumpFlashTurnId === turn.id ? "flash-jump" : "";
+      return `
+        <div class="turn-block ${jumpCls}" data-turn-id="${esc(turn.id)}">
+          ${renderUserBubble(turn, session)}
+          <div class="va-reply ${isPrimary ? "" : "va-member-rail"}" style="${isPrimary ? "" : `--rail-color:${railColor}`}">
+            ${renderSpeakerHeader(turn, session, latestMap, { showSessionControls: !isPrimary })}
+            ${renderReplyContent(turn, session, { clampHeightPx: 330, defaultExpanded: false, cardSurface: false })}
+            ${renderUtilitySlot(turn, session, latestMap, { includeSessionControls: false })}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // ── Variant B: Paired Turn Cards ──
+  function renderVariantB(fixture, latestMap) {
+    const turns = fixture.turns.filter((t) => state.filterMember === "all" || t.speakerKey === state.filterMember);
+    return turns.map((turn) => {
+      const session = turn.sessionId ? fixture.sessions[turn.sessionId] : null;
+      const jumpCls = state.jumpFlashTurnId === turn.id ? "flash-jump" : "";
+      if (turn.kind === "primary") {
+        // Primary Agent keeps frameless prose to contrast clearly with paired delegation cards
+        return `
+          <div class="turn-block ${jumpCls}" data-turn-id="${esc(turn.id)}">
+            ${renderUserBubble(turn, null)}
+            <div class="va-reply">
+              ${renderSpeakerHeader(turn, null, latestMap, { showSessionControls: false, allowFoldB: true })}
+              ${renderReplyContent(turn, null, { clampHeightPx: null, defaultExpanded: true, cardSurface: false })}
+              ${renderUtilitySlot(turn, null, latestMap, { includeSessionControls: false })}
+            </div>
+          </div>
+        `;
+      }
+      const cardCls = turn.status === "blocked" ? "is-blocked" : turn.status === "failed" ? "is-error" : "";
+      return `
+        <div class="turn-block ${jumpCls}" data-turn-id="${esc(turn.id)}">
+          <div class="vb-card ${cardCls}">
+            <div class="vb-prompt-strip">
+              <div class="vb-prompt-top">
+                <span style="font-weight:600;color:var(--fg)">You</span>
+                <span>→</span>
+                <span class="target-pill-inline">${renderProviderIcon(turn.provider, "provider-icon-sm")}@${esc(turn.label)}</span>
+                ${turn.fromPeek ? `<span class="source-tag">from Peek</span>` : ""}
+                <span class="head-spacer"></span>
+                <span style="font-size:11px;color:var(--dim)">${esc(turn.tsLabel)}</span>
+                <button class="icon-btn" data-action="copy-prompt" data-turn="${esc(turn.id)}">Copy</button>
+                <button class="icon-btn" data-action="edit-resend" data-turn="${esc(turn.id)}" title="Edit and resend">✎</button>
+              </div>
+              <div class="prompt-text">${esc(turn.prompt)}</div>
+              ${renderQuoteChipsInMessage(turn)}
+            </div>
+            <div class="vb-reply-body">
+              ${renderSpeakerHeader(turn, session, latestMap, { showSessionControls: true, allowFoldB: true })}
+              ${renderReplyContent(turn, session, { clampHeightPx: null, defaultExpanded: true, cardSurface: true })}
+              ${renderUtilitySlot(turn, session, latestMap, { includeSessionControls: false })}
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // ── Variant C: Flat Team Feed ──
+  function renderVariantC(fixture, latestMap) {
+    return fixture.turns.map((turn) => {
+      const session = turn.sessionId ? fixture.sessions[turn.sessionId] : null;
+      const isPrimary = turn.kind === "primary";
+      const dimmed = state.spotlightMember && turn.speakerKey !== state.spotlightMember;
+      const jumpCls = state.jumpFlashTurnId === turn.id ? "flash-jump" : "";
+      const hasTarget = !isPrimary;
+      return `
+        <div class="turn-block ${dimmed ? "dimmed" : ""} ${jumpCls}" data-turn-id="${esc(turn.id)}">
+          <!-- Paired User Prompt Row on unified left axis -->
+          <div class="vc-row">
+            <div class="vc-gutter">
+              <div class="vc-avatar">You</div>
+              <div class="vc-connector"></div>
+            </div>
+            <div class="vc-col">
+              <div class="vc-user-box">
+                <div class="vc-user-head">
+                  <span style="font-weight:600;color:var(--fg)">You</span>
+                  ${hasTarget ? `<span class="target-pill-inline">${renderProviderIcon(turn.provider, "provider-icon-sm")}@${esc(turn.label)}</span>` : ""}
+                  ${turn.fromPeek ? `<span class="source-tag">from Peek</span>` : ""}
+                  <span class="head-spacer"></span>
+                  <span style="font-size:11px;color:var(--dim)">${esc(turn.tsLabel)}</span>
+                  <button class="icon-btn" data-action="copy-prompt" data-turn="${esc(turn.id)}">Copy</button>
+                  <button class="icon-btn" data-action="edit-resend" data-turn="${esc(turn.id)}" title="Edit and resend">✎</button>
+                </div>
+                <div class="prompt-text">${esc(turn.prompt)}</div>
+                ${renderQuoteChipsInMessage(turn)}
+              </div>
+            </div>
+          </div>
+
+          <!-- Paired Speaker Reply Row on same left axis -->
+          <div class="vc-row">
+            <div class="vc-gutter">
+              <button class="vc-avatar ${!isPrimary ? "clickable" : ""}"
+                data-action="${!isPrimary ? "toggle-spotlight" : "noop"}"
+                data-speaker="${esc(turn.speakerKey)}"
+                title="${!isPrimary ? `Spotlight ${turn.label}` : "Primary Agent"}">
+                ${renderProviderIcon(turn.provider, "provider-icon-sm")}
+              </button>
+            </div>
+            <div class="vc-col">
+              ${renderSpeakerHeader(turn, session, latestMap, { showSessionControls: false, allowSpotlightC: true })}
+              ${renderReplyContent(turn, session, { clampHeightPx: 500, defaultExpanded: false, cardSurface: false })}
+              ${renderUtilitySlot(turn, session, latestMap, { includeSessionControls: !isPrimary })}
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderStickyControlsAboveTimeline(fixture) {
+    if (state.variant === "B") {
+      const speakers = [];
+      if (state.mode === "primary") {
+        speakers.push({ key: "primary", label: "Claude Code · Primary", provider: "claude", dot: "dot-done", count: fixture.turns.filter((t) => t.kind === "primary").length });
+      }
+      for (const s of Object.values(fixture.sessions)) {
+        const live = sessionLiveStatus(s, fixture);
+        const count = fixture.turns.filter((t) => t.speakerKey === s.id).length;
+        speakers.push({ key: s.id, label: s.label, provider: s.provider, dot: live.dot, count });
+      }
+      return `
+        <div class="sticky-ribbon">
+          <button class="filter-chip ${state.filterMember === "all" ? "active" : ""}" data-action="set-filter" data-member="all">
+            <span>All (${fixture.turns.length})</span>
+          </button>
+          ${speakers.map((sp) => `
+            <button class="filter-chip ${state.filterMember === sp.key ? "active" : ""}" data-action="set-filter" data-member="${esc(sp.key)}">
+              <span class="status-dot ${sp.dot}"></span>
+              ${renderProviderIcon(sp.provider, "provider-icon-sm")}
+              <span>${esc(sp.label)}</span>
+              <span style="opacity:0.65">${sp.count}</span>
+            </button>
+          `).join("")}
+        </div>
+      `;
+    }
+    if (state.variant === "C" && state.spotlightMember) {
+      const session = fixture.sessions[state.spotlightMember];
+      const count = fixture.turns.filter((t) => t.speakerKey === state.spotlightMember).length;
+      return `
+        <div class="spotlight-banner">
+          <span>Spotlighting <strong>${esc(session?.label || state.spotlightMember)}</strong> · ${count} turns</span>
+          <button class="mini-btn accent" data-action="clear-spotlight">Clear ×</button>
+        </div>
+      `;
+    }
+    return "";
+  }
+
+  function renderAttentionOverlay(fixture) {
+    if (state.variant !== "C") return "";
+    const blockers = pendingBlockers(fixture);
+    const running = fixture.turns.filter((t) => t.status === "running");
+    if (!blockers.length && !running.length) return "";
+    const offCount = state.offscreenTurnIds.size;
+    return `
+      <div class="attention-anchor">
+        <button class="attention-pill" data-action="toggle-attention-popover">
+          <span>⚑</span>
+          <span>${blockers.length} waiting${offCount ? ` (${offCount} off-screen)` : ""} · ${running.length} running</span>
+          <span>▾</span>
+        </button>
+        ${state.attentionPopoverOpen ? `
+          <div class="attention-popover">
+            ${blockers.map((t) => `
+              <button class="attention-item" data-action="jump-turn" data-turn="${esc(t.id)}">
+                <span style="display:inline-flex;align-items:center;gap:6px">
+                  <span class="status-dot dot-blocked"></span>
+                  <strong>${esc(t.label)}</strong>
+                  <span style="color:var(--dim)">${esc(t.approval ? t.approval.title : "Questions")}</span>
+                </span>
+                <span style="color:var(--accent)">Jump</span>
+              </button>
+            `).join("")}
+            ${running.map((t) => `
+              <button class="attention-item" data-action="jump-turn" data-turn="${esc(t.id)}">
+                <span style="display:inline-flex;align-items:center;gap:6px">
+                  <span class="status-dot dot-working"></span>
+                  <strong>${esc(t.label)}</strong>
+                  <span style="color:var(--dim)">${esc(t.activityTool || "Working")}</span>
+                </span>
+                <span style="color:var(--accent)">Jump</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
+  function renderAboveComposerDocks(fixture) {
+    const blockers = pendingBlockers(fixture);
+    if (state.variant === "B" && blockers.length) {
+      return `
+        <div class="triage-dock">
+          <div class="triage-dock-head">
+            <span>Pending attention across ${blockers.length} member${blockers.length > 1 ? "s" : ""}</span>
+            <span style="font-weight:500;opacity:0.85">Click Jump or act directly</span>
+          </div>
+          ${blockers.map((t) => `
+            <div class="triage-row">
+              <span class="status-dot dot-blocked"></span>
+              ${renderProviderIcon(t.provider, "provider-icon-sm")}
+              <strong>${esc(t.label)}</strong>
+              <span class="triage-summary">${esc(t.approval ? (t.approval.command || t.approval.title) : t.waiting.title)}</span>
+              <button class="mini-btn accent" data-action="jump-turn" data-turn="${esc(t.id)}">Jump</button>
+              ${t.approval ? `
+                <button class="btn-choice allow" data-action="approve-choice" data-turn="${esc(t.id)}" data-choice="allow">Allow</button>
+                <button class="btn-choice deny" data-action="approve-choice" data-turn="${esc(t.id)}" data-choice="deny">Deny</button>
+              ` : `
+                <button class="btn-peek-answer" data-action="peek" data-session="${esc(t.sessionId)}">Answer in Peek</button>
+              `}
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+    if (state.variant === "A") {
+      const offscreenIds = [...state.offscreenTurnIds];
+      if (offscreenIds.length) {
+        return `
+          <div class="va-jump-bar">
+            <button class="va-jump-pill" data-action="jump-turn" data-turn="${esc(offscreenIds[0])}">
+              <span>${state.offscreenDir || "↑"}</span>
+              <span>${offscreenIds.length} waiting off-screen · Jump</span>
+            </button>
+          </div>
+        `;
+      }
+    }
+    return "";
+  }
+
+  function menuCandidates(fixture) {
+    const q = state.composerMenuQuery.trim().toLowerCase();
+    const active = activeMembersMru(fixture).map((s) => {
+      const live = sessionLiveStatus(s, fixture);
+      return {
+        kind: "session",
+        sessionId: s.id,
+        provider: s.provider,
+        label: s.label,
+        meta: live.label,
+        dot: live.dot,
+      };
+    });
+    const news = PROVIDERS.map((p) => ({
+      kind: "provider",
+      provider: p.id,
+      label: `New ${state.mode === "group" ? "member" : "task"} · ${p.label}`,
+      meta: "Lazy start",
+      dot: null,
+    }));
+    const all = [...active, ...news];
+    return q ? all.filter((item) => item.label.toLowerCase().includes(q) || item.provider.includes(q)) : all;
+  }
+
+  function renderComposer(fixture) {
+    const isGroup = state.mode === "group";
+    const candidates = state.composerMenuOpen ? menuCandidates(fixture) : [];
+    const pill = state.composerTarget;
+    const mru = activeMembersMru(fixture);
+    const maxChips = state.width <= 400 ? 2 : state.width <= 800 ? 4 : 6;
+    const visibleChips = mru.slice(0, maxChips);
+    const overflowCount = Math.max(0, mru.length - visibleChips.length);
+    const closedList = Object.values(fixture.sessions).filter((s) => s.status === "closed");
+    const promotedList = Object.values(fixture.sessions).filter((s) => s.promoted);
+
+    return `
+      <div class="composer-area">
+        ${state.composerMenuOpen ? `
+          <div class="composer-menu" id="composer-menu">
+            <div class="menu-section-title">${isGroup ? "@Group Member (active MRU & new members — no files at line start)" : "@Delegated Session / New Delegation Run"}</div>
+            ${candidates.length ? candidates.map((c, idx) => `
+              <button class="menu-item ${idx === state.composerMenuSel ? "selected" : ""}" data-action="pick-mention" data-idx="${idx}">
+                ${c.dot ? `<span class="status-dot ${c.dot}"></span>` : ""}
+                ${renderProviderIcon(c.provider, "provider-icon-sm")}
+                <span>${esc(c.label)}</span>
+                <span class="menu-item-meta">${esc(c.meta)}</span>
+              </button>
+            `).join("") : `<div style="padding:8px;font-size:12px;color:var(--dim)">No matching member</div>`}
+          </div>
+        ` : ""}
+
+        ${isGroup && state.membersPopoverOpen ? `
+          <div class="members-popover" id="members-popover">
+            <div class="menu-section-title">Active members (${mru.length})</div>
+            ${mru.map((s) => {
+              const live = sessionLiveStatus(s, fixture);
+              const isRun = live.label === "Working";
+              return `
+                <div class="members-row">
+                  <span class="status-dot ${live.dot}"></span>
+                  ${renderProviderIcon(s.provider, "provider-icon-sm")}
+                  <span style="font-weight:600">${esc(s.label)}</span>
+                  <span style="font-size:11px;color:var(--dim)">${esc(s.model)} · ${s.ctxPct}%</span>
+                  <span class="head-spacer"></span>
+                  ${isRun ? `<button class="mini-btn danger" data-action="stop-session" data-session="${esc(s.id)}">Stop</button>` : ""}
+                  <button class="mini-btn" data-action="peek" data-session="${esc(s.id)}">Peek</button>
+                  <button class="mini-btn" data-action="promote" data-session="${esc(s.id)}">↗ Tab</button>
+                  <button class="mini-btn" data-action="close-session" data-session="${esc(s.id)}">Close</button>
+                </div>
+              `;
+            }).join("")}
+
+            <div class="menu-section-title" style="margin-top:6px">New member</div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;padding:2px 4px">
+              ${PROVIDERS.map((p) => `
+                <button class="filter-chip" data-action="insert-new-member" data-provider="${esc(p.id)}">
+                  ${renderProviderIcon(p.id, "provider-icon-sm")}
+                  <span>${esc(p.label)}</span>
+                </button>
+              `).join("")}
+            </div>
+
+            ${(closedList.length || promotedList.length) ? `
+              <div class="menu-section-title" style="margin-top:8px">History</div>
+              ${closedList.map((s) => `
+                <div class="members-row">
+                  ${renderProviderIcon(s.provider, "provider-icon-sm")}
+                  <span>${esc(s.label)}</span>
+                  <span class="state-pill state-muted">Closed</span>
+                  <span class="head-spacer"></span>
+                  <button class="mini-btn accent" data-action="reopen" data-session="${esc(s.id)}">Reopen</button>
+                </div>
+              `).join("")}
+              ${promotedList.map((s) => `
+                <div class="members-row">
+                  ${renderProviderIcon(s.provider, "provider-icon-sm")}
+                  <span>${esc(s.label)}</span>
+                  <span class="state-pill state-muted">in a tab</span>
+                  <span class="head-spacer"></span>
+                  <button class="mini-btn accent" data-action="open-tab" data-session="${esc(s.id)}">Open tab</button>
+                </div>
+              `).join("")}
+            ` : ""}
+          </div>
+        ` : ""}
+
+        <div class="composer-box">
+          ${!isGroup && state.composerQuotes.length ? `
+            <div class="composer-quotes">
+              ${state.composerQuotes.map((q) => {
+                const previewOpen = state.composerQuoteExpanded.has(q.id);
+                return `
+                  <div class="composer-quote-chip">
+                    <button data-action="toggle-composer-quote" data-qid="${esc(q.id)}" title="${previewOpen ? "Hide preview" : "Preview quoted text"}">
+                      ↳ Quote Chip · ${esc(q.label)} ${previewOpen ? "▴" : "▾"}
+                    </button>
+                    <button data-action="remove-composer-quote" data-qid="${esc(q.id)}" title="Remove Quote Chip">×</button>
+                  </div>
+                  ${previewOpen ? `<div class="quote-preview-box">${esc(q.text)}</div>` : ""}
+                `;
+              }).join("")}
+            </div>
+          ` : ""}
+
+          <div class="composer-input-row">
+            ${pill ? `
+              <span class="composer-pill">
+                ${renderProviderIcon(pill.provider, "provider-icon-sm")}
+                <span>${esc(pill.label)}</span>
+                <button class="composer-pill-x" data-action="remove-composer-pill" title="Clear target">×</button>
+              </span>
+            ` : ""}
+            <textarea id="composer-input" class="composer-textarea" rows="1"
+              placeholder="${isGroup ? "先点选或 @ 成员再输入指令（未选目标按 Enter 将弹出 @ 成员菜单）…" : "输入给 Primary Agent，或输入 @ 委派给其他成员…"}">${esc(state.composerText)}</textarea>
+          </div>
+
+          <div class="composer-footer">
+            <div class="footer-scroll">
+              <button class="footer-chip" data-action="toggle-mention-menu" title="选择 @ 目标">@</button>
+              ${isGroup ? `
+                ${visibleChips.map((s) => {
+                  const live = sessionLiveStatus(s, fixture);
+                  const selected = pill?.sessionId === s.id;
+                  return `
+                    <button class="footer-chip ${selected ? "active" : ""}"
+                      data-action="select-member-chip" data-session="${esc(s.id)}"
+                      title="${esc(`${s.label} · ${s.model} · ctx ${s.ctxPct}% · click to set @pill`)}">
+                      <span class="status-dot ${live.dot}"></span>
+                      ${renderProviderIcon(s.provider, "provider-icon-sm")}
+                      <span>${esc(s.label)}</span>
+                    </button>
+                  `;
+                }).join("")}
+                <button class="footer-chip ${state.membersPopoverOpen ? "active" : ""}" data-action="toggle-members-popover">
+                  <span>${overflowCount > 0 ? `+${overflowCount} Members` : "+ Members"}</span>
+                </button>
+              ` : `
+                <span class="footer-chip">${renderProviderIcon("claude", "provider-icon-sm")}<span>${esc(fixture.primaryModel)}</span></span>
+                <span class="footer-chip">✦ ${esc(fixture.primaryThinking)}</span>
+                <span class="footer-chip">🛡 ${esc(fixture.primaryPermission)}</span>
+                <button class="footer-chip ${fixture.autoEnabled ? "active" : ""}" data-action="toggle-auto" title="ADR-0004 Autonomous delegation">
+                  <span>Auto ${fixture.autoEnabled ? fixture.autoRemaining : "off"}</span>
+                </button>
+                <span class="footer-chip">◔ ${fixture.contextPct}%</span>
+              `}
+            </div>
+            <button class="send-btn ${state.composerText.trim() || state.composerQuotes.length ? "" : "muted"}" data-action="send-composer" title="Send (Enter)">↑</button>
+          </div>
+        </div>
+
+        <div class="composer-subhint">
+          <span>${isGroup ? "Group Chat · 无单一 Primary Agent · 单条至多 @1 成员 · Enter 触发 @ 菜单" : "Enter 发送 · ⌥↩ followUp · 行首 @ 触发 Delegation Run"}</span>
+          <span class="mono">⎇ ${esc(fixture.branch)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPeekModal(fixture) {
+    if (!state.peekSessionId) return "";
+    const session = fixture.sessions[state.peekSessionId];
+    if (!session) return "";
+    const live = sessionLiveStatus(session, fixture);
+    const waitingTurn = fixture.turns.find((t) => t.sessionId === session.id && t.status === "blocked" && t.waiting);
+    return `
+      <div class="peek-backdrop" data-action="close-peek-backdrop">
+        <div class="peek-modal" onclick="event.stopPropagation()">
+          <div class="peek-head">
+            <div style="display:flex;align-items:center;gap:8px">
+              ${renderProviderIcon(session.provider, "provider-icon-lg")}
+              <strong>${esc(session.label)}</strong>
+              <span class="state-pill ${live.cls}">${esc(live.label)}</span>
+            </div>
+            <div style="display:flex;gap:6px">
+              ${!session.promoted && session.status === "open" ? `<button class="mini-btn" data-action="promote" data-session="${esc(session.id)}">↗ Tab</button>` : ""}
+              <button class="mini-btn" data-action="close-peek">Esc · Close Peek</button>
+            </div>
+          </div>
+
+          <div class="peek-body">
+            <div class="peek-controls">
+              <span><strong>Model:</strong> ${esc(session.model)}</span>
+              <span>·</span>
+              <span><strong>Thinking:</strong> medium</span>
+              <span>·</span>
+              <span><strong>Permission:</strong> acceptEdits</span>
+              <span>·</span>
+              <span><strong>Context:</strong> ${session.ctxPct}%</span>
+            </div>
+
+            <div>
+              <div style="font-size:11.5px;font-weight:600;color:var(--dim);margin-bottom:5px">完整工具流 &amp; Thinking 日志（收敛于 Peek）</div>
+              <div class="peek-log">
+                <div>[thinking] 2.1s · Checking ${esc(session.sessionFile)} anchor invariants</div>
+                <div>[tool] Read mods/chat/rows.js → ok (364 lines)</div>
+                <div>[tool] Read mods/chat/delegation.js → ok</div>
+              </div>
+            </div>
+
+            ${waitingTurn ? `
+              <div class="peek-form">
+                <div style="font-weight:600;color:var(--blocked)">? ${esc(waitingTurn.waiting.title)}</div>
+                <div style="font-size:12.5px;color:var(--fg)">${esc(waitingTurn.waiting.question)}</div>
+                ${waitingTurn.waiting.options.map((opt, idx) => `
+                  <label class="peek-option">
+                    <input type="radio" name="peek-q-opt" value="${idx}" ${state.peekSelectedOption === idx ? "checked" : ""} data-action="peek-pick-opt" data-idx="${idx}" />
+                    <span>${esc(opt)}</span>
+                  </label>
+                `).join("")}
+                <input id="peek-custom-input" class="peek-input" placeholder="补充说明（可选）…" value="${esc(state.peekCustomInput)}" />
+                <div style="display:flex;justify-content:flex-end;gap:8px">
+                  <button class="btn-choice allow" data-action="submit-peek-question" data-turn="${esc(waitingTurn.id)}" data-session="${esc(session.id)}">Submit answer in Peek</button>
+                </div>
+              </div>
+            ` : `
+              <div style="font-size:12px;color:var(--dim)">若在 Peek 内直接发送真实对话，主时间线将在最新锚点追加一条带 <span class="source-tag">from Peek</span> 的新轮次。</div>
+            `}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInspector(fixture) {
+    if (!state.inspectorOpen) return "";
+    const blockers = pendingBlockers(fixture);
+    const sessions = Object.values(fixture.sessions);
+    return `
+      <aside class="inspector-panel">
+        <div class="insp-section">
+          <div class="insp-title">Prototype State</div>
+          <div class="insp-kv"><span class="insp-k">Variant</span><span class="insp-v">${state.variant} · ${VARIANT_META[state.variant].name}</span></div>
+          <div class="insp-kv"><span class="insp-k">Chat Mode</span><span class="insp-v">${state.mode === "group" ? "Group Chat" : "Primary Chat"}</span></div>
+          <div class="insp-kv"><span class="insp-k">Theme</span><span class="insp-v">${state.theme === "light" ? "quartz-light" : "quartz-dark"}</span></div>
+          <div class="insp-kv"><span class="insp-k">Column Width</span><span class="insp-v">${state.width}px</span></div>
+          <div class="insp-kv"><span class="insp-k">Filter / Spotlight</span><span class="insp-v">${esc(state.variant === "B" ? state.filterMember : state.variant === "C" ? (state.spotlightMember || "none") : "n/a")}</span></div>
+          <div class="insp-kv"><span class="insp-k">Pending Blockers</span><span class="insp-v">${blockers.length} (off-screen: ${state.offscreenTurnIds.size})</span></div>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-title">${state.mode === "group" ? "Group Members" : "Delegated Sessions"} (${sessions.length})</div>
+          ${sessions.map((s) => {
+            const live = sessionLiveStatus(s, fixture);
+            const turns = fixture.turns.filter((t) => t.sessionId === s.id).length;
+            return `
+              <div class="insp-kv" style="font-size:11.5px;margin:4px 0">
+                <span class="insp-k">${esc(s.label)}</span>
+                <span class="insp-v">${esc(live.label)} · ${s.warm ? "warm" : "cold"} · ${turns}t</span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-title">Composer State</div>
+          <div class="insp-kv"><span class="insp-k">@pill</span><span class="insp-v">${esc(state.composerTarget?.label || "none")}</span></div>
+          <div class="insp-kv"><span class="insp-k">Quote Chips</span><span class="insp-v">${state.mode === "group" ? "disabled (Group Chat)" : state.composerQuotes.length}</span></div>
+        </div>
+
+        <div>
+          <div class="insp-title">Recent Actions</div>
+          ${state.actionLog.length ? state.actionLog.map((a) => `<div style="font-size:11px;color:var(--muted);margin:3px 0">${esc(a)}</div>`).join("") : `<div style="font-size:11px;color:var(--dim)">No actions yet</div>`}
+        </div>
+      </aside>
+    `;
+  }
+
+  function renderFloatingSwitcher() {
+    const meta = VARIANT_META[state.variant];
+    return `
+      <div class="floating-switcher" role="region" aria-label="Prototype Variant Switcher">
+        <span class="sw-tag">PROTOTYPE</span>
+        <button class="sw-arrow" data-action="prev-variant" title="Previous variant (←)">←</button>
+        <div class="sw-pills">
+          ${VARIANT_ORDER.map((k) => `
+            <button class="sw-pill ${state.variant === k ? "active" : ""}" data-action="set-variant" data-variant="${k}">${k}</button>
+          `).join("")}
+        </div>
+        <span class="sw-label">${meta.key} · ${meta.name}</span>
+        <button class="sw-arrow" data-action="next-variant" title="Next variant (→)">→</button>
+      </div>
+    `;
+  }
+
+  function render() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const fix = currentFixture();
+    const latestMap = latestTurnIdBySession(fix);
+
+    // Preserve timeline scroll position and composer focus/cursor across re-renders
+    const prevScroll = document.getElementById("timeline-scroll")?.scrollTop ?? null;
+    const prevActiveId = document.activeElement?.id || null;
+    const prevSelStart = document.activeElement?.selectionStart ?? null;
+    const prevSelEnd = document.activeElement?.selectionEnd ?? null;
+
+    let timelineInner = "";
+    if (state.variant === "A") timelineInner = renderVariantA(fix, latestMap);
+    else if (state.variant === "B") timelineInner = renderVariantB(fix, latestMap);
+    else timelineInner = renderVariantC(fix, latestMap);
+
+    const html = `
+      <header class="proto-strip">
+        <div class="proto-brand">
+          <span class="proto-badge">Issue #31</span>
+          <span>Timeline Prototype</span>
+        </div>
+
+        <div class="seg-group" aria-label="Chat Mode">
+          <button class="seg-btn ${state.mode === "primary" ? "active" : ""}" data-action="set-mode" data-mode="primary">Primary Chat</button>
+          <button class="seg-btn ${state.mode === "group" ? "active" : ""}" data-action="set-mode" data-mode="group">Group Chat</button>
+        </div>
+
+        <div class="seg-group" aria-label="Theme">
+          <button class="seg-btn ${state.theme === "light" ? "active" : ""}" data-action="set-theme" data-theme="light">quartz-light</button>
+          <button class="seg-btn ${state.theme === "dark" ? "active" : ""}" data-action="set-theme" data-theme="dark">quartz-dark</button>
+        </div>
+
+        <div class="seg-group" aria-label="Column Width">
+          <button class="seg-btn ${state.width === 380 ? "active" : ""}" data-action="set-width" data-width="380">380px</button>
+          <button class="seg-btn ${state.width === 800 ? "active" : ""}" data-action="set-width" data-width="800">800px</button>
+          <button class="seg-btn ${state.width === 1040 ? "active" : ""}" data-action="set-width" data-width="1040">1040px</button>
+        </div>
+
+        <button class="strip-btn" data-action="sim-stream">+ Stream chunk</button>
+        <button class="strip-btn ${state.offscreenInjected ? "active" : ""}" data-action="sim-offscreen">+ Off-screen approval</button>
+        <button class="strip-btn" data-action="reset-demo">Reset demo</button>
+        <span class="strip-spacer"></span>
+        <button class="strip-btn ${state.inspectorOpen ? "active" : ""}" data-action="toggle-inspector">State inspector</button>
+      </header>
+
+      <div class="workspace">
+        <main class="pane-stage">
+          <section class="loom-pane ${state.width <= 400 ? "is-narrow" : ""}" style="--col-max:${state.width}px">
+            <div class="pane-header">
+              <div class="pane-title-wrap">
+                <span class="pane-title">${esc(fix.title)}</span>
+                <span class="mode-pill">${state.mode === "group" ? "Group Chat" : "Primary Chat"}</span>
+              </div>
+              <div class="pane-meta-right">
+                <span>${state.variant} · ${VARIANT_META[state.variant].zh}</span>
+              </div>
+            </div>
+
+            ${renderStickyControlsAboveTimeline(fix)}
+
+            <div class="timeline-wrap">
+              ${renderAttentionOverlay(fix)}
+              <div class="timeline-scroll" id="timeline-scroll">
+                ${timelineInner}
+              </div>
+            </div>
+
+            ${renderAboveComposerDocks(fix)}
+            ${renderComposer(fix)}
+          </section>
+        </main>
+
+        ${renderInspector(fix)}
+      </div>
+
+      ${renderPeekModal(fix)}
+      ${state.flashText ? `<div class="flash-toast">${esc(state.flashText)}</div>` : ""}
+      ${renderFloatingSwitcher()}
+    `;
+
+    document.getElementById("app").innerHTML = html;
+
+    const scroller = document.getElementById("timeline-scroll");
+    if (scroller && prevScroll != null) scroller.scrollTop = prevScroll;
+
+    // Bind scroll listener for live off-screen detection
+    if (scroller) {
+      let scrollTick = false;
+      scroller.addEventListener("scroll", () => {
+        if (scrollTick) return;
+        scrollTick = true;
+        requestAnimationFrame(() => {
+          scrollTick = false;
+          const prevKey = [...state.offscreenTurnIds].sort().join(",");
+          computeOffscreenBlocked();
+          const nextKey = [...state.offscreenTurnIds].sort().join(",");
+          if (prevKey !== nextKey) render();
+        });
+      });
+    }
+
+    const composerEl = document.getElementById("composer-input");
+    if (composerEl) {
+      composerEl.addEventListener("input", (e) => {
+        state.composerText = e.target.value;
+        const sendBtn = document.querySelector(".send-btn");
+        if (sendBtn) {
+          const hasPayload = Boolean(state.composerText.trim() || (state.mode === "primary" && state.composerQuotes.length));
+          sendBtn.classList.toggle("muted", !hasPayload);
+        }
+        if (!state.composerTarget && state.composerText.startsWith("@")) {
+          state.composerMenuOpen = true;
+          state.composerMenuQuery = state.composerText.slice(1).split(/\s/)[0] || "";
+          state.composerMenuSel = 0;
+          render();
+          const nextEl = document.getElementById("composer-input");
+          if (nextEl) {
+            nextEl.focus();
+            nextEl.setSelectionRange(state.composerText.length, state.composerText.length);
+          }
+        }
+      });
+      composerEl.addEventListener("keydown", (e) => {
+        if (state.composerMenuOpen) {
+          const list = menuCandidates(fix);
+          if (e.key === "ArrowDown" && list.length) {
+            e.preventDefault();
+            state.composerMenuSel = (state.composerMenuSel + 1) % list.length;
+            render();
+            return;
+          }
+          if (e.key === "ArrowUp" && list.length) {
+            e.preventDefault();
+            state.composerMenuSel = (state.composerMenuSel - 1 + list.length) % list.length;
+            render();
+            return;
+          }
+          if (e.key === "Enter" && !e.shiftKey && list.length) {
+            e.preventDefault();
+            pickMentionCandidate(state.composerMenuSel);
+            return;
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            state.composerMenuOpen = false;
+            render();
+            return;
+          }
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          handleComposerSend();
+        } else if (e.key === "Escape") {
+          state.membersPopoverOpen = false;
+          state.composerMenuOpen = false;
+          render();
+        }
+      });
+    }
+
+    const peekInput = document.getElementById("peek-custom-input");
+    if (peekInput) {
+      peekInput.addEventListener("input", (e) => {
+        state.peekCustomInput = e.target.value;
+      });
+    }
+
+    if (prevActiveId && (prevActiveId === "composer-input" || prevActiveId === "peek-custom-input")) {
+      const el = document.getElementById(prevActiveId);
+      if (el) {
+        el.focus();
+        if (prevSelStart != null) el.setSelectionRange(prevSelStart, prevSelEnd ?? prevSelStart);
+      }
+    }
+  }
+
+  function setVariant(v) {
+    if (!VARIANT_META[v]) return;
+    state.variant = v;
+    state.openPopoverTurnId = null;
+    state.attentionPopoverOpen = false;
+    syncUrlVariant(v);
+    logAction(`Switched variant → ${v} (${VARIANT_META[v].name})`);
+    render();
+    computeOffscreenBlocked();
+    render();
+  }
+
+  function pickMentionCandidate(idx) {
+    const fix = currentFixture();
+    const list = menuCandidates(fix);
+    const chosen = list[idx];
+    if (!chosen) return;
+    state.composerTarget = chosen.kind === "session"
+      ? { kind: "session", sessionId: chosen.sessionId, provider: chosen.provider, label: chosen.label }
+      : { kind: "provider", provider: chosen.provider, label: chosen.label };
+    if (state.composerText.startsWith("@")) {
+      state.composerText = state.composerText.replace(/^@\S*\s?/, "");
+    }
+    state.composerMenuOpen = false;
+    state.composerMenuQuery = "";
+    logAction(`Inserted @pill ${chosen.label} (no auto-send)`);
+    render();
+    const el = document.getElementById("composer-input");
+    if (el) el.focus();
+  }
+
+  function handleComposerSend() {
+    const fix = currentFixture();
+    const text = state.composerText.trim();
+    const quotes = state.mode === "primary" ? [...state.composerQuotes] : [];
+
+    // Group Chat strong explicit @pill: pressing Enter with content and no @pill opens @ menu instead of sending
+    if (state.mode === "group" && !state.composerTarget) {
+      if (!text) return;
+      state.composerMenuOpen = true;
+      state.composerMenuQuery = text.startsWith("@") ? text.slice(1).split(/\s/)[0] || "" : "";
+      state.composerMenuSel = 0;
+      logAction("Group Chat Enter without @pill → opened @ member menu");
+      showFlash("请先选择 @成员；选中仅插入 pill，不会自动发送");
+      render();
+      return;
+    }
+
+    if (!text && !quotes.length) return;
+
+    const target = state.composerTarget;
+    if (target?.kind === "session") {
+      const s = fix.sessions[target.sessionId];
+      if (s && s.blockedReason) {
+        logAction(`Blocked dispatch to ${s.label} (draft kept)`);
+        showFlash(`${s.label} is waiting on ${s.blockedReason} — resolve or Peek first`);
+        return;
+      }
+    }
+
+    let session = null;
+    if (target) {
+      if (target.kind === "session") {
+        session = fix.sessions[target.sessionId];
+      } else {
+        const countSame = Object.values(fix.sessions).filter((s) => s.provider === target.provider).length + 1;
+        const sid = `${target.provider}-${countSame}`;
+        const label = `${target.provider} #${countSame}`;
+        session = {
+          id: sid,
+          provider: target.provider,
+          label,
+          status: "open",
+          promoted: false,
+          warm: true,
+          model: `${target.provider}-latest`,
+          ctxPct: 4,
+          mru: 10 + state.nextTurnSeq,
+          blockedReason: null,
+          sessionFile: `${sid}.jsonl`,
+        };
+        fix.sessions[sid] = session;
+      }
+      session.mru = 10 + state.nextTurnSeq;
+    }
+
+    const turnId = `new-turn-${state.nextTurnSeq++}`;
+    const newTurn = target ? {
+      id: turnId,
+      kind: state.mode === "group" ? "member" : "delegation",
+      sessionId: session.id,
+      speakerKey: session.id,
+      label: session.label,
+      provider: session.provider,
+      tsLabel: "Just now",
+      prompt: text,
+      quotes,
+      fromPeek: false,
+      status: "running",
+      activityTool: "Working…",
+      elapsedSec: 1,
+      reply: `已收到指令，正在处理：\n\n> ${text.slice(0, 120)}`,
+      model: session.model,
+      duration: null,
+    } : {
+      id: turnId,
+      kind: "primary",
+      speakerKey: "primary",
+      label: fix.primaryName,
+      roleLabel: "Primary Agent",
+      provider: fix.primaryProvider,
+      tsLabel: "Just now",
+      prompt: text,
+      quotes,
+      fromPeek: false,
+      status: "completed",
+      reply: `已记录你的主对话指令（当前为交互原型演示状态）：\n\n- 附带 Quote Chips：${quotes.length}`,
+      model: fix.primaryModel,
+      duration: "1.4s",
+      tokens: "210 tok",
+      cost: "$0.01",
+    };
+
+    fix.turns.push(newTurn);
+    state.composerText = "";
+    state.composerTarget = null;
+    if (state.mode === "primary") {
+      state.composerQuotes = [];
+      state.composerQuoteExpanded.clear();
+    }
+    logAction(`Sent to ${newTurn.label} (${newTurn.kind})`);
+    render();
+    const scroller = document.getElementById("timeline-scroll");
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  function jumpToTurn(turnId) {
+    state.attentionPopoverOpen = false;
+    state.jumpFlashTurnId = turnId;
+    if (state.variant === "B") state.filterMember = "all";
+    render();
+    const el = document.querySelector(`[data-turn-id="${turnId}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => {
+      computeOffscreenBlocked();
+      state.jumpFlashTurnId = null;
+      render();
+    }, 900);
+  }
+
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn) {
+      const insideOverlay = e.target.closest("#members-popover, #composer-menu, .mini-popover, .attention-popover");
+      if (!insideOverlay && (state.openPopoverTurnId || state.attentionPopoverOpen || state.membersPopoverOpen || state.composerMenuOpen)) {
+        state.openPopoverTurnId = null;
+        state.attentionPopoverOpen = false;
+        state.membersPopoverOpen = false;
+        state.composerMenuOpen = false;
+        render();
+      }
+      return;
+    }
+    const action = btn.dataset.action;
+    const fix = currentFixture();
+
+    switch (action) {
+      case "set-variant":
+        setVariant(btn.dataset.variant);
+        break;
+      case "prev-variant": {
+        const idx = VARIANT_ORDER.indexOf(state.variant);
+        setVariant(VARIANT_ORDER[(idx - 1 + VARIANT_ORDER.length) % VARIANT_ORDER.length]);
+        break;
+      }
+      case "next-variant": {
+        const idx = VARIANT_ORDER.indexOf(state.variant);
+        setVariant(VARIANT_ORDER[(idx + 1) % VARIANT_ORDER.length]);
+        break;
+      }
+      case "set-mode":
+        state.mode = btn.dataset.mode;
+        state.filterMember = "all";
+        state.spotlightMember = null;
+        state.composerTarget = null;
+        state.composerQuotes = [];
+        state.composerMenuOpen = false;
+        state.membersPopoverOpen = false;
+        state.openPopoverTurnId = null;
+        state.offscreenInjected = false;
+        logAction(`Switched mode → ${state.mode}`);
+        render();
+        setTimeout(() => { computeOffscreenBlocked(); render(); }, 30);
+        break;
+      case "set-theme":
+        state.theme = btn.dataset.theme;
+        logAction(`Switched theme → quartz-${state.theme}`);
+        render();
+        break;
+      case "set-width":
+        state.width = Number(btn.dataset.width);
+        logAction(`Set column width → ${state.width}px`);
+        render();
+        setTimeout(() => { computeOffscreenBlocked(); render(); }, 60);
+        break;
+      case "toggle-inspector":
+        state.inspectorOpen = !state.inspectorOpen;
+        render();
+        break;
+      case "reset-demo":
+        state.fixtures.primary = buildPrimaryFixture();
+        state.fixtures.group = buildGroupFixture();
+        state.expandedWorkGroups.clear();
+        state.expandedQuotes.clear();
+        state.expandedReplies.clear();
+        state.foldedRepliesB.clear();
+        state.filterMember = "all";
+        state.spotlightMember = null;
+        state.composerText = "";
+        state.composerTarget = null;
+        state.composerQuotes = [];
+        state.offscreenInjected = false;
+        state.peekSessionId = null;
+        logAction("Reset demo fixtures");
+        showFlash("Demo reset");
+        render();
+        break;
+      case "sim-stream": {
+        const agyTurn = fix.turns.find((t) => t.provider === "agy");
+        if (agyTurn) {
+          if (agyTurn.status === "stopped") {
+            showFlash("agy #1 is Stopped — Reset demo to stream again");
+            break;
+          }
+          agyTurn.status = "running";
+          agyTurn.elapsedSec = (agyTurn.elapsedSec ?? 12) + 3;
+          agyTurn.reply += "\n- 追加流式片段：验证高度测量增量与 `bottom(0)` 锚定在多列宽下无回弹跳动。";
+          logAction("Appended stream chunk to agy #1");
+          render();
+        }
+        break;
+      }
+      case "sim-offscreen": {
+        const earlyTurn = fix.turns.find((t) => t.offscreenCapable);
+        if (earlyTurn) {
+          if (!state.offscreenInjected) {
+            state.offscreenInjected = true;
+            earlyTurn._savedStatus = earlyTurn.status;
+            earlyTurn.status = "blocked";
+            earlyTurn.approval = {
+              id: `perm-offscreen-${earlyTurn.id}`,
+              kind: "permission",
+              title: "Approve file write outside src/",
+              command: "git status --short && node scripts/check.mjs --static",
+              choices: [
+                { id: "allow", label: "Allow", kind: "allow" },
+                { id: "deny", label: "Deny", kind: "deny" },
+              ],
+            };
+            const scroller = document.getElementById("timeline-scroll");
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+            logAction(`Triggered off-screen approval on ${earlyTurn.label}`);
+            showFlash(`已向顶部 ${earlyTurn.label} 注入待审批请求`);
+          } else {
+            state.offscreenInjected = false;
+            earlyTurn.status = earlyTurn._savedStatus || "completed";
+            delete earlyTurn.approval;
+            logAction("Cleared simulated off-screen approval");
+          }
+          render();
+          setTimeout(() => { computeOffscreenBlocked(); render(); }, 30);
+        }
+        break;
+      }
+      case "toggle-workgroup": {
+        const tid = btn.dataset.turn;
+        if (state.expandedWorkGroups.has(tid)) state.expandedWorkGroups.delete(tid);
+        else state.expandedWorkGroups.add(tid);
+        render();
+        break;
+      }
+      case "toggle-quote": {
+        const key = btn.dataset.key;
+        if (state.expandedQuotes.has(key)) state.expandedQuotes.delete(key);
+        else state.expandedQuotes.add(key);
+        render();
+        break;
+      }
+      case "toggle-reply-expand": {
+        const tid = btn.dataset.turn;
+        if (state.expandedReplies.has(tid)) state.expandedReplies.delete(tid);
+        else state.expandedReplies.add(tid);
+        render();
+        break;
+      }
+      case "toggle-reply-fold-b": {
+        const tid = btn.dataset.turn;
+        if (state.foldedRepliesB.has(tid)) state.foldedRepliesB.delete(tid);
+        else state.foldedRepliesB.add(tid);
+        render();
+        break;
+      }
+      case "toggle-turn-popover": {
+        const tid = btn.dataset.turn;
+        state.openPopoverTurnId = state.openPopoverTurnId === tid ? null : tid;
+        render();
+        break;
+      }
+      case "toggle-attention-popover":
+        state.attentionPopoverOpen = !state.attentionPopoverOpen;
+        render();
+        break;
+      case "jump-turn":
+        jumpToTurn(btn.dataset.turn);
+        break;
+      case "set-filter":
+        state.filterMember = btn.dataset.member;
+        logAction(`Filtered Variant B → ${state.filterMember}`);
+        render();
+        break;
+      case "toggle-spotlight": {
+        if (state.variant !== "C") {
+          const sid = btn.dataset.session;
+          if (sid) { state.peekSessionId = sid; render(); }
+          break;
+        }
+        const key = btn.dataset.speaker;
+        state.spotlightMember = state.spotlightMember === key ? null : key;
+        logAction(`Spotlight → ${state.spotlightMember || "off"}`);
+        render();
+        break;
+      }
+      case "clear-spotlight":
+        state.spotlightMember = null;
+        render();
+        break;
+      case "approve-choice": {
+        const turn = fix.turns.find((t) => t.id === btn.dataset.turn);
+        if (!turn) break;
+        const choice = btn.dataset.choice;
+        const session = turn.sessionId ? fix.sessions[turn.sessionId] : null;
+        delete turn.approval;
+        if (turn.id.startsWith("p-turn-2") || turn.id.startsWith("g-turn-2")) state.offscreenInjected = false;
+        if (choice === "deny") {
+          turn.status = "failed";
+          turn.error = "Permission declined by user.";
+          if (session) session.blockedReason = null;
+          logAction(`Denied permission on ${turn.label}`);
+          render();
+          setTimeout(() => { computeOffscreenBlocked(); render(); }, 30);
+        } else {
+          turn.status = "running";
+          turn.activityTool = "Finishing approved command…";
+          turn.elapsedSec = 1;
+          if (session) session.blockedReason = null;
+          logAction(`Approved (${choice}) on ${turn.label}`);
+          render();
+          setTimeout(() => {
+            if (turn.status === "running") {
+              turn.status = "completed";
+              turn.reply = "命令已通过审批并执行完成，校验全部通过（0 errors）。";
+              turn.duration = "2.6s";
+              render();
+              computeOffscreenBlocked();
+              render();
+            }
+          }, 850);
+        }
+        break;
+      }
+      case "stop-turn": {
+        const turn = fix.turns.find((t) => t.id === btn.dataset.turn);
+        if (turn) {
+          fix.turns.forEach((t) => {
+            if (t.sessionId === turn.sessionId && (t.status === "running" || t.status === "starting" || t.status === "queued")) {
+              t.status = "stopped";
+              t.reply = "";
+            }
+          });
+          logAction(`Stopped ${turn.label} (no half-baked streaming text kept)`);
+          showFlash(`Stopped ${turn.label}`);
+          render();
+        }
+        break;
+      }
+      case "stop-session": {
+        const sid = btn.dataset.session;
+        fix.turns.forEach((t) => {
+          if (t.sessionId === sid && (t.status === "running" || t.status === "starting" || t.status === "queued")) {
+            t.status = "stopped";
+            t.reply = "";
+          }
+        });
+        logAction(`Stopped session ${sid}`);
+        render();
+        break;
+      }
+      case "peek":
+        state.peekSessionId = btn.dataset.session;
+        state.openPopoverTurnId = null;
+        logAction(`Opened Peek for ${state.peekSessionId}`);
+        render();
+        break;
+      case "close-peek":
+      case "close-peek-backdrop":
+        state.peekSessionId = null;
+        render();
+        break;
+      case "peek-pick-opt":
+        state.peekSelectedOption = Number(btn.dataset.idx);
+        break;
+      case "submit-peek-question": {
+        const turn = fix.turns.find((t) => t.id === btn.dataset.turn);
+        const session = fix.sessions[btn.dataset.session];
+        if (turn) {
+          const picked = turn.waiting?.options?.[state.peekSelectedOption] || "Confirmed";
+          const note = state.peekCustomInput.trim();
+          delete turn.waiting;
+          turn.status = "completed";
+          turn.reply = `已收到 Peek 表单确认（**${picked}**${note ? ` · ${note}` : ""}），后续规则已对齐并完成输出。`;
+          turn.duration = "3.4s";
+        }
+        if (session) session.blockedReason = null;
+        state.peekSessionId = null;
+        state.peekCustomInput = "";
+        logAction(`Answered Peek question for ${session?.label}`);
+        showFlash("Submitted answer in Peek");
+        render();
+        setTimeout(() => { computeOffscreenBlocked(); render(); }, 30);
+        break;
+      }
+      case "close-session": {
+        const s = fix.sessions[btn.dataset.session];
+        if (s) {
+          s.status = "closed";
+          s.warm = false;
+          s.blockedReason = null;
+          fix.turns.forEach((t) => {
+            if (t.sessionId === s.id && (t.status === "running" || t.status === "starting" || t.status === "queued")) {
+              t.status = "stopped";
+              t.reply = "";
+            }
+          });
+          if (state.composerTarget?.sessionId === s.id) state.composerTarget = null;
+          state.openPopoverTurnId = null;
+          logAction(`Closed ${s.label} (history retained)`);
+          showFlash(`Closed ${s.label} · history retained`);
+          render();
+        }
+        break;
+      }
+      case "reopen": {
+        const s = fix.sessions[btn.dataset.session];
+        if (s) {
+          s.status = "open";
+          s.warm = false; // Cold open — does NOT force-launch host or open Peek
+          s.mru = 10 + state.nextTurnSeq++;
+          logAction(`Reopened ${s.label} as cold open (no forced Peek)`);
+          showFlash(`${s.label} reopened (cold) — ready for @mention`);
+          render();
+        }
+        break;
+      }
+      case "promote": {
+        const s = fix.sessions[btn.dataset.session];
+        if (s) {
+          s.promoted = true;
+          s.blockedReason = null;
+          if (state.composerTarget?.sessionId === s.id) state.composerTarget = null;
+          state.openPopoverTurnId = null;
+          state.peekSessionId = null;
+          logAction(`Promoted ${s.label} to independent tab (fully decoupled)`);
+          showFlash(`Promoted ${s.label} into independent tab (decoupled)`);
+          render();
+        }
+        break;
+      }
+      case "open-tab": {
+        const s = fix.sessions[btn.dataset.session];
+        logAction(`Focused promoted tab for ${s?.label || btn.dataset.session}`);
+        showFlash(`Focused independent tab: ${s?.label || btn.dataset.session}`);
+        break;
+      }
+      case "quote-turn": {
+        if (state.mode !== "primary") break;
+        const turn = fix.turns.find((t) => t.id === btn.dataset.turn);
+        if (!turn) break;
+        const id = `cq-${turn.id}`;
+        if (!state.composerQuotes.some((q) => q.id === id)) {
+          state.composerQuotes.push({
+            id,
+            source: turn.kind === "primary" ? "Primary Agent" : "Delegation Run",
+            label: `${turn.label} · ${turn.tsLabel}`,
+            text: turn.reply || turn.error || "",
+          });
+          logAction(`Added Quote Chip from ${turn.label}`);
+          showFlash(`Quoted ${turn.label} into Composer`);
+          render();
+        }
+        break;
+      }
+      case "toggle-composer-quote": {
+        const qid = btn.dataset.qid;
+        if (state.composerQuoteExpanded.has(qid)) state.composerQuoteExpanded.delete(qid);
+        else state.composerQuoteExpanded.add(qid);
+        render();
+        break;
+      }
+      case "remove-composer-quote":
+        state.composerQuotes = state.composerQuotes.filter((q) => q.id !== btn.dataset.qid);
+        state.composerQuoteExpanded.delete(btn.dataset.qid);
+        render();
+        break;
+      case "copy-turn":
+      case "copy-prompt":
+        showFlash("Copied plain text to clipboard");
+        logAction("Copied turn text");
+        break;
+      case "edit-resend": {
+        const turn = fix.turns.find((t) => t.id === btn.dataset.turn);
+        if (!turn) break;
+        state.composerText = turn.prompt;
+        if (state.mode === "primary" && turn.quotes?.length) {
+          state.composerQuotes = turn.quotes.map((q) => ({ ...q }));
+        }
+        if (turn.sessionId) {
+          const s = fix.sessions[turn.sessionId];
+          if (s && s.status === "open" && !s.promoted) {
+            state.composerTarget = { kind: "session", sessionId: s.id, provider: s.provider, label: s.label };
+          } else {
+            state.composerTarget = null;
+            state.composerMenuOpen = true;
+            state.composerMenuQuery = "";
+            showFlash(`${s?.label || "Member"} is ${s?.promoted ? "promoted to a tab" : "closed"} — choose a new target`);
+          }
+        } else {
+          state.composerTarget = null;
+        }
+        logAction(`Loaded turn ${turn.id} into Composer for editResend`);
+        render();
+        document.getElementById("composer-input")?.focus();
+        break;
+      }
+      case "toggle-mention-menu":
+        state.composerMenuOpen = !state.composerMenuOpen;
+        state.composerMenuQuery = "";
+        state.composerMenuSel = 0;
+        render();
+        break;
+      case "pick-mention":
+        pickMentionCandidate(Number(btn.dataset.idx));
+        break;
+      case "remove-composer-pill":
+        state.composerTarget = null;
+        render();
+        document.getElementById("composer-input")?.focus();
+        break;
+      case "select-member-chip": {
+        const s = fix.sessions[btn.dataset.session];
+        if (s) {
+          state.composerTarget = { kind: "session", sessionId: s.id, provider: s.provider, label: s.label };
+          state.membersPopoverOpen = false;
+          logAction(`Clicked footer chip → inserted @${s.label} pill`);
+          render();
+          document.getElementById("composer-input")?.focus();
+        }
+        break;
+      }
+      case "toggle-members-popover":
+        state.membersPopoverOpen = !state.membersPopoverOpen;
+        state.composerMenuOpen = false;
+        render();
+        break;
+      case "insert-new-member": {
+        const p = PROVIDERS.find((x) => x.id === btn.dataset.provider);
+        if (p) {
+          state.composerTarget = { kind: "provider", provider: p.id, label: `New member · ${p.label}` };
+          state.membersPopoverOpen = false;
+          logAction(`Inserted New member · ${p.label} pill`);
+          render();
+          document.getElementById("composer-input")?.focus();
+        }
+        break;
+      }
+      case "toggle-auto":
+        fix.autoEnabled = !fix.autoEnabled;
+        logAction(`Toggled Auto delegation → ${fix.autoEnabled ? "on" : "off"}`);
+        render();
+        break;
+      case "send-composer":
+        handleComposerSend();
+        break;
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const tag = document.activeElement?.tagName?.toLowerCase();
+    const editing = tag === "input" || tag === "textarea" || tag === "select" || document.activeElement?.isContentEditable;
+    if (e.key === "Escape" && state.peekSessionId) {
+      state.peekSessionId = null;
+      render();
+      return;
+    }
+    if (editing) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const idx = VARIANT_ORDER.indexOf(state.variant);
+      setVariant(VARIANT_ORDER[(idx - 1 + VARIANT_ORDER.length) % VARIANT_ORDER.length]);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const idx = VARIANT_ORDER.indexOf(state.variant);
+      setVariant(VARIANT_ORDER[(idx + 1) % VARIANT_ORDER.length]);
+    }
+  });
+
+  // Live activity elapsed seconds ticker (updates DOM nodes in place to avoid interrupting typing/hover)
+  setInterval(() => {
+    const fix = currentFixture();
+    for (const t of fix.turns) {
+      if (t.status === "running") {
+        t.elapsedSec = (t.elapsedSec ?? 0) + 1;
+        const el = document.querySelector(`[data-elapsed-turn="${t.id}"]`);
+        if (el) el.textContent = `· ${t.elapsedSec}s`;
+      }
+    }
+  }, 1000);
+
+  render();
+  setTimeout(() => {
+    computeOffscreenBlocked();
+    render();
+  }, 50);
+})();
+</script>
+</body>
+</html>

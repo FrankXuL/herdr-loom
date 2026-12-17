@@ -9,6 +9,7 @@ import { v_flex, h_flex, Popover } from "gpui-base";
 import { MOD, alpha, count, icon, money, providerIcon, spans, spansText, unwrapHc } from "./util.js";
 import { withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
+import { GROUP_TITLE, MEMBER_WORD, byRecentActivity } from "./group-rules.js";
 
 const STATUS_MAX = 28;
 const STATUS_W = (text) => Math.min(STATUS_MAX, [...text].length) * 6.3 + 18;
@@ -394,7 +395,6 @@ export function branchChip(v, t, { width }) {
 
 // ---- a Group Chat's footer: the roster, not the Primary Agent's settings ----
 
-const memberWord = { working: "Working", blocked: "Needs you", idle: "Idle", cold: "Cold", closed: "Cold" };
 const providerLabel = (provider) => String(provider ?? "").replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 const CHIP_W = (label) => 34 + [...String(label ?? "")].length * 6.4;
 
@@ -403,7 +403,7 @@ const CHIP_W = (label) => 34 + [...String(label ?? "")].length * 6.4;
 // whole width is the roster's.
 export function footerMembers(members = [], { width = 600 } = {}) {
   const list = (members ?? []).filter((entry) => entry.status === "open" && !entry.promoted)
-    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
+    .slice().sort(byRecentActivity);
   const room = Math.max(0, width - 56); // the +N trigger and the gaps
   const chips = [];
   let used = 0;
@@ -421,10 +421,8 @@ export function footerMembers(members = [], { width = 600 } = {}) {
 // promoted members (Reopen / Open tab).
 export function memberSections({ members = [], providers = [] } = {}) {
   const roster = members ?? [];
-  const active = roster.filter((entry) => entry.status === "open" && !entry.promoted)
-    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
-  const history = roster.filter((entry) => entry.status !== "open" || entry.promoted)
-    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+  const active = roster.filter((entry) => entry.status === "open" && !entry.promoted).slice().sort(byRecentActivity);
+  const history = roster.filter((entry) => entry.status !== "open" || entry.promoted).slice().sort(byRecentActivity);
   return [
     {
       kind: "active", title: "Active members",
@@ -454,10 +452,10 @@ export function memberSections({ members = [], providers = [] } = {}) {
 // The empty Group Chat: what it is, who is already here, where it runs.
 export function groupEmptyStateText({ cwd = "", members = [] } = {}) {
   const names = (members ?? []).filter((entry) => entry.status === "open" && !entry.promoted)
-    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal)
+    .slice().sort(byRecentActivity)
     .map((entry) => `@${entry.label}`).join(", ");
   const where = String(cwd ?? "");
-  return ["Group Chat", names, where].filter(Boolean).join(" · ");
+  return [GROUP_TITLE, names, where].filter(Boolean).join(" · ");
 }
 
 // The Group Chat's footer row: the member bar and its popover trigger. Every
@@ -466,7 +464,7 @@ export function groupFooter(v, t, { width }) {
   const roster = v.group?.roster?.() ?? [];
   const { chips, overflow } = footerMembers(roster, { width });
   const shown = chips.map((chip) => chipEl(`member-chip-${chip.id}`, t, {
-    tip: `${chip.label} · ${memberWord[chip.state] ?? "Cold"}${chip.model ? ` · ${chip.model}` : ""}${chip.usage?.percent != null ? ` · ${Math.round(chip.usage.percent)}% context` : ""} · click to address`,
+    tip: `${chip.label} · ${MEMBER_WORD[chip.state] ?? "Cold"}${chip.model ? ` · ${chip.model}` : ""}${chip.usage?.percent != null ? ` · ${Math.round(chip.usage.percent)}% context` : ""} · click to address`,
     onClick: (_e, cx) => v.groupControl(`member:pill:${chip.id}`, cx),
   }).when(width < 260, (e) => e.px(6)).hover((s) => s.bg(t.hover))
     .child(icon("bot", 12)).child(div().max_w(width < 260 ? 64 : 120).truncate().child(chip.label)));
@@ -501,7 +499,7 @@ function membersPopover(v, t, roster) {
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(entry.label));
     el = entry.kind === "provider"
       ? el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("New member"))
-      : el.child(div().flex_none().text_size(10.5).text_color(memberStateColor(entry.state, t)).child(memberWord[entry.state] ?? "Cold"));
+      : el.child(div().flex_none().text_size(10.5).text_color(memberStateColor(entry.state, t)).child(MEMBER_WORD[entry.state] ?? "Cold"));
     for (const action of entry.actions) el = el.child(button(entry, action));
     return el;
   };

@@ -11,6 +11,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { icon, plural, uiScale } from "./util.js";
 import { rank } from "./composer.js";
 import { PLATFORM } from "./platform.js";
+import { MEMBER_WORD } from "./group-rules.js";
 
 export const ROWS = 8;
 const ROW_H = 28;
@@ -116,7 +117,6 @@ function defaultProviderLabel(provider) {
 }
 
 const SOURCE = { builtin: "", extension: "ext", prompt: "prompt", skill: "skill" };
-const MEMBER_WORD = { working: "Working", blocked: "Needs you", idle: "Idle", cold: "Cold", closed: "Closed" };
 
 // The card every menu and picker sits in. `o`: {id, onWheel(dy, cx), onOutside(cx)}; dy in layout px.
 function card(t, o) {

@@ -167,7 +167,7 @@ test("a Group Chat splits beside the source pane as a peer Chat with no provider
     panes: () => panes,
     spaces: () => [{ id: "space-1", machine: null, folder: "/space/fallback", tabs: [{ id: "tab-1" }] }],
     readLayoutDoc: async () => doc,
-    hexId: () => "9f3a1c2d",
+    newGroupId: () => "g-9f3a1c2d",
     run: (name, args) => {
       calls.push([name, args]);
       if (name === "pane.split") {

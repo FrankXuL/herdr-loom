@@ -10,6 +10,7 @@
 // the injected `GroupStore` io and `files`, time through `now`.
 
 import { stripClientEnvelopes } from "./autonomous-delegation.js";
+import { GROUP_TITLE, byRecentActivity, groupTitleText } from "./group-rules.js";
 import { composeGroupMessage, encodeGroupContext, loadGroupContextLimits, stripGroupContext } from "./group-context.js";
 import { permissionDialog, waitingDialog } from "./delegation.js";
 
@@ -22,7 +23,7 @@ export function activeMembers(members = []) {
   return (members ?? [])
     .filter((m) => m && m.status === "open" && !m.promoted)
     .slice()
-    .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
+    .sort(byRecentActivity);
 }
 
 // A `--no-parent` member host whose Group Chat has no open pane any more
@@ -202,27 +203,19 @@ export function gitDirFrom(text) {
 // no workbench consumer has to (spec #34 2D-2/2D-3). Pure: the view adds its own
 // place in the layout and publishes the entry.
 
-export const GROUP_DEFAULT_TITLE = "Group Chat";
-// 32 characters is the budget a Chat already gives its own tab name (renameTab).
-const TITLE_MAX = 32;
-
-function titleText(text) {
-  const line = String(text ?? "").replace(/\s+/g, " ").trim();
-  if (!line) return "";
-  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1).trimEnd()}…` : line;
-}
+export const GROUP_DEFAULT_TITLE = GROUP_TITLE;
 
 // A Group Chat's name: a locked rename, else the first thing the person asked,
 // else the default. A host `/builtin` is not an instruction.
 export function groupTitle(snapshot) {
-  const locked = snapshot?.titleLocked === true ? titleText(snapshot.title) : "";
+  const locked = snapshot?.titleLocked === true ? groupTitleText(snapshot.title) : "";
   if (locked) return locked;
   for (const turn of Array.isArray(snapshot?.turns) ? snapshot.turns : []) {
     const text = readableMemberText(turn?.text).trim();
     if (!text || hostBuiltin(text)) continue;
-    return titleText(text);
+    return groupTitleText(text);
   }
-  return titleText(snapshot?.title) || GROUP_DEFAULT_TITLE;
+  return groupTitleText(snapshot?.title) || GROUP_DEFAULT_TITLE;
 }
 
 // A Group Chat's status: blocked > working > done > idle, `done` only while the
@@ -887,7 +880,7 @@ export class GroupController {
   // memory until the first Member Turn creates the file, durable and locked after.
   async rename(title) {
     if (this.closed) return null;
-    const name = titleText(title);
+    const name = groupTitleText(title);
     if (!name) return null;
     const snapshot = await this.store.rename?.(name);
     this.onChange();

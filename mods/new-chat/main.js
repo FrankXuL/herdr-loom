@@ -33,6 +33,8 @@ import os from "os";
 import { UpdateQuestion, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { captureSplitOrigin, splitNewChat } from "./split-chat.js";
 import { providerChoices, readProviderRegistry } from "./providers.js";
+import { newGroupId } from "../chat/groups.js";
+import { GROUP_TITLE } from "../chat/group-rules.js";
 
 // `n` random hex digits (chat's util.js has the same: mods can't import each other). Buffer.toString("hex") comes back empty in the app's runtime on Windows (Herdr 0.1.18):
 // randomUUID there, else Math.random (ids, not secrets).
@@ -52,7 +54,7 @@ const TERMINAL = { id: "terminal", label: "Terminal", icon: "terminal", tint: tr
 // The Group Chat glyph (the tab strip, the sidebar and this row share it: mods can't import each other).
 const GROUP_ICON = "mods/wb-tabs/group.svg";
 // A Group Chat is a peer Chat with no Primary Agent: no provider, no installed agent to wait for.
-const GROUP = { id: "group", label: "Group Chat", icon: null, iconPath: GROUP_ICON, tint: true, letter: "g", isGroup: true };
+const GROUP = { id: "group", label: GROUP_TITLE, icon: null, iconPath: GROUP_ICON, tint: true, letter: "g", isGroup: true };
 const FALLBACK_CHOICES = [GROUP, TERMINAL];
 const PREFS = () => `${appHome()}/data/herdr-chat/launcher.json`;
 const PROVIDERS_CACHE = "new-chat.providers";
@@ -104,7 +106,7 @@ async function openGroup() {
   const [what, machine] = f?.pane === null ? ["This terminal", machineOf(f.terminal)] : ["This space", space?.machine ?? null];
   if (machine) throw new Error(`${what} is on ${machine}: chats run on this computer only.`);
   const cwd = f?.cwd || space?.folder || null;
-  const chat = `g-${hexId(8)}`;
+  const chat = newGroupId();
   run("tab.new", { name: GROUP.label, mod: "chat", props: { chat, mode: "group", ...(cwd ? { cwd } : {}) } });
   await rememberLast(GROUP.id);
 }
@@ -463,7 +465,7 @@ export default class NewChat extends View {
     const choice = list[i];
     const overlay = props()?.overlay;
     cx.spawn(async () => {
-      const api = { panes, spaces, run, hexId, sleep: (ms) => cx.sleep(ms), rememberLast, win: WIN, exec, appHome, readTextFile, fs };
+      const api = { panes, spaces, run, hexId, newGroupId, sleep: (ms) => cx.sleep(ms), rememberLast, win: WIN, exec, appHome, readTextFile, fs };
       try {
         if (choice.isGroup) await splitNewGroup(this.splitOrigin, api);
         else await splitNewChat(choice.id, this.splitOrigin, api);

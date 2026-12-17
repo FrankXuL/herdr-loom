@@ -40,6 +40,7 @@ import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegat
 import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { stripGroupContext } from "./group-context.js";
+import { GROUP_TITLE, groupTitleText as clampGroupTitle } from "./group-rules.js";
 import { GroupStore } from "./groups.js";
 import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps, readableMemberText } from "./group-controller.js";
 import { Store } from "./store.js";
@@ -316,7 +317,7 @@ async function openChatTab({ chat, subagent, provider, cwd, name, space, session
     return `tab ${open.tab} already has it`;
   }
   const title = name || chat;
-  run("tab.new", { name: title.length > 32 ? title.slice(0, 31) + "…" : title, ...(space ? { space } : {}), mod: MOD,
+  run("tab.new", { name: clampGroupTitle(title), ...(space ? { space } : {}), mod: MOD,
     props: { chat, ...(subagent ? { subagent } : {}), ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}), ...(session ? { session } : {}) } });
   return `new tab in ${space ?? "the focused space"}`;
 }
@@ -631,7 +632,7 @@ export default class HerdrChat extends View {
   // What the chat is called: the session's name, an extension's title, else
   // the first thing the person asked (trimmed), else "New chat".
   displayName() {
-    if (this.groupMode) return "Group Chat";
+    if (this.groupMode) return GROUP_TITLE;
     const s = this.store.state;
     if (s.sessionName) return s.sessionName;
     if (s.title) return s.title;
@@ -1764,7 +1765,7 @@ export default class HerdrChat extends View {
   // The Group Chat's name as its own header shows it: the person's locked rename
   // first, else the title the runtime derived from the first instruction.
   groupTitleText() {
-    return this.group?.entry?.()?.title || "Group Chat";
+    return this.group?.entry?.()?.title || GROUP_TITLE;
   }
 
   // The person's name for this Group Chat (spec #34 story 45): an input over the

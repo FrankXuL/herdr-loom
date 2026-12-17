@@ -8,6 +8,7 @@ import test from "node:test";
 import { GROUP_DEFAULT_TITLE, GroupController } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
 import { GROUP_TITLE, groupTabTitle } from "../mods/wb-tabs/groups.js";
+import { MEMBER_WORD, byRecentActivity } from "../mods/chat/group-rules.js";
 
 // The person's own name for a Group Chat (spec #34 story 45 / 2C): it is buffered
 // before the first Member Turn, persisted with the lock once the file exists, and
@@ -158,10 +159,11 @@ function fakeElement() {
 
 const { membersPopover } = new Function(
   "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money", "providerIcon",
-  "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps",
+  "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "GROUP_TITLE", "MEMBER_WORD", "byRecentActivity",
   `${chromeBody}\nreturn { membersPopover };`,
 )(fakeElement, fakeElement, fakeElement, fakeElement, { new: () => fakeElement() }, "chat", () => "", String,
-  () => fakeElement(), String, () => fakeElement(), () => fakeElement(), () => "", () => ({}), (x) => x, () => fakeElement(), () => fakeElement());
+  () => fakeElement(), String, () => fakeElement(), () => fakeElement(), () => "", () => ({}), (x) => x, () => fakeElement(), () => fakeElement(),
+  GROUP_TITLE, MEMBER_WORD, byRecentActivity);
 
 const theme = {
   border: "#ddd", popover: "#fff", surface: "#fff", hover: "#eee", muted: "#777", foreground: "#111",

@@ -16,6 +16,7 @@
 // rewritten (the person's history is more valuable than our guess at it).
 
 import { randomUUID } from "crypto";
+import { groupFileName } from "./group-file.js";
 
 export const GROUP_VERSION = 1;
 // One serialized write plus this many CAS retries before a write is abandoned.
@@ -43,12 +44,7 @@ export const newGroupId = () => `g-${hexId(8)}`;
 export const newMemberId = () => `s-${hexId(8)}`;
 export const newTurnId = () => `t-${hexId(8)}`;
 
-const safePart = (value, max) => String(value ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, max);
-
-// One snapshot per Group Chat: reopening a `groupId` always lands on the same file.
-export function groupFileName(groupId) {
-  return `${safePart(groupId, 80) || "group"}.json`;
-}
+export { groupFileName } from "./group-file.js";
 
 function optionalText(value) {
   return typeof value === "string" && value ? value : null;

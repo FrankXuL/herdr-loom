@@ -441,3 +441,34 @@ test("the Primary Agent reply grows a speaker header once the Chat has delegatio
   const bare = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, false);
   assert.doesNotMatch(allText(bare), /Primary Agent/, "a pure Primary Chat stays headerless");
 });
+
+test("a closed Delegated Session's speaker header is not a door back into it", () => {
+  const run = { id: "run-c", ts: 1_000, provider: "codex", label: "codex #1", status: "completed", result: "Done." };
+  const closed = { id: "s-1", provider: "codex", label: "codex #1", status: "closed", promoted: false, reopenable: true, resumable: false };
+  const peeked = [];
+
+  const element = render(replyRow(run), context({ delegationSession: () => closed, peekDelegation: (id) => peeked.push(id) }));
+  const head = allNodes(element).find((node) => node._id === "delegation-run-c");
+  assert.equal(Object.hasOwn(head ?? {}, "onClick"), false, "clicking the header of a closed session does nothing (spec #34 story 17)");
+  assert.equal(head?._props.cursor_pointer, undefined, "and it does not even look clickable");
+  assert.match(allText(element), /Closed/);
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-reopen-run-c"), true,
+    "the Reopen button is the one way back");
+  assert.deepEqual(peeked, []);
+});
+
+test("a warm or promoted session's speaker header still jumps to it", () => {
+  const run = { id: "run-w", ts: 1_000, provider: "codex", label: "codex #1", sessionId: "s-1", status: "completed", result: "Done." };
+  const warm = { id: "s-1", provider: "codex", label: "codex #1", status: "open", promoted: false, reopenable: false, resumable: true, terminal: "t-1" };
+  const peeked = [];
+  const element = render(replyRow(run), context({ delegationSession: () => warm, peekDelegation: (id) => peeked.push(id) }));
+  const head = allNodes(element).find((node) => node._id === "delegation-run-w");
+  assert.equal(Object.hasOwn(head ?? {}, "onClick"), true, "a warm session's header opens Peek");
+  head.onClick({}, {});
+  assert.deepEqual(peeked, ["s-1"]);
+
+  const promoted = { ...warm, promoted: true };
+  const inTab = render(replyRow(run), context({ delegationSession: () => promoted }));
+  assert.equal(Object.hasOwn(allNodes(inTab).find((node) => node._id === "delegation-run-w") ?? {}, "onClick"), true,
+    "a promoted session's header focuses its tab");
+});

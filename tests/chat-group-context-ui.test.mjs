@@ -68,16 +68,19 @@ function extractMethod(source, signature, bindings = {}) {
   const start = source.indexOf(signature);
   assert.ok(start >= 0, `could not find method ${signature}`);
   const open = source.indexOf("{", start);
-  let depth = 0, quote = null, escaped = false;
+  let depth = 0, quote = null, escaped = false, lineComment = false;
   let end = -1;
   for (let i = open; i < source.length; i++) {
-    const ch = source[i];
+    const ch = source[i], next = source[i + 1];
+    // A comment may hold an apostrophe; it must never open a string.
+    if (lineComment) { if (ch === "\n") lineComment = false; continue; }
     if (quote) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
       else if (ch === quote) quote = null;
       continue;
     }
+    if (ch === "/" && next === "/") { lineComment = true; i++; continue; }
     if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
     if (ch === "{") depth++;
     else if (ch === "}" && --depth === 0) { end = i + 1; break; }
@@ -118,8 +121,13 @@ test("Composer recall in a member's Peek shows the prompt without the envelope",
     store: { sentPrompts: () => [`second\n\n${ENVELOPE}`, "first"] },
   });
   assert.deepEqual(history, ["second", "first"]);
-  const group = promptHistory.call({ groupMode: true, group: { sentPrompts: () => ["group prompt"] } });
-  assert.deepEqual(group, ["group prompt"]);
+  const pill = { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" };
+  const group = promptHistory.call({
+    groupMode: true,
+    group: { sentPrompts: () => [{ text: "group prompt", memberId: "s-1", label: "codex #1" }], pill: () => pill },
+  });
+  assert.deepEqual(group, [{ text: "group prompt", memberId: "s-1", label: "codex #1", target: pill }],
+    "a recalled Group Chat prompt remembers the member it was addressed to");
 });
 
 // ── the rendered chip ────────────────────────────────────────────────────────

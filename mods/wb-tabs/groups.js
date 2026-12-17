@@ -54,14 +54,19 @@ export function isGroupTab(tabId, entries = [], panes = []) {
 }
 
 /**
- * What a group tab is called: the title the chat runtime derived from the first stripped user
- * instruction (or the person's rename, which locks it), clamped to a tab's 32 characters; else
- * whatever the tab already carries, unless that is the launcher's default or an automatic `tb<N>`.
+ * What a group tab is called. A locked rename is the person's own name and always wins; a tab the
+ * person renamed by hand keeps that name over the auto-derived one; else the title the chat runtime
+ * derived from the first stripped user instruction, clamped to a tab's 32 characters, else whatever
+ * the tab already carries, unless that is the launcher's default or an automatic `tb<N>`.
  */
 export function groupTabTitle(name, entry) {
   const title = typeof entry?.title === "string" ? entry.title.trim() : "";
+  const mine = typeof name === "string" ? name.trim() : "";
+  const theirs = mine && !/^tb\d+$/.test(mine) ? mine : "";
+  if (entry?.titleLocked === true && title) return tabName(title);
+  if (theirs && theirs !== GROUP_TITLE && theirs !== title) return tabName(theirs);
   if (title) return tabName(title);
-  return name && !/^tb\d+$/.test(name) ? name : GROUP_TITLE;
+  return theirs || GROUP_TITLE;
 }
 
 /**

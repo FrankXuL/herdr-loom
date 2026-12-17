@@ -323,6 +323,18 @@ export class GroupStore {
     this.current = createGroupSnapshot({ id: this.groupId, cwd: "", now: this.now() });
   }
 
+  // The person's own name for this Group Chat (spec #34 story 45), with the lock
+  // that keeps the auto title from overwriting it. Buffered in memory: an empty
+  // Group Chat keeps no file, so the rename becomes durable with its first turn.
+  async rename(title) {
+    const name = optionalText(String(title ?? "").trim());
+    if (!name) return this.current;
+    return await this.update((draft) => {
+      draft.title = name;
+      draft.titleLocked = true;
+    });
+  }
+
   // Apply one durable state transition and schedule a write. Call this only for
   // state a restart must remember (roster changes, turn lifecycle, cursors,
   // promotion) — never for streaming tokens, activity pulses or block spans.

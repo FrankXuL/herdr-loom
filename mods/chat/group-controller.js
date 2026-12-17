@@ -176,6 +176,26 @@ export function hostBuiltin(text, commands = []) {
 // context block never entered, so the member's cursor restarts from zero.
 const isSessionReset = (name) => name === "new" || name === "clear";
 
+// ---- the folder's branch, without a Primary Agent -------------------------------
+//
+// A Group Chat has no host of its own to ask for `state.git` (spec #34 story 30):
+// the footer's branch chip reads the folder's own git files instead, so it shows
+// before any member is warm. `.git/HEAD` is `ref: refs/heads/<name>`; a detached
+// HEAD holds the commit. A worktree's `.git` is a file naming its real git dir.
+
+export function parseGitHead(text) {
+  const line = String(text ?? "").trim();
+  const ref = /^ref:\s*refs\/heads\/(\S+)$/.exec(line);
+  if (ref) return { name: ref[1], detached: false };
+  if (/^[0-9a-f]{7,40}$/i.test(line)) return { name: line.slice(0, 7).toLowerCase(), detached: true };
+  return null;
+}
+
+export function gitDirFrom(text) {
+  const m = /^gitdir:\s*(.+)$/m.exec(String(text ?? ""));
+  return m ? m[1].trim() || null : null;
+}
+
 // ---- the shared catalog (`quartz.chat.groups`) ----------------------------------
 //
 // The chat runtime derives what a Group Chat is called and what it is doing, so
@@ -229,6 +249,9 @@ export function groupEntry({
   return {
     groupId,
     title: groupTitle(snapshot),
+    // A locked rename is the person's own name: the tab strip prefers it over
+    // anything it derived itself (spec #34 story 45).
+    titleLocked: snapshot?.titleLocked === true,
     tab,
     pane,
     space,
@@ -805,13 +828,17 @@ export class GroupController {
     return true;
   }
 
-  // The prompts the person sent here, newest first (↑ in the composer).
+  // The prompts the person sent here, newest first (↑ in the composer), each
+  // naming the member it was addressed to: a recall restores that member's pill
+  // while it can still take a prompt (spec #34 story 35).
   sentPrompts() {
     const out = [];
     const turns = this.state()?.turns ?? [];
     for (let i = turns.length - 1; i >= 0; i--) {
-      const text = readableMemberText(turns[i].text).trim();
-      if (text && out[out.length - 1] !== text) out.push(text);
+      const turn = turns[i];
+      const text = readableMemberText(turn.text).trim();
+      if (!text || out[out.length - 1]?.text === text) continue;
+      out.push({ text, memberId: turn.memberId, label: turn.label ?? this.member(turn.memberId)?.label ?? turn.provider });
     }
     return out;
   }
@@ -829,6 +856,42 @@ export class GroupController {
     }
     if (this.filesProvider) return await this.filesProvider({ query, limit });
     return workspaceFiles({ cwd: this.cwd, query, limit, io: this.io });
+  }
+
+  // The branch the Group Chat's folder is on: a warm member's host is the
+  // authority when it has reported one, else the folder's own `.git`. Read on
+  // demand (never while rendering): the footer chip asks between frames.
+  async branch() {
+    for (const entry of this.active()) {
+      const state = this.#liveState(entry.id);
+      const name = state?.git?.name;
+      if (typeof name === "string" && name) return { name, detached: state.git.detached === true };
+    }
+    const cwd = String(this.cwd ?? "").replace(/[\\/]+$/, "");
+    if (!cwd || typeof this.io?.readFile !== "function") return null;
+    const read = async (file) => {
+      try { return await this.io.readFile(file); } catch { return null; }
+    };
+    let head = await read(`${cwd}/.git/HEAD`);
+    if (!head) {
+      // A linked worktree (or a submodule) keeps its real git dir elsewhere.
+      const dir = gitDirFrom(await read(`${cwd}/.git`));
+      if (!dir) return null;
+      const abs = /^[\\/]/.test(dir) ? dir : `${cwd}/${dir}`;
+      head = await read(`${abs}/HEAD`);
+    }
+    return parseGitHead(head);
+  }
+
+  // The person's own name for this Group Chat (spec #34 story 45): buffered in
+  // memory until the first Member Turn creates the file, durable and locked after.
+  async rename(title) {
+    if (this.closed) return null;
+    const name = titleText(title);
+    if (!name) return null;
+    const snapshot = await this.store.rename?.(name);
+    this.onChange();
+    return snapshot ?? null;
   }
 
   // An image on the clipboard comes through a warm member's host (it is the
@@ -904,6 +967,9 @@ export class GroupController {
     const live = this.runtimeFor(id);
     const terminal = member.promoted ? member.terminal ?? null : live.host?.address ?? null;
     if (member.promoted) return { ...member, warm: Boolean(live.host), terminal };
+    // A closed member has left the Group Chat's live roster: it reopens cold
+    // first, so a promote can never claim a host it does not have.
+    if (member.status !== "open") return null;
     live.host = null;
     // The member leaves the shared body: its Peek turns stop flowing back and no
     // later delta reaches its own tab.

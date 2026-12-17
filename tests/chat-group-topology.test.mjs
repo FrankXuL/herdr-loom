@@ -136,9 +136,10 @@ test("the published entry is the exact shape the workbench consumers read", () =
     now: 7,
   });
   assert.deepEqual(Object.keys(entry).sort(),
-    ["blockedCount", "cwd", "groupId", "members", "pane", "space", "status", "tab", "title", "updatedAt"].sort());
+    ["blockedCount", "cwd", "groupId", "members", "pane", "space", "status", "tab", "title", "titleLocked", "updatedAt"].sort());
   assert.equal(entry.groupId, "g-1");
   assert.equal(entry.title, "design the store", "the chat runtime derives the title; consumers never do");
+  assert.equal(entry.titleLocked, false, "an auto title is not the person's, so the tab may derive its own");
   assert.equal(entry.tab, "tab-3");
   assert.equal(entry.pane, "pane-1");
   assert.equal(entry.space, "space-2");

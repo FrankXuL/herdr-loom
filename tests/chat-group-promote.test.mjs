@@ -222,3 +222,20 @@ test("Promote relabels the member's own host as a normal Chat host and clears it
     ["label", "t-member", "herdr-chat.role=host", "herdr-chat.group="],
     "`key=` removes a label: the host stops being a Group Member and becomes a top-level Chat's");
 });
+
+test("a closed member cannot be promoted: Reopen is its only way back", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const codex = byProvider(controller, "codex");
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "outline the store" });
+  adapter.started.at(-1).updates({ status: "completed", result: "It holds." }, turn.id);
+  await until(() => controller.state().turns[0].status === "completed", "the turn settles");
+  controller.closeMember(codex.id);
+  await until(() => controller.member(codex.id).status === "closed", "the member closes");
+
+  const promoted = controller.promoteMember(codex.id);
+  assert.equal(promoted, null, "a closed member has no host to hand over");
+  assert.equal(controller.member(codex.id).promoted, false, "it must never claim a tab it cannot fill (spec #34 2C)");
+  assert.deepEqual(adapter.relabeled, [], "and no host label is written");
+  assert.deepEqual(controller.history().map((member) => [member.id, member.status, member.promoted]),
+    [[codex.id, "closed", false]], "it stays in History, where Reopen reaches it");
+});

@@ -376,17 +376,19 @@ export function planStrip(v, s, t) {
     .child(head);
 }
 
-// The branch of the chat's folder (host git.ts, state.git), right of the hint
-// line under the composer; a detached HEAD shows its commit. A click copies it.
+// The branch of the chat's folder, right of the hint line under the composer; a
+// detached HEAD shows its commit. A Chat reads what its host reported; a Group
+// Chat has no host of its own, so its view derives the branch from the folder
+// (spec #34 story 30). A click copies it.
 export function branchChip(v, t, { width }) {
-  const g = v.store.state.git;
+  const g = v.branchInfo?.() ?? v.store.state.git ?? null;
   const name = g?.name ?? null;
   v.branchShown = name;
   if (!name) return null;
   return h_flex().id("branch").flex_none().max_w(Math.max(60, Math.round(width * 0.45))).min_w(0).h(16).px(4).gap(4).items_center()
     .rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.muted))
     .on_click((_e, cx) => v.control("branch", cx))
-    .child(icon(g.detached ? "git-commit" : "git-branch", 11))
+    .child(icon(g?.detached ? "git-commit" : "git-branch", 11))
     .child(div().min_w(0).truncate().child(name));
 }
 
@@ -441,7 +443,9 @@ export function memberSections({ members = [], providers = [] } = {}) {
       kind: "history", title: "History",
       rows: history.map((entry) => ({
         id: entry.id, kind: "member", label: entry.label, state: entry.promoted ? "tab" : "closed",
-        actions: entry.promoted ? ["tab"] : ["reopen", ...(entry.sessionFile ? ["tab"] : [])],
+        // Only a promoted member has a tab of its own to open: a closed one has
+        // no host, so Reopen (cold) is its one way back (spec #34 2C).
+        actions: entry.promoted ? ["tab"] : ["reopen"],
       })),
     },
   ].filter((section) => section.rows.length);
@@ -504,7 +508,13 @@ function membersPopover(v, t, roster) {
   const section = (part) => v_flex().gap(1)
     .child(div().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child(part.title))
     .children(part.rows.map(row));
-  return surface(t).w(340).max_h(420).children(sections.map(section));
+  return surface(t).w(340).max_h(420)
+    .child(h_flex().id("group-rename-row").min_h(28).px(8).py(3).gap(8).items_center().rounded(7)
+      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Give this Group Chat its own name")
+      .on_click((_e, cx) => { cx.stop_propagation(); v.groupControl("rename", cx); })
+      .child(icon("pencil", 12).text_color(t.dim))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child("Rename this Group Chat")))
+    .children(sections.map(section));
 }
 
 const MEMBER_ACTION_WORD = { peek: "Peek", tab: "↗ Tab", stop: "Stop", close: "Close", reopen: "Reopen" };

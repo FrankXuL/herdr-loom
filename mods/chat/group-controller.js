@@ -69,18 +69,28 @@ export function promotedTabProps(member, cwd = null) {
 
 // What a host update settles on the Member Turn it belongs to, or null when the
 // update is about the session (its native file, the dialog it blocks on).
+// `streamText` and `progress` ride along as the live half of a turn: they change
+// on every host frame, so they never reach the snapshot (see `#keepLive`).
 export function memberTurnPatch(update = {}) {
   const status = update.status;
-  if (!TERMINAL.has(status) && status !== "running") return null;
-  if (status === "running") return { status };
+  const live = {};
+  if (Object.hasOwn(update, "progress")) live.progress = update.progress ?? null;
+  if (Object.hasOwn(update, "streamText")) live.streamText = typeof update.streamText === "string" ? update.streamText : null;
+  if (!TERMINAL.has(status) && status !== "running") return Object.keys(live).length ? live : null;
+  if (status === "running") return { status, ...live };
   return {
     status,
     ...(Object.hasOwn(update, "result") ? { result: update.result } : {}),
     ...(Object.hasOwn(update, "error") ? { error: update.error } : {}),
     ...(Object.hasOwn(update, "model") ? { model: update.model } : {}),
     ...(Object.hasOwn(update, "durationMs") ? { durationMs: update.durationMs } : {}),
+    ...live,
   };
 }
+
+// The durable part of a patch: everything the snapshot keeps. The live half
+// (streamText / progress) stays in the controller for the turn being read.
+const durablePatch = ({ streamText, progress, ...rest }) => rest;
 
 // Strict addressing: a Group Chat message goes nowhere without a leading pill.
 // With text or images and no pill the draft stays and the `@` menu opens
@@ -257,6 +267,8 @@ export class GroupController {
     // turns flow back under the run id the host gives them (`x-…`).
     this.externalPending = new Map(); // runId → {memberId, text}: a Peek turn awaiting its prompt echo
     this.externalRuns = new Map(); // runId → {memberId, turnId}: the Member Turn it became
+    // A turn's live half (streamText / progress), keyed by run id: never durable.
+    this.turnLive = new Map();
     this.closed = false;
     this.shutdownPromise = null;
   }
@@ -409,19 +421,32 @@ export class GroupController {
       pending.text = readableMemberText(update.text);
       if (pending.text.trim()) this.#recordExternal(runId);
     }
+    let patch = memberTurnPatch(update);
+    if (patch && runId) patch = this.#keepLive(runId, patch);
     if (runId && this.externalRuns.has(runId)) {
       const entry = this.externalRuns.get(runId);
-      const patch = memberTurnPatch(update);
-      if (patch && patch.status !== "running") {
+      if (patch?.status) {
         this.externalRuns.delete(runId);
-        this.#settle(entry.turnId, patch);
+        this.#settle(entry.turnId, durablePatch(patch));
       }
     } else {
       if (runId && TERMINAL.has(update.status)) this.externalPending.delete(runId);
-      const patch = memberTurnPatch(update);
-      if (runId && patch) this.#settle(runId, patch);
+      if (runId && patch?.status) this.#settle(runId, durablePatch(patch));
     }
     this.onChange();
+  }
+
+  // A turn's live half: the answer still streaming and the one-line progress
+  // pulse. They change on every host frame, so they are held here, never in the
+  // snapshot (a restart reads the settled reply instead). Returns only the
+  // durable fields of `patch`, so a frame that carries nothing else settles
+  // nothing on disk.
+  #keepLive(runId, patch) {
+    const live = this.turnLive.get(runId) ?? {};
+    if ("streamText" in patch) live.streamText = patch.streamText;
+    if ("progress" in patch) live.progress = patch.progress;
+    this.turnLive.set(runId, live);
+    return durablePatch(patch);
   }
 
   // A Peek dialog's own turn reached the member's host: it is a Member Turn of
@@ -463,6 +488,9 @@ export class GroupController {
 
   #settle(turnId, patch) {
     return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
+      // The settled reply replaces the streamed body: a card never shows the
+      // half-streamed text of a finished turn.
+      if (TERMINAL.has(patch?.status)) this.turnLive.delete(turnId);
       if (patch?.status === "completed") this.unseenDone = true;
       this.onChange();
       return this.memberOfTurn(turnId);
@@ -691,7 +719,8 @@ export class GroupController {
         durationMs: turn.durationMs ?? null,
         dialog,
         waiting,
-        progress: null,
+        streamText: this.turnLive.get(turn.id)?.streamText ?? null,
+        progress: this.turnLive.get(turn.id)?.progress ?? null,
       };
     });
   }

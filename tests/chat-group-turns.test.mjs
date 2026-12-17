@@ -161,6 +161,28 @@ test("a question form points a Member Turn at Peek instead of an inline approval
   assert.deepEqual(host.answers, []);
 });
 
+test("a Member Turn streams its answer and pulse without writing either to the snapshot", async () => {
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "explain" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", progress: { text: "Reading src/main.js" } }, turn.id);
+  host.updates({ streamText: "Bec" }, turn.id);
+
+  await until(() => controller.runs()[0].streamText === "Bec", "the streamed body shows");
+  const [run] = controller.runs();
+  assert.deepEqual(run.progress, { text: "Reading src/main.js" }, "the pulse rides the turn");
+  assert.equal(run.streamText, "Bec");
+  const saved = JSON.parse(store.latest).turns[0];
+  assert.equal(saved.streamText, undefined, "the snapshot keeps no streamed text");
+  assert.equal(saved.progress, undefined, "and no progress pulse");
+
+  host.updates({ status: "completed", result: "Because" }, turn.id);
+  await until(() => controller.runs()[0].status === "completed", "the turn settles");
+  assert.equal(controller.runs()[0].streamText, null, "a settled reply replaces its stream");
+  assert.equal(controller.runs()[0].progress, null);
+});
+
 test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();

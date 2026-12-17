@@ -47,11 +47,15 @@ test("only an active member can be restored as an @pill target", () => {
   assert.equal(memberTarget(member({ promoted: true })), null);
 });
 
-test("a host update only settles a turn on real lifecycle events", () => {
-  assert.deepEqual(memberTurnPatch({ status: "running", progress: "Reading" }), { status: "running" });
+test("a host update settles a turn on lifecycle events and carries its live half", () => {
+  assert.deepEqual(memberTurnPatch({ status: "running", progress: "Reading" }), { status: "running", progress: "Reading" });
   assert.deepEqual(memberTurnPatch({ status: "completed", result: "done", model: "gpt-5", durationMs: 1200 }),
     { status: "completed", result: "done", model: "gpt-5", durationMs: 1200 });
-  assert.deepEqual(memberTurnPatch({ progress: "Reading" }), null);
+  assert.deepEqual(memberTurnPatch({ progress: "Reading" }), { progress: "Reading" },
+    "a progress frame keeps the pulse without settling the turn");
+  assert.deepEqual(memberTurnPatch({ streamText: "Hel" }), { streamText: "Hel" },
+    "a streamed body reaches the turn too");
+  assert.deepEqual(memberTurnPatch({ streamText: null }), { streamText: null }, "and a cleared body clears it");
   assert.deepEqual(memberTurnPatch({ dialog: { id: "d" } }), null);
   assert.deepEqual(memberTurnPatch({ sessionFile: "/tmp/s.jsonl" }), null);
 });

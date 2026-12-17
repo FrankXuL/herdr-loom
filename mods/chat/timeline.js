@@ -20,7 +20,10 @@ import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 
 const OVERSCAN = 400;
-const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
+const EST = {
+  user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38,
+  "delegation-prompt": 80, "delegation-reply": 220,
+};
 
 export class Timeline {
   // scale(): window pt per layout px, read when a size or a wheel event comes in.

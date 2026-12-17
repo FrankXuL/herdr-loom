@@ -156,7 +156,7 @@ const strings = (iconName) => { const el = element(); el.child(`icon:${iconName}
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${moduleBody(cardsSource)}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
@@ -164,7 +164,8 @@ const cardsModule = new Function(
   element, element, element, () => "", () => "#000000", (s) => s, String, String, element,
   strings, String, (n, word) => `${n} ${word}`, String, String, () => [], () => {}, element, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = element(); el.child(`provider-icon:${provider}`); return el; },
-  () => element(), () => element(), () => element(), () => element(),
+  () => element(), () => element(), () => element(),
+  (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
   (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
   () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22, bubble: { x: 14, y: 8, r: 14 } },
   QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
@@ -174,6 +175,9 @@ const cardsModule = new Function(
 function cardContext(extra = {}) {
   return { t: theme, expanded: new Set(), colW: 820, mono: "mono", hover: null, toggle() {}, modelName: (m) => String(m), showCost: false, ...extra };
 }
+
+// A Delegation Run's reply turn; lifecycle controls ride the newest turn.
+const replyRow = (run) => ({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true, dialog: run.dialog ?? null, waiting: run.waiting ?? null });
 
 test("a Quote Chip serializes as a structured block and parses back into its source and instruction", () => {
   const reply = quoteChipFromReply({ id: "a1", text: "Plan: ship it" });
@@ -352,7 +356,7 @@ test("every Primary Agent reply card quotes that reply and every finished Delega
 
   const quotedRuns = [];
   const run = { id: "d1", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "Found it" };
-  const runCard = cardsModule.row({ id: "d1", kind: "delegation", run }, cardContext({
+  const runCard = cardsModule.row(replyRow(run), cardContext({
     quoteDelegation: (r, cx) => quotedRuns.push([r.id, cx]),
   }));
   const backButton = allNodes(runCard).find((node) => node.idValue === "delegation-quote-d1");
@@ -362,11 +366,11 @@ test("every Primary Agent reply card quotes that reply and every finished Delega
   assert.deepEqual(quotedRuns, [["d1", runCx]]);
 
   const failedRun = { ...run, id: "d3", status: "failed", result: null, error: "Provider exited" };
-  const failedCard = cardsModule.row({ id: "d3", kind: "delegation", run: failedRun }, cardContext({ quoteDelegation() {} }));
+  const failedCard = cardsModule.row(replyRow(failedRun), cardContext({ quoteDelegation() {} }));
   assert.ok(allNodes(failedCard).some((node) => node.idValue === "delegation-quote-d3"),
     "a failed Delegation Run can quote its error back");
 
-  const running = cardsModule.row({ id: "d2", kind: "delegation", run: { ...run, id: "d2", status: "running", result: null } }, cardContext({ quoteDelegation() {} }));
+  const running = cardsModule.row(replyRow({ ...run, id: "d2", status: "running", result: null }), cardContext({ quoteDelegation() {} }));
   assert.equal(allNodes(running).some((node) => node.idValue === "delegation-quote-d2"), false,
     "a running Delegation Run has no result to quote");
 });
@@ -385,21 +389,22 @@ test("the timeline renders Quote Chips compactly and reveals the quoted text onl
   assert.match(allText(expanded), /SECRET-PLAN-BODY/, "opening a chip reveals the quoted text");
 });
 
-test("a Delegation Run card shows the stripped prompt and compact Quote Chips instead of raw blocks", () => {
+test("a delegation prompt shows the stripped instruction and compact Quote Chips instead of raw blocks", () => {
   const text = composeOutgoingMessage("Apply the quoted plan", [quoteChipFromReply({ id: "a5", text: "Plan title\nSECRET-RUN-QUOTE" })]);
   const run = { id: "d9", provider: "codex", label: "codex #1", text, status: "completed", result: "Done" };
 
-  const collapsed = cardsModule.row({ id: "d9", kind: "delegation", run }, cardContext());
+  const collapsed = cardsModule.row({ id: "d9", kind: "delegation-prompt", run, latest: true }, cardContext());
   const collapsedText = allText(collapsed);
-  assert.match(collapsedText, /Apply the quoted plan/, "the card summary is the user's instruction");
-  assert.match(collapsedText, /Primary Agent · reply · Plan title/, "the card renders a compact Quote Chip");
+  assert.match(collapsedText, /Apply the quoted plan/, "the bubble text is the user's instruction");
+  assert.match(collapsedText, /Primary Agent · reply · Plan title/, "the prompt renders a compact Quote Chip");
   assert.doesNotMatch(collapsedText, /--- Quote · |--- End Quote ---/, "no raw serialization leaks into the timeline");
   assert.doesNotMatch(collapsedText, /SECRET-RUN-QUOTE/, "the quoted body stays folded");
 
-  const chip = allNodes(collapsed).find((node) => node.idValue === "delegation-chip-d9-0");
-  assert.ok(chip?.click, "the card's Quote Chip previews on click");
+  const chip = allNodes(collapsed).find((node) => node.idValue === "delegation-prompt-chip-d9-0");
+  assert.ok(chip?.click, "the prompt's Quote Chip previews on click");
   chip.click({ stop_propagation() {} }, {});
-  const expanded = cardsModule.row({ id: "d9", kind: "delegation", run }, cardContext({ expanded: new Set(["delegation-quote:d9:0"]) }));
+  const expanded = cardsModule.row({ id: "d9", kind: "delegation-prompt", run, latest: true },
+    cardContext({ expanded: new Set(["prompt-quote:d9:0"]) }));
   assert.match(allText(expanded), /SECRET-RUN-QUOTE/, "opening the chip reveals the quoted text");
 });
 
@@ -422,12 +427,12 @@ test("a composer holding only a Quote Chip or image chip is not an empty context
 
 test("a run whose result and error are blank offers no dead Quote back button", () => {
   const blank = { id: "d4", provider: "codex", label: "codex #1", text: "Inspect", status: "completed", result: "   \n", error: null };
-  const card = cardsModule.row({ id: "d4", kind: "delegation", run: blank }, cardContext({ quoteDelegation() {} }));
+  const card = cardsModule.row(replyRow(blank), cardContext({ quoteDelegation() {} }));
   assert.equal(allNodes(card).some((node) => node.idValue === "delegation-quote-d4"), false,
     "blank results render no Quote back control");
 
   const withError = { ...blank, id: "d5", result: "", error: "Provider exited" };
-  const errorCard = cardsModule.row({ id: "d5", kind: "delegation", run: withError }, cardContext({ quoteDelegation() {} }));
+  const errorCard = cardsModule.row(replyRow(withError), cardContext({ quoteDelegation() {} }));
   assert.ok(allNodes(errorCard).some((node) => node.idValue === "delegation-quote-d5"),
     "a blank result with a real error still offers Quote back");
   assert.equal(quoteChipFromDelegationRun(withError).text, "Provider exited");

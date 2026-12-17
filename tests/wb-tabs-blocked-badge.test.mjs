@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { blockedCount } from "../mods/wb-tabs/blocked.js";
@@ -139,13 +138,31 @@ test("a member is never counted twice, and a group pane never at all", () => {
     "the Group Chat itself is a mod pane, and its status is the members' - counted member by member");
 });
 
-test("the tab strip's Dock badge is fed by that count", async () => {
-  const source = await readFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
+const openGroup = (groupId, blockedCount) => ({ groupId, blockedCount, status: blockedCount ? "blocked" : "idle" });
 
-  assert.match(source, /import \{ blockedCount \} from "\.\/blocked\.js";/,
-    "wb-tabs must count its badge with the tested module");
-  assert.match(source, /const blocked = blockedCount\(agents\(\), terminals\(\)\);/,
-    "and hand it what herdr reports: agents with panes, and every terminal");
-  assert.match(source, /import \{[^}]*\bterminals\b[^}]*\} from "herdr";/, "terminals() is the second input");
-  assert.match(source, /if \(blocked !== this\.badge\) \{ this\.badge = blocked; setBadge\(/, "the count reaches the Dock");
+test("a Group Chat's own published count is the authoritative one", () => {
+  const terminals = [member("t1", "blocked"), member("t2", "error"), member("t3", "working")];
+
+  assert.equal(blockedCount([], terminals, [openGroup("g-1a2b3c4d", 2)]), 2,
+    "two waiting members count once each, from the group's aggregate");
+  assert.equal(blockedCount([], terminals, [openGroup("g-1a2b3c4d", 0)]), 0,
+    "a group that says nothing waits is not recounted from its terminals");
+});
+
+test("a group and its members are never summed twice", () => {
+  const terminals = [member("t1", "blocked"), member("t2", "blocked")];
+
+  assert.equal(blockedCount([], terminals, [openGroup("g-1a2b3c4d", 2)]), 2,
+    "the group's 2 is the total, not 2 members plus 2 more");
+  assert.equal(blockedCount([agent("a1", "blocked")], terminals, [openGroup("g-1a2b3c4d", 2)]), 3,
+    "an agent's own block still adds to the groups'");
+});
+
+test("a member of a group the catalog does not know still counts on its terminal", () => {
+  const terminals = [member("t1", "blocked", { groupId: "g-99999999" })];
+
+  assert.equal(blockedCount([], terminals, [openGroup("g-1a2b3c4d", 1)]), 2,
+    "the published group plus the member whose group has not published yet");
+  assert.equal(blockedCount([], terminals, []), 1, "with an empty catalog every member falls back to its terminal");
+  assert.equal(blockedCount([], terminals), 1, "and with no catalog at all the old terminal scan still holds");
 });

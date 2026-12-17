@@ -324,7 +324,9 @@ export default class Tabs extends View {
     // The OS window title follows the shown file; the Dock badge counts what needs the person.
     const title = value ? `${value.rel ?? value.path.split("/").pop()} — ${project()?.name ?? space.name}` : `${project()?.name ?? space.name} — Herdr`;
     if (title !== this.title) { this.title = title; setWindowTitle(title); }
-    const blocked = blockedCount(agents(), terminals());
+    // The catalog's `blockedCount` is authoritative for a Group Chat: its members
+    // are counted once, there, not again from their terminals (spec #34 2D-2).
+    const blocked = blockedCount(agents(), terminals(), this.groupsNow());
     if (blocked !== this.badge) { this.badge = blocked; setBadge(blocked ? String(blocked) : null); }
   }
 

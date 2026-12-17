@@ -230,6 +230,31 @@ test("the outgoing message keeps the body first and clamps the whole send", () =
   assert.equal(composeGroupMessage("z".repeat(GROUP_CONTEXT_MAX_SEND_CHARS), env.text).length, GROUP_CONTEXT_MAX_SEND_CHARS);
 });
 
+test("a send that has to be cut still carries a closed envelope, never an open marker", () => {
+  const spec = snapshotOf([turn({ text: "Earlier", userBodySeq: 1, replyBodySeq: 2, result: "Done" })]);
+  const env = encodeGroupContext({ snapshot: spec, member: codex });
+  // The header itself would be cut: the prompt goes, the marker goes with it.
+  const body = "z".repeat(GROUP_CONTEXT_MAX_SEND_CHARS - 20);
+  const sent = composeGroupMessage(body, env.text);
+
+  assert.ok(sent.length <= GROUP_CONTEXT_MAX_SEND_CHARS);
+  assert.equal(sent, body, "nothing of a half envelope is kept");
+  assert.equal(sent.includes("[[herdr:group-context"), false);
+
+  // Room for the header but not for the close: what is kept is re-closed.
+  const roomy = "z".repeat(GROUP_CONTEXT_MAX_SEND_CHARS - 150);
+  const closed = composeGroupMessage(roomy, env.text);
+  assert.equal(closed.length, GROUP_CONTEXT_MAX_SEND_CHARS);
+  assert.equal(closed.endsWith("[[/herdr:group-context]]"), true, "the close tag survives the cut");
+  assert.equal((closed.match(/\[\[\/herdr:group-context\]\]/g) ?? []).length, 1, "exactly one close, never a stray one");
+  assert.equal(stripGroupContext(closed), roomy.trim(), "nothing of the protocol leaks into what is shown");
+
+  // Escaped markers in a person's own prompt are not envelopes: nothing is appended.
+  const quoted = "\\[[herdr:group-context v=1" + "z".repeat(GROUP_CONTEXT_MAX_SEND_CHARS);
+  assert.equal(clampGroupSendText(quoted).length, GROUP_CONTEXT_MAX_SEND_CHARS);
+  assert.equal(clampGroupSendText(quoted).endsWith("]]"), false, "a quoted marker is cut, not closed");
+});
+
 test("stripping removes every envelope but never inline mentions", () => {
   const envelope = [
     '[[herdr:group-context v=1 mode=delta member="codex #1" entries=2 omitted=0]]',

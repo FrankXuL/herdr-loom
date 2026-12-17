@@ -24,6 +24,7 @@
 //   widget:<key>, status:hide|show:<key>, queue:edit|move|remove:<message id> (a queued row),
 //   status:toggle-hidden, statuses (the +N popover), plan (opens or closes the plan strip's steps), find
 //   handoff:return|show|close|cancel (the hand-off banner), conflict:go|take
+//   · members:open|close (the Group Chat roster), member:pill|add|peek|tab|stop|close|reopen:<id>
 
 import { View, div, Background, PathBuilder } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
@@ -34,22 +35,24 @@ import { modPanes, readDoc } from "./place.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, chordOf, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
+import { Connection, NotTaken, delegationAdapter, groupAdapter, readConfig, readRegistry, registeredHost, runsHost, stateDir } from "./connection.js";
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, foldClientEnvelopes, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { stripGroupContext } from "./group-context.js";
+import { GroupStore } from "./groups.js";
+import { GroupController, planMemberSend, readableMemberText } from "./group-controller.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
 import { lineOf, planProgress, row, samePlan } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
 import { space } from "./space.js";
-import { branchChip, emptyState, footerControls, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
+import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFooter, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
 import { openFile as openInExternalEditor } from "./files.js";
 import { openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
-import { Picker, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
+import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
@@ -127,6 +130,35 @@ function autonomousIo() {
     },
     unlink: async (path) => { try { await fs.unlink(path); } catch {} },
     mkdir: async (dir) => { try { await fs.mkdir(dir, { recursive: true }); } catch {} },
+  };
+}
+
+// The Group snapshot's file access (spec #34 2C): the same atomic discipline as
+// the sidecar, but reads are uncapped (`fs.readFile`) because a long Group Chat
+// outgrows the app's 1 MiB `readTextFile`, and a write is a compare-and-swap on
+// the exact contents the store last saw.
+function groupIo() {
+  const conflict = (path) => Object.assign(new Error(`${path} changed on disk`), { conflict: true });
+  return {
+    readFile: async (path) => {
+      try { return await fs.readFile(path, "utf8"); } catch { return null; }
+    },
+    write: async (path, text, prev) => {
+      const dir = path.slice(0, path.lastIndexOf("/"));
+      if (dir) await fs.mkdir(dir, { recursive: true });
+      if (prev === null) {
+        try {
+          await fs.writeFile(path, text, { flag: "wx" });
+        } catch (error) {
+          if (error?.code === "EEXIST") throw conflict(path);
+          throw error;
+        }
+        return;
+      }
+      const current = await fs.readFile(path, "utf8").catch(() => null);
+      if (current !== prev) throw conflict(path);
+      await fs.writeFile(path, text);
+    },
   };
 }
 
@@ -278,10 +310,11 @@ function delegationRunDump(run, session = null, latest = false) {
 
 // A chat in a tab of `space`, or the tab already showing it. `subagent` is the chat's host terminal: it stays
 // paneless under its parent, so closing that tab (which ends its panes' terminals) leaves the host running.
-async function openChatTab({ chat, subagent, provider, cwd, name, space }) {
+async function openChatTab({ chat, subagent, provider, cwd, name, space, session = null, match = "subagent" }) {
   let open = null;
   try {
-    open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === chat && x.props?.subagent && panes().some((p) => p.pane === x.pane));
+    const mine = modPanes(await readDoc(), MOD).filter((x) => x.props?.chat === chat && panes().some((p) => p.pane === x.pane));
+    open = (match === "chat" ? mine[0] : mine.find((x) => x.props?.subagent)) ?? null;
   } catch {}
   if (open) {
     run("tab.select", { id: open.tab });
@@ -290,7 +323,7 @@ async function openChatTab({ chat, subagent, provider, cwd, name, space }) {
   }
   const title = name || chat;
   run("tab.new", { name: title.length > 32 ? title.slice(0, 31) + "…" : title, ...(space ? { space } : {}), mod: MOD,
-    props: { chat, subagent, ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}) } });
+    props: { chat, ...(subagent ? { subagent } : {}), ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}), ...(session ? { session } : {}) } });
   return `new tab in ${space ?? "the focused space"}`;
 }
 
@@ -380,9 +413,55 @@ export default class HerdrChat extends View {
       onChange: (cx) => { this.updateMenu(cx); this.debug.mark(); cx.notify(); },
       onPasteOther: (cx) => this.pasteImage(cx),
       // req logs a failure. An older host has no detach_image: its chips aren't the chat's copies.
-      onRemoveChip: (ch) => this.req("detach_image", { path: ch.path }).catch(() => {}),
+      // A Group Chat never copies an image into a primary attachment dir: the
+      // chip holds the source path the member's host attaches at send time.
+      onRemoveChip: (ch) => { if (!this.groupMode) this.req("detach_image", { path: ch.path }).catch(() => {}); },
       skills: () => this.commandList().filter((c) => c.source === "skill").map((c) => ({ command: c.name, name: c.name.replace(/^skill:/, "") })),
     });
+    if (p.mode === "group") {
+      // A Group Chat (spec #34 2A, ADR-0005): no Primary Agent, hence no Primary
+      // host, no Delegation sidecar and no opt-in autonomous delegation. Each
+      // Group Member is its own single-provider host, started on first use.
+      // `p.mode` is a tab shape; a send's `mode` ("auto"/"followUp") never reaches it.
+      this.groupMode = true;
+      this.groupId = this.chat;
+      this.cwd = p.cwd || home();
+      this.composer.groupMode = true;
+      this.composer.placeholder = "Message a @Group Member…";
+      this.membersOpen = false;
+      this.groupProviders = [];
+      this.groupPersist = new GroupStore({ dir: `${stateDir()}/groups`, groupId: this.groupId, io: groupIo() });
+      this.group = new GroupController({
+        groupId: this.groupId,
+        cwd: this.cwd,
+        store: this.groupPersist,
+        startHost: groupAdapter({ cx, cwd: () => this.cwd ?? home(), groupId: this.groupId }),
+        io: {
+          readdir: async (dir) => {
+            try {
+              return (await fs.readdir(dir, { withFileTypes: true })).map((e) => ({ name: e.name, dir: e.isDirectory() }));
+            } catch {
+              return [];
+            }
+          },
+        },
+        onChange: () => { this.debug?.mark(); cx.notify(); },
+      });
+      this.group.onPromote = (member) => this.openMemberTab(member);
+      cx.spawn(async (cx) => {
+        await this.group.load();
+        this.groupProviders = await this.group.providers();
+        this.log(`group ${this.groupId}: ${this.group.members().length} member(s)`);
+        this.debug.mark();
+        cx.notify();
+      });
+      this.commands(cx);
+      // Data, not animation: member statuses, a flash that expires.
+      cx.timer.every(400, (cx) => this.groupTick(cx));
+      this.composer.focus();
+      cx.timer.after(400, () => this.focusInput());
+      return;
+    }
     this.conn = new Connection({
       chat: this.chat,
       cwd: this.cwd ?? home(),
@@ -529,6 +608,7 @@ export default class HerdrChat extends View {
 
   // No layout document (no hc on PATH?): the host's tab label, else the only chat pane.
   guessPlace() {
+    if (this.groupMode) return; // no host to read a tab label from
     const mine = panes().filter((p) => p.mod === MOD);
     const hostTab = this.conn.hostTerminal()?.labels?.["herdr.tab"];
     const pane = (hostTab && mine.find((p) => p.tab === hostTab)) || (mine.length === 1 ? mine[0] : null);
@@ -543,6 +623,7 @@ export default class HerdrChat extends View {
   // What the chat is called: the session's name, an extension's title, else
   // the first thing the person asked (trimmed), else "New chat".
   displayName() {
+    if (this.groupMode) return "Group Chat";
     const s = this.store.state;
     if (s.sessionName) return s.sessionName;
     if (s.title) return s.title;
@@ -648,6 +729,7 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
+    if (this.groupMode) return this.groupTick(cx);
     if (this.autonomous?.isEnabled() && !this.autonomous.looping) this.runAutonomousWatch(cx);
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     if (!this.peekMode) this.registerPromotedTab();
@@ -1185,6 +1267,7 @@ export default class HerdrChat extends View {
   }
 
   publishContext() {
+    if (this.groupMode) return; // member hosts publish their own context (T4)
     const s = this.store.state;
     this.contextPublisher?.publish({ usage: s.usage, model: s.model, terminalAddress: this.contextHostAddress ?? null, telemetry: s.telemetry });
   }
@@ -1242,6 +1325,7 @@ export default class HerdrChat extends View {
   // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
   send(cx, mode = "auto") {
+    if (this.groupMode) return this.sendMember(cx, mode);
     // A leading provider pill sends a separate delegated task. It never enters
     // the primary agent's queue or transcript.
     if (this.composer.delegationTarget()) {
@@ -1370,6 +1454,195 @@ export default class HerdrChat extends View {
     });
   }
 
+  // ---- a Group Chat ---------------------------------------------------------------
+
+  // The Group Chat's 400 ms path: nothing to heal, nothing to hide. Only the
+  // flash line and the tab's own name change here.
+  groupTick(cx) {
+    let changed = false;
+    if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
+    if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
+    if (changed) { this.debug.mark(); cx.notify(); }
+  }
+
+  // Enter / ⌥↩ in a Group Chat: exactly one addressed Group Member, or nothing.
+  // With text and no pill the draft stays and the member menu opens; a pill on
+  // its own is a silent no-op. `mode` is the send's own ("auto" | "followUp"),
+  // never the tab's shape.
+  sendMember(cx, mode = "auto") {
+    const target = this.composer.delegationTarget();
+    const body = this.composer.message().replace(/\s+$/, "");
+    const images = this.composer.chips.map((chip) => ({ path: chip.path, size: chip.size }));
+    const plan = planMemberSend({ target, body, images });
+    if (plan.kind === "noop") return;
+    if (plan.kind === "menu") return this.openMemberMenu(cx, plan.query);
+    const draft = this.composer.draft();
+    this.editingQueued = null;
+    const pendingDraft = this.composer.holdDraft(draft);
+    this.composer.clear();
+    this.timeline.toBottom();
+    cx.spawn(async (cx) => {
+      try {
+        await this.group.dispatch({ target, text: body, images: images.map((image) => image.path), mode });
+      } catch (error) {
+        // The draft comes back, each failed member on its own recovery row: a
+        // blocked member never swallows another member's prompt.
+        if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
+        else this.composer.restoreDraft(draft);
+        this.flash(`@${target.label ?? target.provider}: ${message(error)}`, cx);
+      } finally {
+        this.composer.releaseDraft(pendingDraft);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // The member menu a bare Enter opens: the same `@` list, seeded with what the
+  // person may already have typed after a raw `@`.
+  openMemberMenu(cx, query = "") {
+    this.composer.menu = null;
+    this.updateMenu(cx, { kind: "mentions", group: true, query, start: 0 });
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  // A footer chip or a popover row names a member: insert or swap the leading
+  // pill, never send. `provider` rows add the member only when a prompt is.
+  insertMemberPill(target, cx) {
+    if (!target) return;
+    if (this.composer.delegationPill()) this.composer.removeDelegation();
+    const rest = this.composer.value.trimStart();
+    const pill = target.kind === "session" ? `@${target.label}` : `@${target.provider}`;
+    this.composer.set(`${pill}${rest ? ` ${rest}` : ""}`, target);
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  groupControl(name, cx) {
+    if (name === "members:open" || name === "members:close") {
+      this.membersOpen = name === "members:open";
+      this.debug.mark();
+      return cx.notify();
+    }
+    if (name === "latest") return this.timeline.toBottom();
+    if (name === "send") return this.send(cx);
+    // No bulk Stop: a Group Chat stops one member's turn at a time.
+    if (name === "stop") return;
+    if (name === "branch") {
+      const branch = this.store.state.git?.name;
+      if (!branch) return;
+      cx.write_to_clipboard(branch);
+      return this.flash(`Copied ${branch}`, cx);
+    }
+    if (name.startsWith("member:pill:")) {
+      const id = name.slice("member:pill:".length);
+      const target = this.group?.pill(id);
+      if (!target) return this.flash("That Group Member can't take this prompt", cx);
+      return this.insertMemberPill(target, cx);
+    }
+    if (name.startsWith("member:add:")) {
+      const provider = name.slice("member:add:".length);
+      return this.insertMemberPill({ kind: "provider", provider, label: PROVIDER_NAMES[provider] ?? provider }, cx);
+    }
+    if (name.startsWith("member:peek:")) return this.peekMember(name.slice("member:peek:".length), cx);
+    if (name.startsWith("member:tab:")) return this.promoteMember(name.slice("member:tab:".length), cx);
+    if (name.startsWith("member:stop:")) return this.stopMember(name.slice("member:stop:".length), cx);
+    if (name.startsWith("member:close:")) return this.closeMember(name.slice("member:close:".length), cx);
+    if (name.startsWith("member:reopen:")) return this.reopenMember(name.slice("member:reopen:".length), cx);
+    this.log(`unknown control ${name}`);
+  }
+
+  // Peek: the member's own conversation, attached to its warm host (started
+  // first if it is cold), exactly as a Delegated Session's Peek reads.
+  peekMember(id, cx) {
+    cx.spawn(async (cx) => {
+      const member = this.group?.member(id);
+      if (!member) return;
+      try {
+        const host = await this.group.warmMember(id);
+        if (!host) throw new Error("its host did not start");
+        openOverlay({ mod: MOD, kind: "dialog", width: 0.85, height: 0.85, props: { chat: id, peek: host.address ?? null } });
+      } catch (error) {
+        this.flash(`@${member.label}: ${message(error)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  // ↗ Tab: the member becomes a Primary Chat of its own, detached from the
+  // Group Chat (the group never kills it again).
+  promoteMember(id, cx) {
+    const member = this.group?.member(id);
+    if (!member) return;
+    cx.spawn(async (cx) => {
+      const target = this.group.promoteMember(id) ?? member;
+      await this.openMemberTab(target);
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  openMemberTab(member) {
+    return openChatTab({
+      chat: member.id, provider: member.provider, cwd: this.cwd, name: member.label,
+      space: this.place?.space ?? focused()?.space ?? null,
+      session: member.sessionFile ?? null, match: "chat",
+    }).catch((error) => {
+      this.log(`open ${member.label}: ${message(error)}`);
+      return null;
+    });
+  }
+
+  stopMember(id, cx) {
+    this.group?.stopMember(id);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  closeMember(id, cx) {
+    this.group?.closeMember(id);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  reopenMember(id, cx) {
+    this.group?.reopenMember(id);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  // A Group Chat's read-only banner: a snapshot this build cannot read is never
+  // overwritten, so the person is told instead.
+  groupBanner(t) {
+    const problem = this.groupPersist?.error?.();
+    if (!problem) return null;
+    const what = problem.reason === "version" ? "a newer Herdr Loom" : "damaged";
+    return h_flex().id("group-banner").w_full().px(12).py(8).gap(10).items_center().rounded(10).border_1()
+      .border_color(alpha(t.blocked, 0.35)).bg(alpha(t.blocked, 0.08)).text_size(12.5).text_color(t.foreground)
+      .child(icon("alert", 13).text_color(t.blocked))
+      .child(div().flex_1().min_w(0).child(`This Group Chat's history was written by ${what} and is read-only here.`));
+  }
+
+  groupDump() {
+    const rows = this.chatRows();
+    const menu = this.composer.menu;
+    return {
+      chat: this.chat, group: true, cwd: this.cwd, props: props(), renders: this.renders ?? 0,
+      members: this.group?.roster().map(({ id, provider, label, status, promoted, state, warm, sessionFile }) => ({ id, provider, label, status, promoted, state, warm, sessionFile })) ?? [],
+      turns: this.group?.runs().map(({ id, memberId, provider, label, status, result, error }) => ({ id, memberId, provider, label, status, result, error })) ?? [],
+      empty: this.isEmpty(), menu: menu ? { kind: menu.kind, query: menu.query, count: menu.items.length } : null,
+      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id })), message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), context: this.composer.context() },
+      rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, ...(r.kind === "delegation-prompt" || r.kind === "delegation-reply" ? { label: r.run.label, status: r.run.status, latest: r.latest } : {}) })),
+      footerChips: this.footerChips ?? null, membersOpen: Boolean(this.membersOpen), flash: this.flashText?.text ?? null,
+      storeError: this.groupPersist?.error?.() ?? null, renderError: this.renderError ?? null,
+      sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH,
+    };
+  }
+
   // Restoring a failed send swaps it with the current composer draft, so neither
   // target can silently become the recipient of the other's prompt.
   restoreDelegationRecovery(id, cx) {
@@ -1469,6 +1742,18 @@ export default class HerdrChat extends View {
   // A clipboard the host can't read at all (Linux: no wl-paste or xclip, no display) answers an
   // error that says why, shown as it is; an empty one, "no image".
   pasteImage(cx) {
+    if (this.groupMode) {
+      // No Primary host to ask: a warm member's host can read the clipboard for
+      // the group; with nothing warm, a dropped file is the way in.
+      cx.spawn(async (cx) => {
+        const image = await this.group?.clipboardImage();
+        if (image?.path) this.composer.addChip(image.path, { size: image.size ?? null });
+        else this.flash("No warm Group Member to paste an image through — drop the file instead", cx);
+        this.debug.mark();
+        cx.notify();
+      });
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("clipboard_image", {}, cx);
@@ -1503,6 +1788,13 @@ export default class HerdrChat extends View {
   // the chip no longer holds goes again. A file the host refuses leaves with its reason. An older
   // host has no attach_image: the chip keeps the file.
   attachImage(chip, cx) {
+    // A Group Chat's chip holds the dropped file: the addressed member's host
+    // attaches its own copy when the prompt is sent (DelegatedHost.send).
+    if (this.groupMode) {
+      chip.pending = false;
+      this.debug.mark();
+      return cx.notify();
+    }
     cx.spawn(async (cx) => {
       try {
         const { path, size } = await this.req("attach_image", { path: chip.path }, cx);
@@ -1527,14 +1819,20 @@ export default class HerdrChat extends View {
 
   // ---- menus and pickers --------------------------------------------------------
 
-  updateMenu(cx) {
-    const w = this.composer.wanted();
+  updateMenu(cx, forced = null) {
+    const w = forced ?? this.composer.wanted();
     if (!w) {
       this.composer.menu = null;
       return;
     }
     const prev = this.composer.menu;
     if (w.kind === "slash") {
+      if (this.groupMode && !this.composer.delegationPill()) {
+        // Bare `/` in a Group Chat offers no Primary Agent's host commands.
+        // After an `@pill` the menu is that member's own (commandList).
+        this.composer.menu = null;
+        return;
+      }
       const list = w.skillsOnly ? this.commandList().filter((c) => c.source === "skill") : this.commandList();
       const items = slashItems(list, w.query);
       const same = prev?.kind === "slash" && prev.query === w.query && prev.start === w.start;
@@ -1547,13 +1845,22 @@ export default class HerdrChat extends View {
     this.composer.menu = menu;
     const token = (this.filesToken = (this.filesToken ?? 0) + 1);
     cx.spawn(async (cx) => {
-      const [files, providers] = await Promise.all([
-        this.req("files", { query: w.query, limit: 50 }, cx).then((d) => d?.files ?? [], () => []),
-        w.kind === "mentions" ? this.delegationProviders() : Promise.resolve([]),
+      const listFiles = this.groupMode
+        ? () => this.group.files(w.query).catch(() => [])
+        : () => this.req("files", { query: w.query, limit: 50 }, cx).then((d) => d?.files ?? [], () => []);
+      const listTargets = this.groupMode
+        ? async () => this.group?.mentions() ?? []
+        : () => this.delegationProviders();
+      const [files, targets] = await Promise.all([
+        w.kind === "mentions" && this.groupMode ? Promise.resolve([]) : listFiles(),
+        w.kind === "mentions" ? listTargets() : Promise.resolve([]),
       ]);
       if (token !== this.filesToken || this.composer.menu !== menu) return;
       const labelFor = (provider) => PROVIDER_NAMES[provider] ?? modelTab(provider);
-      menu.items = mentionItems(w.kind === "mentions" ? providers : [], files, w.query, this.providerId(), labelFor);
+      menu.group = this.groupMode;
+      menu.items = this.groupMode
+        ? groupMentionItems(targets, this.groupProviders ?? [], w.query, labelFor)
+        : mentionItems(targets, files, w.query, this.providerId(), labelFor);
       menu.loading = false;
       if (!menu.items.length) this.composer.menu = null;
       this.debug.mark();
@@ -1576,6 +1883,13 @@ export default class HerdrChat extends View {
   // The slash commands: the host's (built-ins, then the agent's), plus the
   // Chat's own controls when the active provider exposes selectable ACP options.
   commandList() {
+    // `@member /cmd` completion: a warm member's own host commands. A bare `/`
+    // in a Group Chat has no Primary Agent to draw commands from.
+    if (this.groupMode) {
+      const target = this.composer.delegationTarget();
+      if (!target?.sessionId) return [];
+      return this.group?.commands(target.sessionId) ?? [];
+    }
     const base = this.store.state.commands ?? [];
     const extras = this.chatControlCommands();
     if (this.autonomous) extras.push({ name: "auto-delegate", description: "Toggle autonomous delegation for this Chat", source: "builtin", handler: "client", args: "[on|off]" });
@@ -1613,6 +1927,16 @@ export default class HerdrChat extends View {
     if (!it) return;
     if (m.kind === "files" || (m.kind === "mentions" && typeof it === "string")) {
       this.composer.insertFile(it);
+    } else if (m.kind === "mentions" && it?.kind === "member") {
+      // A Group Member: its own pill, then the person confirms with Enter.
+      this.composer.insertDelegation({ kind: "session", sessionId: it.id, provider: it.provider, label: it.label });
+      this.composer.focus();
+      cx.notify();
+    } else if (m.kind === "mentions" && it?.kind === "newMember") {
+      // A new member is a provider pill: nothing is created until a prompt is sent.
+      this.composer.insertDelegation({ kind: "provider", provider: it.provider, label: it.label });
+      this.composer.focus();
+      cx.notify();
     } else if (m.kind === "mentions" && it?.kind === "provider") {
       if (!this.delegation) return;
       this.composer.insertDelegation({ kind: "provider", provider: it.provider, label: it.label });
@@ -1682,6 +2006,16 @@ export default class HerdrChat extends View {
   shortcut(a, cx) {
     this.lastShortcut = { action: a, at: Date.now() };
     this.log(`shortcut ${a}`);
+    // In a Group Chat the agent-level shortcuts (model, thinking, hand-off, new
+    // chat) have no Primary Agent to act on: per-member tuning lives in Peek.
+    if (this.groupMode) {
+      if (a === "find") this.openChatFind(cx);
+      else if (a === "steer") this.send(cx);
+      else if (a === "followUp") this.send(cx, "followUp");
+      else this.flash("Group Members are tuned in Peek", cx);
+      this.debug.mark();
+      return cx.notify();
+    }
     const caps = this.caps();
     const toggle = (kind, open) => (this.picker?.kind === kind ? this.closePicker(cx) : open());
     switch (a) {
@@ -2055,7 +2389,7 @@ export default class HerdrChat extends View {
   }
 
   providerId() {
-    return this.store.state.provider ?? this.conn.provider ?? this.provider ?? DEFAULT_PROVIDER;
+    return this.store.state.provider ?? this.conn?.provider ?? this.provider ?? DEFAULT_PROVIDER;
   }
 
   providerName() {
@@ -2169,12 +2503,18 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_down" && m) this.composer.moveSel(1);
     else if (a === "herdrchat_enter" && m) return this.pickMenu(null, cx);
     else if (a === "herdrchat_tab" && m) return this.pickMenu(null, cx, { complete: true });
-    else if (a === "herdrchat_up") this.composer.recall(this.store.sentPrompts(), -1);
-    else if (a === "herdrchat_down") this.composer.recall(this.store.sentPrompts(), 1);
+    else if (a === "herdrchat_up") this.composer.recall(this.groupMode ? this.group?.sentPrompts() ?? [] : this.store.sentPrompts(), -1);
+    else if (a === "herdrchat_down") this.composer.recall(this.groupMode ? this.group?.sentPrompts() ?? [] : this.store.sentPrompts(), 1);
     else if (a === "herdrchat_enter") this.send(cx);
-    else if (a === "herdrchat_stop") this.abort(cx);
+    else if (a === "herdrchat_stop") { if (!this.groupMode) this.abort(cx); }
     else if (a === "herdrchat_escape") {
+      // A Group Chat's Esc closes what is open (the menu, the Members popover,
+      // Peek); it never bulk-stops the members working.
       if (m) this.composer.menu = null;
+      else if (this.groupMode) {
+        if (this.membersOpen) this.membersOpen = false;
+        else if (this.peekMode) return this.closePeek();
+      }
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.store.working()) this.abort(cx);
       else if (this.peekMode) return this.closePeek();
@@ -2560,12 +2900,24 @@ export default class HerdrChat extends View {
     const prompt = readableRunText(run.text);
     const parsed = prompt.includes(QUOTE_HEADER) ? parseQuotedMessage(prompt) : null;
     const instruction = parsed?.quotes.length ? parsed.instruction : prompt;
-    const session = run.sessionId ? this.delegation?.sessionState(run.sessionId) : null;
-    const target = session?.status === "open" && !session.promoted && session.resumable
-      ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
+    const session = run.sessionId
+      ? (this.groupMode ? this.group?.sessionState(run.sessionId) ?? null : this.delegation?.sessionState(run.sessionId) ?? null)
       : null;
+    // A Group Chat restores the member's own pill while it is still active;
+    // a closed or promoted member gets pure text and the @ menu instead.
+    const target = this.groupMode
+      ? (session?.status === "open" && !session.promoted
+        ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
+        : null)
+      : (session?.status === "open" && !session.promoted && session.resumable
+        ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
+        : null);
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
-    if (target) this.composer.set(instruction, target);
+    if (target && this.groupMode) {
+      // The member's pill leads the draft again: the same prompt, the same
+      // recipient as the turn it is resending.
+      this.composer.set(`@${target.label}${instruction ? ` ${instruction}` : ""}`, target);
+    } else if (target) this.composer.set(instruction, target);
     else {
       // The `@` the person would type, caret right after it: the Composer's own
       // member menu opens, and picking one replaces that `@` with the pill. The
@@ -2689,6 +3041,7 @@ export default class HerdrChat extends View {
 
   // The click handlers' code, by name (also `chat.click:<name>`).
   control(name, cx) {
+    if (this.groupMode) return this.groupControl(name, cx);
     const what = name;
     const d = this.store.state.dialog;
     switch (what) {
@@ -2855,6 +3208,7 @@ export default class HerdrChat extends View {
   }
 
   chatRows() {
+    if (this.groupMode) return space(buildRows([], this.store.state, this.group?.runs() ?? []));
     return space(buildRows(this.timelineItems(), this.store.state, this.timelineRuns()));
   }
 
@@ -3236,6 +3590,15 @@ export default class HerdrChat extends View {
 
   close() {
     if (this.viewer || this.termbar) return;
+    if (this.groupMode) {
+      // Closing the tab hibernates every unpromoted member (their host ends, the
+      // conversation stays on disk) and flushes the snapshot.
+      owners.delete(this.uid);
+      this.group?.shutdown().catch((error) => this.log(`group shutdown: ${error?.message ?? error}`));
+      this.contextPublisher?.close();
+      this.groupScrolls.clear();
+      return;
+    }
     this.unregisterPromotedTab();
     this.contextPublisher?.close();
     owners.delete(this.uid);
@@ -3323,6 +3686,7 @@ export default class HerdrChat extends View {
   // ---- what the E2E reads -------------------------------------------------------
 
   dump() {
+    if (this.groupMode) return this.groupDump();
     const s = this.store.state;
     const host = this.conn.hostTerminal();
     const me = this.myPane();
@@ -3408,6 +3772,7 @@ export default class HerdrChat extends View {
   // ---- view -------------------------------------------------------------------------
 
   banner(t) {
+    if (this.groupMode) return this.groupBanner(t);
     const c = this.conn;
     const s = this.store.state;
     // buttons: [[id, label, control]] (the first is the main one)
@@ -3448,6 +3813,7 @@ export default class HerdrChat extends View {
 
   // A new chat: nothing said yet (startup notices don't count).
   isEmpty() {
+    if (this.groupMode) return !(this.group?.runs().length);
     return this.store.loaded && !this.store.hasOlder && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working() && !(this.delegation?.runs.length);
   }
 
@@ -3697,15 +4063,20 @@ export default class HerdrChat extends View {
       groupHovered: (id) => this.hoveredGroup === id, setGroupHover: (id, on, cx) => this.setGroupHover(id, on, cx),
       groupPage: (id) => this.groupPages.get(id), setGroupPage: (id, page, count, cx) => this.setGroupPage(id, page, count, cx),
       fade: (angle, from, to) => this.paintFade(angle, from, to),
-      stopDelegation: (id, cx) => this.stopDelegation(id, cx),
-      closeDelegation: (id, cx) => this.closeDelegation(id, cx),
-      answerDelegation: (id, choice, cx) => this.answerDelegation(id, choice, cx),
-      delegationSession: (id) => this.delegationSession(id),
-      peekDelegation: (id, cx) => this.peekDelegation(id, cx),
-      reopenDelegation: (id, cx) => this.reopenDelegation(id, cx),
+      // A Group Chat's Member Turns read the same rows: their "session" is the
+      // Group Member, and every control acts on that member alone.
+      stopDelegation: (id, cx) => (this.groupMode
+        ? this.stopMember(this.group?.memberOfTurn(id)?.id ?? id, cx)
+        : this.stopDelegation(id, cx)),
+      closeDelegation: (id, cx) => (this.groupMode ? this.closeMember(id, cx) : this.closeDelegation(id, cx)),
+      answerDelegation: (id, choice, cx) => { if (!this.groupMode) this.answerDelegation(id, choice, cx); },
+      delegationSession: (id) => (this.groupMode ? this.group?.sessionState(id) ?? null : this.delegationSession(id)),
+      peekDelegation: (id, cx) => (this.groupMode ? this.peekMember(id, cx) : this.peekDelegation(id, cx)),
+      reopenDelegation: (id, cx) => (this.groupMode ? this.reopenMember(id, cx) : this.reopenDelegation(id, cx)),
       jumpToTurn: (rowId, cx) => this.jumpToTurn(rowId, cx),
-      promoteDelegation: (id, cx) => this.promoteDelegation(id, cx),
-      quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
+      promoteDelegation: (id, cx) => (this.groupMode ? this.promoteMember(id, cx) : this.promoteDelegation(id, cx)),
+      // No Quote Chips in a Group Chat (spec #34 2A): the actions do not exist.
+      quoteReply: (it, cx) => { if (!this.groupMode) this.quoteReply(it, cx); }, quoteDelegation: (run, cx) => { if (!this.groupMode) this.quoteDelegation(run, cx); },
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       groupWell: (id) => this.wellState(this.groupScrolls, id),
       groupWellMeasured: (id, pt, maxH, cx) => this.wellMeasured(this.groupScrolls, id, pt, maxH, cx, { onGroup: id }),
@@ -3771,12 +4142,17 @@ export default class HerdrChat extends View {
     const menu = this.picker ? this.picker.view(t, (a, cx) => this.action(a, cx), { onOutside: (cx) => this.outside(cx) })
       : menuView(this.composer.menu, t, { onPick: (i, cx) => this.pickMenu(i, cx), onWheel: (dy, cx) => this.wheel(dy, cx),
         onOutside: (cx) => this.outside(cx), keys: (name) => this.slashKey(name) });
-    const working = this.store.working();
-    const footer = footerControls(this, t, { width: this.colW() - 50 });
+    // A Group Chat draws everything as if nothing runs: its right-hand button
+    // stays Send, and its footer is the roster, not the Primary Agent's chips.
+    const working = this.groupMode ? false : this.store.working();
+    const footer = this.groupMode ? groupFooter(this, t, { width: this.colW() - 50 }) : footerControls(this, t, { width: this.colW() - 50 });
     const keyName = (a, plain) => (chordOf(a) === "enter" ? plain : keyHint(a));
     const sendKey = keyName("steer", "Enter");
     const followKey = keyName("followUp", null);
-    const hintText = this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
+    const groupHint = this.flashText?.text ?? (this.composer.focused && !this.composer.value
+      ? [sendKey && `${sendKey} sends to the @member`, "⌥↩ after this turn", "@ a Group Member", "/ commands in Peek", "Esc closes"].filter(Boolean).join(" · ")
+      : this.composer.delegationTarget() ? [sendKey && `${sendKey} sends`, followKey && `${followKey} follows up`, "Esc closes the menu"].filter(Boolean).join(" · ") : "Enter opens @Group Members");
+    const hintText = this.groupMode ? groupHint : this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
       ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
       : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
     const composer = Popup.new("composer-anchor", this.composer.view(t, {
@@ -3807,10 +4183,18 @@ export default class HerdrChat extends View {
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
 
     if (empty) {
+      // A Group Chat's empty state names the Group Chat and where it runs; a
+      // Primary Chat's names its agent.
+      const groupHead = this.groupMode
+        ? v_flex().items_center().gap(6).pb(20)
+          .child(h_flex().gap(10).items_center().text_color(t.foreground)
+            .child(icon("bot", 26)).child(div().text_size(28).font_semibold().child("Group Chat")))
+          .child(div().text_size(12.5).text_color(t.dim).child((groupEmptyStateText({ cwd: this.cwd, members: this.group?.members() ?? [] }) ?? "").replace(/^Group Chat · /, "")))
+        : emptyState(this, t);
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
       const notes = rows.filter((r) => r.kind === "item" && r.item.kind === "notice").slice(-3);
       const notices = v_flex().gap(2).children(notes.map((r) => row(r, c)));
-      const emptyBody = v_flex().gap(18).child(emptyState(this, t)).child(bottom)
+      const emptyBody = v_flex().gap(18).child(groupHead).child(bottom)
         .when(notes.length > 0, (e) => e.child(notices));
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
       let emptyRoot = root.child(emptyView).children(this.columnWidthHandles(t));

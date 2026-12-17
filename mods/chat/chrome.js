@@ -390,6 +390,134 @@ export function branchChip(v, t, { width }) {
     .child(div().min_w(0).truncate().child(name));
 }
 
+// ---- a Group Chat's footer: the roster, not the Primary Agent's settings ----
+
+const memberWord = { working: "Working", blocked: "Needs you", idle: "Idle", cold: "Cold", closed: "Cold" };
+const providerLabel = (provider) => String(provider ?? "").replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const CHIP_W = (label) => 34 + [...String(label ?? "")].length * 6.4;
+
+// The MRU bar: as many active members as the room left of Send allows, with the
+// rest folded into the popover's `+N`. No Primary Agent chips exist here, so the
+// whole width is the roster's.
+export function footerMembers(members = [], { width = 600 } = {}) {
+  const list = (members ?? []).filter((entry) => entry.status === "open" && !entry.promoted)
+    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
+  const room = Math.max(0, width - 56); // the +N trigger and the gaps
+  const chips = [];
+  let used = 0;
+  for (const entry of list) {
+    const w = CHIP_W(entry.label);
+    if (chips.length && used + w > room) break;
+    used += w + 6;
+    chips.push({ id: entry.id, label: entry.label, state: entry.state ?? "cold", model: entry.model ?? null, usage: entry.usage ?? null });
+  }
+  return { chips, overflow: list.length - chips.length };
+}
+
+// The Members popover: who is active (Peek / ↗ Tab / Stop / Close), who could be
+// added (a Provider row inserts its pill, spawning nothing), and the closed or
+// promoted members (Reopen / Open tab).
+export function memberSections({ members = [], providers = [] } = {}) {
+  const roster = members ?? [];
+  const active = roster.filter((entry) => entry.status === "open" && !entry.promoted)
+    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal);
+  const history = roster.filter((entry) => entry.status !== "open" || entry.promoted)
+    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
+  return [
+    {
+      kind: "active", title: "Active members",
+      rows: active.map((entry) => ({
+        id: entry.id, kind: "member", label: entry.label, state: entry.state ?? "cold",
+        actions: ["peek", "tab", ...(entry.state === "working" || entry.state === "blocked" ? ["stop"] : []), "close"],
+      })),
+    },
+    {
+      kind: "new", title: "New member",
+      rows: (providers ?? []).map((provider) => ({
+        id: `provider:${provider}`, kind: "provider", label: providerLabel(provider), state: "new", actions: [],
+      })),
+    },
+    {
+      kind: "history", title: "History",
+      rows: history.map((entry) => ({
+        id: entry.id, kind: "member", label: entry.label, state: entry.promoted ? "tab" : "closed",
+        actions: entry.promoted ? ["tab"] : ["reopen", ...(entry.sessionFile ? ["tab"] : [])],
+      })),
+    },
+  ].filter((section) => section.rows.length);
+}
+
+// The empty Group Chat: what it is, who is already here, where it runs.
+export function groupEmptyStateText({ cwd = "", members = [] } = {}) {
+  const names = (members ?? []).filter((entry) => entry.status === "open" && !entry.promoted)
+    .slice().sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || a.ordinal - b.ordinal)
+    .map((entry) => `@${entry.label}`).join(", ");
+  const where = String(cwd ?? "");
+  return ["Group Chat", names, where].filter(Boolean).join(" · ");
+}
+
+// The Group Chat's footer row: the member bar and its popover trigger. Every
+// chip inserts or swaps the leading @pill; nothing here sends.
+export function groupFooter(v, t, { width }) {
+  const roster = v.group?.roster?.() ?? [];
+  const { chips, overflow } = footerMembers(roster, { width });
+  const shown = chips.map((chip) => chipEl(`member-chip-${chip.id}`, t, {
+    tip: `${chip.label} · ${memberWord[chip.state] ?? "Cold"}${chip.model ? ` · ${chip.model}` : ""}${chip.usage?.percent != null ? ` · ${Math.round(chip.usage.percent)}% context` : ""} · click to address`,
+    onClick: (_e, cx) => v.groupControl(`member:pill:${chip.id}`, cx),
+  }).when(width < 260, (e) => e.px(6)).hover((s) => s.bg(t.hover))
+    .child(icon("bot", 12)).child(div().max_w(width < 260 ? 64 : 120).truncate().child(chip.label)));
+  v.footerChips = chips.map((chip) => chip.id);
+  const open = Boolean(v.membersOpen);
+  v.footerStatuses = { shown: [], extra: overflow };
+  const trigger = chipEl("members", t, { tip: "Group Members: Peek, ↗ Tab, Close, Stop, or add one", active: open })
+    .child(icon("bot", 12)).child(open ? "Members" : overflow > 0 ? `+${overflow}` : "+");
+  return h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden()
+    .children(shown)
+    .child(Popover.new("members").anchor("bottom_left").open(open)
+      .on_open_change((next, cx) => v.groupControl(`members:${next ? "open" : "close"}`, cx))
+      .trigger(trigger)
+      .content(membersPopover(v, t, roster)))
+    .child(div().flex_1().min_w(0));
+}
+
+function membersPopover(v, t, roster) {
+  const sections = memberSections({ members: roster, providers: v.groupProviders ?? [] });
+  const button = (entry, action) => h_flex().id(`member-${action}-${entry.id}`).flex_none().h(24).px(8).items_center().rounded(6)
+    .cursor_pointer().text_size(11.5).text_color(action === "close" || action === "stop" ? t.ansi1 : action === "reopen" || action === "tab" ? t.accent : t.muted)
+    .hover((s) => s.bg(t.hover)).tooltip(MEMBER_ACTION_TIP[action] ?? action)
+    .on_click((_e, cx) => { cx.stop_propagation(); v.groupControl(`member:${action}:${entry.id}`, cx); })
+    .child(MEMBER_ACTION_WORD[action] ?? action);
+  const row = (entry) => {
+    let el = h_flex().id(`member-row-${entry.id}`).min_h(30).px(8).py(3).gap(8).items_center().rounded(7);
+    if (entry.kind === "provider") {
+      el = el.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => v.groupControl(`member:add:${entry.id.slice("provider:".length)}`, cx));
+    }
+    el = el.child(icon(entry.kind === "provider" ? "plus" : "bot", 12).text_color(entry.kind === "provider" ? t.dim : t.accent))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(entry.label));
+    el = entry.kind === "provider"
+      ? el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("New member"))
+      : el.child(div().flex_none().text_size(10.5).text_color(memberStateColor(entry.state, t)).child(memberWord[entry.state] ?? "Cold"));
+    for (const action of entry.actions) el = el.child(button(entry, action));
+    return el;
+  };
+  const section = (part) => v_flex().gap(1)
+    .child(div().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child(part.title))
+    .children(part.rows.map(row));
+  return surface(t).w(340).max_h(420).children(sections.map(section));
+}
+
+const MEMBER_ACTION_WORD = { peek: "Peek", tab: "↗ Tab", stop: "Stop", close: "Close", reopen: "Reopen" };
+const MEMBER_ACTION_TIP = {
+  peek: "Open this Group Member's conversation in Peek",
+  tab: "Promote this Group Member into a Primary Chat tab of its own",
+  stop: "Stop its running Member Turn",
+  close: "Close this Group Member (its turns stay on the timeline)",
+  reopen: "Reopen this Group Member cold; its next @ wakes it",
+};
+const memberStateColor = (state, t) => state === "blocked" ? t.blocked : state === "working" ? t.working
+  : state === "idle" ? t.ansi2 : t.dim;
+
 // A new chat: the agent's name and the folder it runs in.
 export function emptyState(v, t) {
   const s = v.store.state;

@@ -125,6 +125,10 @@ export class Composer {
     this.quotes = []; // Quote Chips: {id, source, label, text} handed over explicitly
     this.quotePreview = new Set(); // Quote Chip ids whose quoted text is expanded in the tray
     this.menu = null; // {kind: "slash"|"mentions"|"files", query, items, sel, start}
+    // A Group Chat measures every send by its leading @Group Member pill (spec
+    // #34 2A): a new member is `New member · <Provider>`, never a New task, and
+    // Quote Chips have no place in a peer conversation.
+    this.groupMode = false;
     this.history = null; // {list, i, text}
     this.recoveries = []; // failed/new drafts kept separate when the composer already contains another draft
     this.nextRecovery = 0;
@@ -403,7 +407,7 @@ export class Composer {
   // Restored drafts and freshly quoted replies normalize to the same chip even
   // when their ids differ, so compare the visible identity too.
   addQuote(chip) {
-    if (!chip) return null;
+    if (!chip || this.groupMode) return null;
     const quote = normalizeQuoteChip(chip);
     const duplicate = this.quotes.some((q) => q.id === quote.id
       || (q.source === quote.source && q.label === quote.label && q.text === quote.text));
@@ -597,7 +601,8 @@ export class Composer {
     if (!tok.token.id.startsWith("delegation:")) return null;
     const session = tok.token.id.startsWith("delegation:session:");
     const h = Math.max(18, Math.min(22, Math.round(tok.line_height) - 2));
-    const label = session ? tok.token.label ?? tok.token.text.replace(/^@/, "") : `New task · ${tok.token.label ?? tok.token.id.slice("delegation:".length)}`;
+    const fresh = `${this.groupMode ? "New member" : "New task"} · ${tok.token.label ?? tok.token.id.slice("delegation:".length)}`;
+    const label = session ? tok.token.label ?? tok.token.text.replace(/^@/, "") : fresh;
     return h_flex().id("delegation-pill").h(h).px(6).gap(5).items_center().rounded(5).text_size(11.5).font_medium()
       .bg(alpha(t.accent, tok.selected ? 0.3 : 0.18)).text_color(t.accent)
       .child(icon(session ? "bot" : "sparkles", 11)).child(label)

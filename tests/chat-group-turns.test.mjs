@@ -1,0 +1,314 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+import { memberTarget } from "../mods/chat/group-controller.js";
+import { GroupStore } from "../mods/chat/groups.js";
+import { GroupController } from "../mods/chat/group-controller.js";
+
+// The snapshot store's file access, in memory: the same CAS contract as main.js.
+function memoryIo() {
+  const files = new Map();
+  return {
+    files,
+    readFile: async (path) => files.get(path) ?? null,
+    write: async (path, text) => { files.set(path, text); },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
+  const started = [];
+  let gate = null;
+  return {
+    started,
+    installGate() { gate = deferred(); return gate; },
+    installedProviders: async () => providers,
+    async startHost({ memberId, provider, label, onUpdate }) {
+      if (gate) await gate.promise;
+      const handle = {
+        memberId, provider, label, updates: onUpdate, sent: [], stopped: 0, closed: false,
+        store: { state: { commands: [{ name: "compact" }], model: { name: "GPT-5" }, usage: { percent: 12 } } },
+        async send(payload) { handle.sent.push(payload); return { disposition: "started" }; },
+        async answer() {},
+        async stop() { handle.stopped += 1; },
+        async shutdown() { handle.closed = true; },
+        close() { handle.closed = true; },
+        isAlive() { return !handle.closed; },
+        async req() { return { files: [] }; },
+      };
+      started.push(handle);
+      return handle;
+    },
+  };
+}
+
+async function makeGroup({ providers, seed = [] } = {}) {
+  const io = memoryIo();
+  const store = new GroupStore({ dir: "/groups", groupId: "g-test", io, now: () => 1000 });
+  await store.load();
+  const adapter = fakeAdapter({ providers });
+  const changes = [];
+  const controller = new GroupController({
+    groupId: "g-test", cwd: "/work", store, startHost: adapter, now: () => 1000,
+    onChange: () => changes.push(controller.state().turns.length),
+  });
+  await controller.load();
+  for (const provider of seed) await controller.addMember(provider);
+  return { controller, adapter, store, io, changes };
+}
+
+const until = async (predicate, what) => {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+};
+
+test("consecutive sends to two Group Members run at the same time", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex", "claude"] });
+  const codex = controller.active().find((m) => m.provider === "codex");
+  const claude = controller.active().find((m) => m.provider === "claude");
+  // The first dispatch warms its host and stays in flight; the second must not wait on it.
+  const first = controller.dispatch({ target: memberTarget(codex), text: "review the diff" });
+  const second = controller.dispatch({ target: memberTarget(claude), text: "run the tests" });
+  await until(() => adapter.started.length === 2 && adapter.started.every((host) => host.sent.length), "both hosts sent");
+
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(adapter.started.length, 2, "one host per member, started independently");
+  assert.deepEqual(adapter.started.map((host) => host.sent[0].text).sort(), ["review the diff", "run the tests"]);
+  assert.equal(a.status, "running");
+  assert.equal(b.status, "running");
+  assert.deepEqual(controller.state().turns.map((turn) => turn.userBodySeq), [1, 2]);
+});
+
+test("a member's own host finishes a turn: the Member Turn records the reply", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "explain" });
+  const host = adapter.started[0];
+
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+  host.updates({ status: "completed", result: "because", model: "GPT-5", durationMs: 42 }, turn.id);
+
+  await until(() => controller.state().turns[0].status === "completed", "the turn settles");
+  const [settled] = controller.state().turns;
+  assert.equal(settled.result, "because");
+  assert.equal(settled.model, "GPT-5");
+  assert.equal(settled.durationMs, 42);
+  assert.equal(settled.replyBodySeq, 2, "the finalized reply takes the shared body's next cursor");
+  assert.equal(controller.status(codex.id), "idle", "a warm host with nothing running is idle");
+});
+
+test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ dialog: { id: "d1", title: "Run rm -rf?" } }, null);
+  await until(() => controller.status(codex.id) === "blocked", "the member blocks");
+
+  await assert.rejects(controller.dispatch({ target: memberTarget(codex), text: "and again" }), /needs you/);
+  assert.equal(controller.state().turns.length, 1, "the refused prompt never became a Member Turn");
+  assert.equal(host.sent.length, 1);
+});
+
+test("a member starts once even when two prompts address it at the same moment", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const gate = adapter.installGate();
+  const first = controller.dispatch({ target: memberTarget(codex), text: "one" });
+  const second = controller.dispatch({ target: memberTarget(codex), text: "two" });
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.equal(adapter.started.length, 1, "concurrent startup is deduplicated");
+  assert.deepEqual(adapter.started[0].sent.map((x) => x.text), ["one", "two"]);
+});
+
+test("images travel straight to the addressed member's host", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  await controller.dispatch({ target: memberTarget(codex), text: "", images: ["/tmp/shot.png"], mode: "followUp" });
+  assert.deepEqual(adapter.started[0].sent[0].images, ["/tmp/shot.png"]);
+  assert.equal(adapter.started[0].sent[0].mode, "followUp");
+});
+
+test("an empty prompt and a prompt with no member are both refused before any host starts", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  await assert.rejects(controller.dispatch({ target: memberTarget(codex), text: "   " }), /Nothing to send/);
+  await assert.rejects(controller.dispatch({ target: null, text: "hello" }), /Address a Group Member/);
+  assert.equal(adapter.started.length, 0);
+  assert.equal(controller.state().turns.length, 0);
+});
+
+test("a new member named by a provider pill is created lazily with the next ordinal", async () => {
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex"] });
+  const turn = await controller.dispatch({ target: { kind: "provider", provider: "codex", label: "Codex" }, text: "hi" });
+  assert.ok(turn.memberId);
+  const labels = controller.members().map((m) => m.label);
+  assert.deepEqual(labels, ["codex #1", "codex #2"]);
+  assert.equal(adapter.started[0].label, "codex #2");
+  const saved = JSON.parse(store.latest);
+  assert.deepEqual(saved.members.map((m) => m.label), ["codex #1", "codex #2"], "the roster is persisted on the first turn");
+});
+
+test("closing a member stops its host, settles its turn, and takes it out of the @ targets", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex", "claude"] });
+  const codex = controller.active().find((m) => m.provider === "codex");
+  const claude = controller.active().find((m) => m.provider === "claude");
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "work" });
+  await until(() => adapter.started.length === 1, "the host starts");
+
+  controller.closeMember(codex.id);
+  await until(() => controller.member(codex.id).status === "closed", "the member closes");
+  await until(() => controller.state().turns[0].status === "stopped", "its turn settles stopped");
+
+  assert.equal(adapter.started[0].closed, true, "its host is shut down");
+  assert.deepEqual(controller.active().map((m) => m.id), [claude.id]);
+  assert.equal(controller.pill(codex.id), null, "a closed member can no longer be an @pill");
+  assert.equal(controller.state().turns[0].memberId, codex.id, "its history stays on the timeline");
+  assert.equal(turn.id, controller.state().turns[0].id);
+
+  controller.reopenMember(codex.id);
+  await until(() => controller.member(codex.id).status === "open", "it reopens cold");
+  assert.ok(controller.pill(codex.id), "reopened members are addressable again");
+});
+
+test("promoting a member detaches it: it leaves the roster and keeps its own tab", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex", "claude"] });
+  const codex = controller.active().find((m) => m.provider === "codex");
+  const claude = controller.active().find((m) => m.provider === "claude");
+  await controller.dispatch({ target: memberTarget(codex), text: "work" });
+  const opened = [];
+  controller.onPromote = (member) => opened.push(member.id);
+
+  controller.promoteMember(codex.id);
+  await until(() => controller.member(codex.id).promoted === true, "the member is promoted");
+  assert.deepEqual(controller.active().map((m) => m.id), [claude.id]);
+  assert.equal(controller.pill(codex.id), null);
+  assert.deepEqual(opened, [codex.id]);
+  assert.deepEqual(controller.history().map((m) => m.id), [codex.id]);
+  assert.equal(controller.sessionState(codex.id).promoted, true);
+});
+
+test("the composer's ↑ history is the Group Chat's own prompts, envelopes stripped", async () => {
+  const { controller } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  await controller.dispatch({ target: memberTarget(codex), text: "second\n\n[[herdr:group-context v=1 mode=full]]\nold turns\n[[/herdr:group-context]]" });
+  assert.deepEqual(controller.sentPrompts(), ["second", "first"]);
+});
+
+test("files come from a warm member's own workspace, else from the Group Chat's cwd", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const local = [];
+  controller.filesProvider = async ({ query }) => { local.push(query); return query ? ["src/app.ts"] : ["src/app.ts", "README.md"]; };
+
+  assert.deepEqual(await controller.files("app"), ["src/app.ts"], "no warm member: the Group Chat's cwd answers");
+  assert.deepEqual(local, ["app"]);
+
+  adapter.started.length = 0;
+  await controller.dispatch({ target: memberTarget(codex), text: "warm up" });
+  adapter.started[0].req = async (op, args) => {
+    assert.equal(op, "files");
+    return { files: [`${args.query}::from-host`] };
+  };
+  assert.deepEqual(await controller.files("app"), ["app::from-host"], "a warm member's host lists the workspace");
+});
+
+// The member host is its own single-provider `herdr-chat-host`: no parent
+// terminal, and the labels the workbench resolves a Group Member by.
+const connectionSource = await readFile(new URL("../mods/chat/connection.js", import.meta.url), "utf8");
+const storeSource = await readFile(new URL("../mods/chat/store.js", import.meta.url), "utf8");
+const utilSource = await readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8");
+const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
+
+// The host's TCP link, faked: the handshake a member host answers with.
+class FakeLink {
+  constructor() {
+    this.closed = false;
+    this.queue = [[
+      { t: "welcome", v: 1 },
+      { t: "snapshot", seq: 0, state: { phase: "idle", editorText: null }, items: [] },
+    ].map((record) => JSON.stringify(record))];
+    this.waiters = [];
+  }
+
+  async send() {}
+
+  async next() {
+    if (this.queue.length) return this.queue.shift();
+    if (this.closed) return null;
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  close() {
+    this.closed = true;
+    for (const resolve of this.waiters.splice(0)) resolve(null);
+  }
+}
+
+function loadConnection({ config = {} } = {}) {
+  const files = new Map([[`/app/mods/chat/config.json`, JSON.stringify(config)]]);
+  const cache = new Map();
+  const shared = (key) => cache.get(key);
+  const setShared = (key, value) => cache.set(key, value);
+  const started = [];
+  const records = [{ id: "codex", command: "codex", installed: true, resolvedCommand: "/usr/bin/codex" }];
+  const util = new Function(
+    "svg", "image", "div", "h_flex", "appHome", "exec", "readTextFile", "settings", "setShared", "shared", "randomBytes", "randomUUID",
+    `${moduleBody(utilSource)}\nreturn { MOD, PROVIDERS, DEFAULT_PROVIDER, hexId, message, typedText, providerFromAgentKey, providerRegistryReady };`,
+  )(() => ({}), () => ({}), () => ({}), () => ({}), () => "/app",
+    async () => ({ code: 0, stdout: JSON.stringify(records), stderr: "" }),
+    async (path) => files.get(path) ?? null, () => ({}), setShared, shared, randomUUID, randomUUID);
+  const { Store } = new Function("typedText", `${moduleBody(storeSource)}\nreturn { Store };`)(util.typedText);
+  const connection = new Function(
+    "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
+    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
+    `${moduleBody(connectionSource)}\nreturn { groupAdapter };`,
+  )(
+    () => "/app",
+    async (args) => {
+      started.push(args);
+      return { code: 0, stdout: JSON.stringify({ address: "t-member" }), stderr: "" };
+    },
+    async () => [],
+    async (path) => {
+      if (!path.includes("/chats/")) return files.get(path) ?? null;
+      const id = path.split("/").at(-1).replace(/\.json$/, "");
+      const address = started.length ? "t-member" : null;
+      return JSON.stringify({ chat: id, pid: 7, port: 4171, token: "t", terminal: address, startedAt: 1 });
+    },
+    () => [{ address: "t-member", state: "live", argv: ["herdr-chat-host"], labels: { "herdr-chat.chat": "s-1" } }],
+    async () => new FakeLink(),
+    Store, util.DEFAULT_PROVIDER, util.MOD, util.PROVIDERS, util.hexId, util.message, util.typedText, util.providerFromAgentKey, util.providerRegistryReady,
+    { now: () => 1_000 },
+  );
+  return { ...connection, started };
+}
+
+test("a member host runs with --no-parent and the labels the workbench finds it by", async () => {
+  const runtime = loadConnection({ config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" } });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  await adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", sessionFile: "/sessions/codex-1.jsonl", onUpdate() {} });
+
+  const argv = runtime.started[0];
+  assert.ok(argv.includes("--no-parent"), "a Group Member has no Primary Agent to be a child of");
+  assert.ok(!argv.includes("--parent"), "never a fake parent terminal");
+  for (const label of ["herdr-chat.chat=s-1", "herdr-chat.role=group-member", "herdr-chat.group=g-1", "herdr-chat.provider=codex", "herdr-chat.session-label=codex #1"]) {
+    assert.ok(argv.includes(label), `missing label ${label}`);
+  }
+  assert.ok(argv.includes("--session") && argv.includes("/sessions/codex-1.jsonl"), "a cold member resumes its own native session");
+});

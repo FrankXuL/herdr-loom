@@ -151,7 +151,7 @@ export async function splitNewChat(provider, origin, api) {
  * mods/chat/groups.js newGroupId), so the pane and `<stateDir>/groups/<id>.json` name the same group.
  */
 export async function splitNewGroup(origin, api) {
-  const made = await splitPane(origin, api, (cwd) => ({ chat: `g-${api.hexId(8)}`, mode: "group", ...(cwd ? { cwd } : {}) }));
+  const made = await splitPane(origin, api, (cwd) => ({ chat: api.newGroupId(), mode: "group", ...(cwd ? { cwd } : {}) }));
   await api.rememberLast("group");
   return made;
 }

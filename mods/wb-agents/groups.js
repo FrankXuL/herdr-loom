@@ -9,12 +9,15 @@
 // setAgentOrder() (its numbering is terminals), so `agentOrder` filters here rather than at the
 // call site. The section order below is this sidebar's own (Done above Working, as for agents) —
 // mods/wb-tabs/groups.js orders tab statuses the spec's way (Working above Done): the two views
-// answer different questions, and mods can't share code.
+// answer different questions. The default title and its 32-character clamp are shared
+// (group-rules.js, an identical copy of mods/chat/group-rules.js).
+
+import { GROUP_TITLE, groupDisplayTitle } from "./group-rules.js";
 
 export const GROUP_ICON = "mods/wb-tabs/group.svg";
-export const GROUP_TITLE = "Group Chat";
+export { GROUP_TITLE };
 
-const titled = (title) => (typeof title === "string" && title.trim() ? title.trim() : GROUP_TITLE);
+const titled = (title) => groupDisplayTitle(title);
 
 /**
  * One row per open Group Chat: the catalog's live entries (a closed pane's entry is stale), in the

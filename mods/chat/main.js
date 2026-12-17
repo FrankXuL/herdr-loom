@@ -40,6 +40,7 @@ import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegat
 import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes } from "./autonomous-delegation.js";
 import { stripGroupContext } from "./group-context.js";
+import { GROUP_TITLE, groupTitleText as clampGroupTitle } from "./group-rules.js";
 import { GroupStore } from "./groups.js";
 import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps, readableMemberText } from "./group-controller.js";
 import { Store } from "./store.js";
@@ -316,7 +317,7 @@ async function openChatTab({ chat, subagent, provider, cwd, name, space, session
     return `tab ${open.tab} already has it`;
   }
   const title = name || chat;
-  run("tab.new", { name: title.length > 32 ? title.slice(0, 31) + "…" : title, ...(space ? { space } : {}), mod: MOD,
+  run("tab.new", { name: clampGroupTitle(title), ...(space ? { space } : {}), mod: MOD,
     props: { chat, ...(subagent ? { subagent } : {}), ...(provider ? { provider } : {}), ...(cwd ? { cwd } : {}), ...(session ? { session } : {}) } });
   return `new tab in ${space ?? "the focused space"}`;
 }
@@ -452,7 +453,6 @@ export default class HerdrChat extends View {
         onChange: () => { this.publishGroups(); this.debug?.mark(); cx.notify(); },
         log: (m) => this.log(m),
       });
-      this.group.onPromote = (member) => this.openMemberTab(member);
       cx.spawn(async (cx) => {
         await this.group.load();
         this.groupProviders = await this.group.providers();
@@ -631,7 +631,7 @@ export default class HerdrChat extends View {
   // What the chat is called: the session's name, an extension's title, else
   // the first thing the person asked (trimmed), else "New chat".
   displayName() {
-    if (this.groupMode) return "Group Chat";
+    if (this.groupMode) return GROUP_TITLE;
     const s = this.store.state;
     if (s.sessionName) return s.sessionName;
     if (s.title) return s.title;
@@ -1764,7 +1764,7 @@ export default class HerdrChat extends View {
   // The Group Chat's name as its own header shows it: the person's locked rename
   // first, else the title the runtime derived from the first instruction.
   groupTitleText() {
-    return this.group?.entry?.()?.title || "Group Chat";
+    return this.group?.entry?.()?.title || GROUP_TITLE;
   }
 
   // The person's name for this Group Chat (spec #34 story 45): an input over the
@@ -1854,7 +1854,7 @@ export default class HerdrChat extends View {
     return {
       chat: this.chat, group: true, cwd: this.cwd, props: props(), renders: this.renders ?? 0,
       members: this.group?.roster().map(({ id, provider, label, status, promoted, state, warm, sessionFile }) => ({ id, provider, label, status, promoted, state, warm, sessionFile })) ?? [],
-      turns: this.group?.runs().map(({ id, memberId, provider, label, status, result, error }) => ({ id, memberId, provider, label, status, result, error })) ?? [],
+      turns: this.group?.runs().map(({ id, sessionId, provider, label, status, result, error }) => ({ id, memberId: sessionId, provider, label, status, result, error })) ?? [],
       empty: this.isEmpty(), menu: menu ? { kind: menu.kind, query: menu.query, count: menu.items.length } : null,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id })), message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), context: this.composer.context() },
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, ...(r.kind === "delegation-prompt" || r.kind === "delegation-reply" ? { label: r.run.label, status: r.run.status, latest: r.latest } : {}) })),

@@ -1,4 +1,5 @@
 import { createSnapshot, normalizeSnapshot, providerForTerminal, providerSessionId } from "./state.js";
+import { groupFileName } from "./group-file.js";
 
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value) => typeof value === "string" && value.length ? value : null;
@@ -79,12 +80,6 @@ function referencedChats(layoutTabs) {
     if (chat && !chats.has(chat)) chats.set(chat, content.props ?? {});
   });
   return chats;
-}
-
-// Mirrors `groupFileName` in `mods/chat/groups.js` (ids are opaque `g-<8hex>`),
-// kept local because this mod must not import the Chat mod or Node builtins.
-function groupFileName(groupId) {
-  return `${String(groupId ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80) || "group"}.json`;
 }
 
 async function readGroupSnapshot(api, appRoot, groupId) {

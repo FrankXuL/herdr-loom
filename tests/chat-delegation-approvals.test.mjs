@@ -660,7 +660,7 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
 
   const state = { promoted: true, provider: "codex", label: "codex #1", terminal: null, resumable: false };
   async function scenario({ tab = null, registry = null, host = null } = {}) {
-    const calls = { run: [], opened: [], flashes: [], reopens: 0, overlays: [], attached: [] };
+    const calls = { run: [], opened: [], flashes: [], reopens: 0, overlays: [] };
     const view = {
       delegation: {
         sessionState: (id) => (id === "s-1" ? state : null),
@@ -672,7 +672,6 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
       cwd: "/work",
       store: { state: { cwd: "/work" } },
       flash: (text) => calls.flashes.push(text),
-      attachPromotedSession: async (id, terminal) => calls.attached.push([id, terminal]),
       openDelegationTab: async (target) => calls.opened.push(target),
       debug: { mark() {} },
       delegationOpenError: () => "can't open",
@@ -699,13 +698,11 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
   const focused = await scenario({ tab: openTab });
   assert.deepEqual(focused.run, [["tab.select", { id: "t1" }], ["pane.focus", { pane: "p1" }]]);
   assert.equal(focused.reopens, 0, "a live tab is focused, never relaunched");
-  assert.deepEqual(focused.attached, [], "a promoted tab owns its host: the parent Chat observes nothing");
   assert.deepEqual(focused.flashes, []);
 
   const reused = await scenario({ registry: { chat: "s-1", terminal: "t-child" }, host: { address: "t-child" } });
   assert.deepEqual(reused.opened, [{ chat: "s-1", terminal: "t-child", provider: "codex", label: "codex #1" }],
     "a closed tab reattaches to the paneless host that still runs");
-  assert.deepEqual(reused.attached, [], "nor does a reused paneless host start a cross-tab observer");
   assert.equal(reused.reopens, 0, "and does not start a second host");
   assert.deepEqual(reused.flashes, []);
 
@@ -723,7 +720,7 @@ test("a restored parent Chat leaves promoted tabs to themselves", async () => {
     `return function afterState(cx) {${body}};`,
   )(async () => null, () => null, (e) => String(e?.message ?? e), () => true);
 
-  const attached = [];
+  const bound = [];
   const view = {
     store: { state: { sessionFile: "/primary.jsonl", statuses: [], widgets: [], commands: [], queue: [], dialog: null } },
     delegation: {
@@ -731,7 +728,7 @@ test("a restored parent Chat leaves promoted tabs to themselves", async () => {
         { id: "s-live", status: "open", promoted: true },
         { id: "s-manual", status: "open", promoted: false },
       ],
-      setPrimarySession: async () => {},
+      setPrimarySession: async (file) => bound.push(file),
     },
     autonomous: { sessionChanged: async () => {}, reapRuns() {} },
     dialog: { sync() {} },
@@ -739,13 +736,13 @@ test("a restored parent Chat leaves promoted tabs to themselves", async () => {
     publishContext() {},
     log() {}, syncAgentScrolls() {}, debug: { mark() {} },
     primarySessionFile: "/old.jsonl",
-    attachPromotedSession: async (id, terminal) => attached.push([id, terminal]),
   };
   const tasks = [];
   const cx = { spawn: (fn) => { tasks.push(fn({ notify() {} })); }, notify() {}, timer: { after() {}, every() {} } };
 
   afterState.call(view, cx);
   await Promise.all(tasks);
-  assert.deepEqual(attached, [],
-    "promotion detaches a Delegated Session completely: a reload starts no observer for its tab");
+  assert.deepEqual(bound, ["/primary.jsonl"], "a reload rebinds the Primary Agent's scope and nothing else");
+  assert.deepEqual(view.delegation.sessionOrder.map((session) => session.id), ["s-live", "s-manual"],
+    "promotion detaches a Delegated Session completely: a reload never re-observes its tab");
 });

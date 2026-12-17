@@ -182,9 +182,8 @@ test("Edit and resend on a closed or promoted session restores plain text and as
     assert.equal(view.menus, 1, "the @ menu opens on the restored prompt");
     assert.equal(view.flashes.length, 1);
     assert.match(view.flashes[0], /codex #1/, "the flash names the session that can't take the prompt");
+    assert.equal(view.composer.menu, null, "the composer's own menu model stays the single source of the @ list");
   }
-  assert.equal(source.includes("this.composer.menu = { kind: \"mentions\""), false,
-    "the composer's own menu model stays the single source of the @ list");
 });
 
 test("Edit and resend strips client directive envelopes from the restored prompt", () => {

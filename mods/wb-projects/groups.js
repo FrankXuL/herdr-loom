@@ -2,12 +2,11 @@
 //
 // A space's own status comes from the core (its agents). A Group Chat is not an agent and has no
 // program, so its status is published separately on `quartz.chat.groups`; the rail shows the more
-// urgent of the two. The order is the spec's (blocked > working > done > idle), the same one
-// mods/wb-tabs/groups.js aggregates tab statuses with — mods can't share code, so it is repeated.
+// urgent of the two. The order is the spec's (blocked > working > done > idle), shared with
+// mods/wb-tabs/groups.js through group-rules.js (an identical copy of the canonical
+// mods/chat/group-rules.js: a mod may only import its own folder).
 
-const ORDER = { idle: 0, done: 1, working: 2, blocked: 3 };
-const rank = (status) => ORDER[status] ?? 0;
-const moreUrgent = (a, b) => (rank(b) > rank(a) ? b : a);
+import { moreUrgent } from "./group-rules.js";
 
 /**
  * The most urgent Group Chat whose pane is in `space` (its tab belongs to the space), or null.

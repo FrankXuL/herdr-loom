@@ -325,3 +325,48 @@ test("promoting a closed member explains itself instead of opening an empty tab"
   assert.deepEqual(opened, [], "no tab is opened for a member that stayed closed");
   assert.deepEqual(flashed, ["@claude #1 is closed · Reopen it before opening a tab"]);
 });
+
+// ---- Promote and the debug dump ----------------------------------------------
+
+test("Promote opens the member's tab exactly once, from the view", async () => {
+  const promoteMember = extract("  promoteMember(id, cx) {", "id, cx");
+  const opened = [];
+  const released = [];
+  const view = {
+    group: {
+      member: (id) => ({ id, label: "codex #1" }),
+      promoteMember: (id) => ({ id, label: "codex #1", warm: true }),
+    },
+    memberContext: { release: (id) => released.push(id) },
+    flash() {},
+    debug: { mark() {} },
+    async openMemberTab(target) { opened.push(target.id); return null; },
+  };
+  const tasks = [];
+  const cx = { spawn: (fn) => tasks.push(fn({ notify() {} })), notify() {} };
+
+  promoteMember.call(view, "s-1", cx);
+  await Promise.all(tasks);
+
+  assert.deepEqual(opened, ["s-1"], "one tab, one open: the controller hands the member over, it does not open");
+  assert.deepEqual(released, ["s-1"], "its context bar belongs to the new tab");
+});
+
+test("the group dump names each Member Turn's member with the field runs() publishes", () => {
+  const dump = extract("  groupDump() {", "", { props: () => ({}), space: (rows) => rows });
+  const view = {
+    chat: "g-1", cwd: "/work", renders: 1,
+    group: {
+      roster: () => [],
+      runs: () => [{ id: "t-1", sessionId: "s-1", provider: "codex", label: "codex #1", status: "completed", result: "ok", error: null }],
+    },
+    isEmpty: () => false,
+    composer: { menu: null, value: "", tokens: () => [], message: () => "", chips: [], context: () => ({}) },
+    chatRows: () => [],
+    timeline: { sticky: true, top: 0, viewH: 0 },
+  };
+
+  assert.deepEqual(dump.call(view).turns,
+    [{ id: "t-1", memberId: "s-1", provider: "codex", label: "codex #1", status: "completed", result: "ok", error: null }],
+    "a dump that says undefined hides which member answered");
+});

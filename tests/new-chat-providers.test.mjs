@@ -5,6 +5,8 @@ import os from "node:os";
 import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 
+import { GROUP_TITLE } from "../mods/chat/group-rules.js";
+
 const records = [
   { id: "pi", label: "Pi", icon: "pi", tint: true, shortcutLetter: "p", installed: false, resolvedCommand: null },
   { id: "claude", label: "Claude Code", icon: "claude", shortcutLetter: "c", herdrApp: "claude-code", installed: false, resolvedCommand: null },
@@ -25,7 +27,7 @@ function loadNewChatModule(dependencies) {
     "knownAgents", "nextCommand", "notify", "openOverlay", "panes", "props", "readTextFile", "run", "setShared",
     "shared", "spaces", "terminals", "theme", "fs", "randomBytes", "randomUUID", "os", "UpdateQuestion",
     "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "splitNewGroup", "providerChoices",
-    "readProviderRegistry",
+    "readProviderRegistry", "GROUP_TITLE",
   ];
   const values = {
     View: class {}, div() {}, image() {}, svg() {}, v_flex() {}, h_flex() {},
@@ -41,6 +43,7 @@ function loadNewChatModule(dependencies) {
     splitNewChat: dependencies.splitNewChat ?? (async () => ({})),
     splitNewGroup: dependencies.splitNewGroup ?? (async () => ({})),
     providerChoices: dependencies.providerChoices, readProviderRegistry: dependencies.readProviderRegistry,
+    GROUP_TITLE,
   };
   const module = new Function(...names, `${source}\nreturn { NewChat, choiceIcon };`)(...names.map((name) => values[name]));
   return { NewChat: module.NewChat, choiceIcon: module.choiceIcon };

@@ -328,14 +328,12 @@ test("promoting a member detaches it: it leaves the roster and keeps its own tab
   const codex = controller.active().find((m) => m.provider === "codex");
   const claude = controller.active().find((m) => m.provider === "claude");
   await controller.dispatch({ target: memberTarget(codex), text: "work" });
-  const opened = [];
-  controller.onPromote = (member) => opened.push(member.id);
 
-  controller.promoteMember(codex.id);
+  const promoted = controller.promoteMember(codex.id);
   await until(() => controller.member(codex.id).promoted === true, "the member is promoted");
   assert.deepEqual(controller.active().map((m) => m.id), [claude.id]);
   assert.equal(controller.pill(codex.id), null);
-  assert.deepEqual(opened, [codex.id]);
+  assert.equal(promoted.id, codex.id, "the promoted member is handed back to the view, which opens its tab once");
   assert.deepEqual(controller.history().map((m) => m.id), [codex.id]);
   assert.equal(controller.sessionState(codex.id).promoted, true);
 });

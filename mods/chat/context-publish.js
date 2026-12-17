@@ -195,7 +195,7 @@ export class GroupCatalog {
   }
 }
 
-// A warm Group Member's context, on the same channel a Primary Chat uses: both
+// A warm Group Member's context, in the same shared entries a Primary Chat uses: both
 // its terminal address (the sidebar's first key) and `chat:<memberId>` (the key
 // that survives a terminal move). Each member keeps its own publisher, so the
 // release rules of `ContextPublisher.close()` apply per member.

@@ -197,7 +197,7 @@ function memoryStorage(initial = {}) {
   };
 }
 
-function makeHarness(initialState, { terminals: initialTerminals = [], spaces: initialSpaces = [], panes: initialPanes = [] } = {}) {
+function restoreFixture(initialState, { terminals: initialTerminals = [], spaces: initialSpaces = [], panes: initialPanes = [] } = {}) {
   let durable = structuredClone(initialState);
   let spaces = structuredClone(initialSpaces);
   let panes = structuredClone(initialPanes);
@@ -316,7 +316,7 @@ function makeHarness(initialState, { terminals: initialTerminals = [], spaces: i
 }
 
 test("runtime restores a cold group tab with its group props and keeps a live member quiet", async () => {
-  const dead = makeHarness(
+  const dead = restoreFixture(
     groupSnapshot({ processes: [{ terminal: "member-term", pid: 501, createdAt: 20 }] }),
     { terminals: [{ address: "member-term", state: "exited", pid: 501, created_ms: 20 }] },
   );
@@ -335,7 +335,7 @@ test("runtime restores a cold group tab with its group props and keeps a live me
   assert.equal(live.props.mode, "group");
   assert.equal(live.props.restoreKey, "group-chat");
 
-  const alive = makeHarness(
+  const alive = restoreFixture(
     groupSnapshot({ processes: [{ terminal: "member-term", pid: 501, createdAt: 20 }] }),
     { terminals: [{ address: "member-term", state: "live", pid: 501, created_ms: 20, foreground: { pid: 502 } }] },
   );
@@ -346,7 +346,7 @@ test("runtime restores a cold group tab with its group props and keeps a live me
 });
 
 test("a missing group pane in an existing space opens a new chat tab with group props", async () => {
-  const h = makeHarness(groupSnapshot(), {
+  const h = restoreFixture(groupSnapshot(), {
     spaces: [{
       id: "saved-space", name: "Repo", folder: "/repo", machine: null, active: true, activeTabId: "other-tab",
       tabs: [{ id: "other-tab", name: "Shell", active: true }],

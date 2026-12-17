@@ -757,7 +757,7 @@ export function delegationPrompt(r, c) {
       .when(Boolean(instruction.trim()), (e) => e.child(div().text_size(14).line_height(`${SPACE.lineH}px`)
         .child(prose(`md-prompt-${run.id}`, instruction || " ", c.openLink))))
       .when(Boolean(quoteRow), (e) => e.child(quoteRow))
-      .children([images(run.images, run.imageSizes, run.id, c),
+      .children([images(run.images, null, run.id, c),
         run.images?.length ? null : run.imageCount ? tag(plural(run.imageCount, "image"), t.dim, t) : null].filter(Boolean)));
 }
 
@@ -845,8 +845,7 @@ export function delegationReply(r, c) {
     .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(elapsed))) : null;
   const bodyEl = body.text.trim()
     ? div().id(`delegation-body-${run.id}`).text_size(13.5).line_height("20px").text_color(t.foreground)
-      .child(!active && run.blocks?.length ? blocks({ id: `delegation-reply-${run.id}`, blocks: run.blocks, text: body.text }, c)
-        : markdown(`md-reply-${run.id}`, body.text, c))
+      .child(markdown(`md-reply-${run.id}`, body.text, c))
     : null;
   const foldable = !active && body.lines > REPLY_FOLD_LINES;
   const open = c.expanded.has(`reply:${run.id}`);

@@ -2,15 +2,19 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { GROUP_TITLE, MEMBER_WORD, byRecentActivity } from "../mods/chat/group-rules.js";
+
 // chrome.js is a GPUI module: load its pure roster models with stub bindings.
 const chromeSource = await readFile(new URL("../mods/chat/chrome.js", import.meta.url), "utf8");
 const body = chromeSource.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
 const { footerMembers, memberSections, groupEmptyStateText } = new Function(
   "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money", "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps",
+  "GROUP_TITLE", "MEMBER_WORD", "byRecentActivity",
   `${body}\nreturn { footerMembers, memberSections, groupEmptyStateText };`,
 )(
   () => ({}), () => ({}), () => ({}), () => ({}), { new: () => ({}) }, "chat", () => "", String,
   () => ({}), String, () => ({}), () => ({}), () => "", () => ({}), (x) => x, () => ({}), () => ({}),
+  GROUP_TITLE, MEMBER_WORD, byRecentActivity,
 );
 
 const member = (over = {}) => ({
@@ -75,3 +79,19 @@ test("the empty Group Chat says what it is and where it runs", () => {
   assert.equal(groupEmptyStateText({ cwd: "", members: [] }), "Group Chat");
 });
 
+
+test("a closed member and a cold one are told apart with the shared words", () => {
+  const sections = memberSections({
+    providers: [],
+    members: [
+      member({ id: "s-1", status: "closed", state: "closed", sessionFile: "/s/1.jsonl" }),
+      member({ id: "s-2", label: "codex #2", ordinal: 2, warm: false, state: "cold" }),
+    ],
+  });
+  const active = sections.find((section) => section.kind === "active");
+  const history = sections.find((section) => section.kind === "history");
+  assert.deepEqual(active.rows.map((row) => row.state), ["cold"], "a cold member has no host but still belongs to the Group Chat");
+  assert.deepEqual(history.rows.map((row) => row.state), ["closed"]);
+  assert.equal(MEMBER_WORD.closed, "Closed");
+  assert.equal(MEMBER_WORD.cold, "Cold");
+});

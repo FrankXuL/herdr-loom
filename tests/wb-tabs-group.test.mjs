@@ -103,7 +103,7 @@ test("stale published groups are dropped before anyone draws them", () => {
   assert.deepEqual(groupTabPanes(entries, "tab-9").map((e) => e.groupId), ["g-moved"]);
 });
 
-test("the tab strip reads the group channel through the tested helpers", async () => {
+test("the tab strip reads the published catalog through the tested helpers", async () => {
   const source = await readFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
 
   assert.match(source, /from "\.\/groups\.js";/, "wb-tabs owns its group helpers beside blocked.js");

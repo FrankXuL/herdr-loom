@@ -184,9 +184,34 @@ export function composeGroupMessage(body, envelope) {
   return clampGroupSendText(joined);
 }
 
+// A cut envelope is stripped whole only if it is closed: `stripGroupContext` needs
+// the close tag, so a send that has to drop it re-closes what it kept — and when
+// even the header line cannot be kept, the whole marker goes rather than half of it.
+const CONTEXT_OPEN = "[[herdr:group-context v=";
+const CONTEXT_CLOSE = "[[/herdr:group-context]]";
+
+// The first real envelope header: a person's quoted, escaped marker is not one.
+function contextOpenIndex(value) {
+  for (let at = value.indexOf(CONTEXT_OPEN); at !== -1; at = value.indexOf(CONTEXT_OPEN, at + 1)) {
+    if (value[at - 1] !== "\\") return at;
+  }
+  return -1;
+}
+
 export function clampGroupSendText(text) {
   const value = String(text ?? "");
-  return value.length <= GROUP_CONTEXT_MAX_SEND_CHARS ? value : value.slice(0, GROUP_CONTEXT_MAX_SEND_CHARS);
+  const max = GROUP_CONTEXT_MAX_SEND_CHARS;
+  if (value.length <= max) return value;
+  const open = contextOpenIndex(value);
+  if (open === -1) return value.slice(0, max);
+  const close = value.lastIndexOf(CONTEXT_CLOSE);
+  if (close > open && close + CONTEXT_CLOSE.length <= max) return value.slice(0, max);
+  // Budget the close tag and the newline before it.
+  const room = max - CONTEXT_CLOSE.length - 1;
+  const headerEnd = value.indexOf("\n", open);
+  // No room for the header line itself: keep the prompt, drop the envelope.
+  if (headerEnd === -1 || headerEnd >= room) return value.slice(0, Math.min(max, open)).trimEnd();
+  return `${value.slice(0, room).trimEnd()}\n${CONTEXT_CLOSE}`;
 }
 
 // Remove every context envelope and restore escaped markers in what is left.

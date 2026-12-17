@@ -8,18 +8,14 @@
 //
 // The status order is the spec's: blocked (a member waiting on the person, or a member's error)
 // > working > done > idle. mods/wb-agents/groups.js orders the sidebar's sections its own way
-// (Done above Working): the two views read differently on purpose, and mods can't share code.
+// (Done above Working): the two views read differently on purpose. The status order itself,
+// the tab's 32-character name budget and the default title come from group-rules.js, an
+// identical copy of mods/chat/group-rules.js (a mod may only import its own folder).
+
+import { GROUP_TITLE, groupTitleText, statusRank } from "./group-rules.js";
 
 export const GROUP_ICON = "mods/wb-tabs/group.svg";
-export const GROUP_TITLE = "Group Chat";
-
-// 32 characters is the budget a Chat already gives its own tab name (mods/chat/main.js renameTab).
-const TITLE_MAX = 32;
-const tabName = (text) => (text.length > TITLE_MAX ? `${text.slice(0, TITLE_MAX - 1).trimEnd()}…` : text);
-
-// Higher wins. A word the runtime never publishes counts as idle.
-const ORDER = { idle: 0, done: 1, working: 2, blocked: 3 };
-const rank = (status) => ORDER[status] ?? 0;
+export { GROUP_TITLE };
 
 /**
  * The catalog's entries whose group still has a live pane, each carrying the pane's *current* tab
@@ -63,9 +59,9 @@ export function groupTabTitle(name, entry) {
   const title = typeof entry?.title === "string" ? entry.title.trim() : "";
   const mine = typeof name === "string" ? name.trim() : "";
   const theirs = mine && !/^tb\d+$/.test(mine) ? mine : "";
-  if (entry?.titleLocked === true && title) return tabName(title);
-  if (theirs && theirs !== GROUP_TITLE && theirs !== title) return tabName(theirs);
-  if (title) return tabName(title);
+  if (entry?.titleLocked === true && title) return groupTitleText(title);
+  if (theirs && theirs !== GROUP_TITLE && theirs !== title) return groupTitleText(theirs);
+  if (title) return groupTitleText(title);
   return theirs || GROUP_TITLE;
 }
 
@@ -77,7 +73,7 @@ export function groupTabStatus(entries = [], unseen = new Set()) {
   let top = "idle";
   for (const entry of entries ?? []) {
     const status = entry?.status === "done" && !unseen?.has?.(entry.groupId) ? "idle" : entry?.status;
-    if (rank(status) > rank(top)) top = status;
+    if (statusRank(status) > statusRank(top)) top = status;
   }
   return top;
 }

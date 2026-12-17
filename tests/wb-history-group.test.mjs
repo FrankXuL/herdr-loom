@@ -291,7 +291,7 @@ function nativeRow() {
   };
 }
 
-function makePanelHarness({ liveGroup = null } = {}) {
+function historyPanel({ liveGroup = null } = {}) {
   const tasks = [], execCalls = [], runCalls = [], events = new Map(), notifications = [];
   let openGroups = liveGroup ? { [groupId]: liveGroup } : {};
   let panesValue = liveGroup ? [{ pane: liveGroup.pane, tab: liveGroup.tab, mod: "chat", props: { chat: groupId, mode: "group" } }] : [];
@@ -355,7 +355,7 @@ async function waitFor(predicate, detail = "") {
 }
 
 test("the history filter row adds a group chip after all and searches member labels and bodies", () => {
-  const h = makePanelHarness();
+  const h = historyPanel();
   h.view.providers = [{ id: "claude", label: "Claude Code" }, { id: "codex", label: "Codex" }];
   h.view.sessions = [groupRow(), nativeRow()];
   h.view.query = "";
@@ -375,7 +375,7 @@ test("the history filter row adds a group chip after all and searches member lab
 
 test("a group row offers only continue-in-chat and focuses an already open group pane", async () => {
   const live = { groupId, tab: "tab-group", pane: "pane-group", cwd: "/repo-root" };
-  const h = makePanelHarness({ liveGroup: live });
+  const h = historyPanel({ liveGroup: live });
   h.view.sessions = [groupRow(), nativeRow()];
   h.events.clear();
   h.view.render();
@@ -395,7 +395,7 @@ test("a group row offers only continue-in-chat and focuses an already open group
 });
 
 test("a cold group opens its original groupId through the group-mode chat props", async () => {
-  const h = makePanelHarness();
+  const h = historyPanel();
   h.view.sessions = [groupRow()];
   h.view.render();
   h.events.clear();

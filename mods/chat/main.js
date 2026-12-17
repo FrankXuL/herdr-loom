@@ -453,7 +453,6 @@ export default class HerdrChat extends View {
         onChange: () => { this.publishGroups(); this.debug?.mark(); cx.notify(); },
         log: (m) => this.log(m),
       });
-      this.group.onPromote = (member) => this.openMemberTab(member);
       cx.spawn(async (cx) => {
         await this.group.load();
         this.groupProviders = await this.group.providers();
@@ -1855,7 +1854,7 @@ export default class HerdrChat extends View {
     return {
       chat: this.chat, group: true, cwd: this.cwd, props: props(), renders: this.renders ?? 0,
       members: this.group?.roster().map(({ id, provider, label, status, promoted, state, warm, sessionFile }) => ({ id, provider, label, status, promoted, state, warm, sessionFile })) ?? [],
-      turns: this.group?.runs().map(({ id, memberId, provider, label, status, result, error }) => ({ id, memberId, provider, label, status, result, error })) ?? [],
+      turns: this.group?.runs().map(({ id, sessionId, provider, label, status, result, error }) => ({ id, memberId: sessionId, provider, label, status, result, error })) ?? [],
       empty: this.isEmpty(), menu: menu ? { kind: menu.kind, query: menu.query, count: menu.items.length } : null,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id })), message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), context: this.composer.context() },
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, ...(r.kind === "delegation-prompt" || r.kind === "delegation-reply" ? { label: r.run.label, status: r.run.status, latest: r.latest } : {}) })),

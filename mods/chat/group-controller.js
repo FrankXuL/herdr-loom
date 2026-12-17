@@ -274,7 +274,6 @@ export class GroupController {
     this.filesProvider = files;
     this.settingsFile = settingsFile;
     this.limits = limits;
-    this.onPromote = null;
     this.runtime = new Map(); // memberId → {host, starting, dialog, waiting}
     // A finished Member Turn is news until the Group Chat's tab was looked at
     // (spec #34 2D-2: `unseenDone` clears on focus). The view owns focus.
@@ -958,8 +957,9 @@ export class GroupController {
     const member = this.member(id);
     if (!member) return null;
     const live = this.runtimeFor(id);
-    const terminal = member.promoted ? member.terminal ?? null : live.host?.address ?? null;
-    if (member.promoted) return { ...member, warm: Boolean(live.host), terminal };
+    // A member carries no terminal of its own: only its warm host does.
+    const terminal = live.host?.address ?? null;
+    if (member.promoted) return { ...member, warm: Boolean(terminal), terminal };
     // A closed member has left the Group Chat's live roster: it reopens cold
     // first, so a promote can never claim a host it does not have.
     if (member.status !== "open") return null;
@@ -977,7 +977,6 @@ export class GroupController {
         .catch((error) => this.log(`promote ${member.label}: ${error?.message ?? error}`));
     }
     const promoted = { ...member, promoted: true, sessionFile: member.sessionFile ?? null, terminal, warm: Boolean(terminal) };
-    this.onPromote?.(promoted);
     this.onChange();
     return promoted;
   }

@@ -328,8 +328,9 @@ test("the envelope stays behind the body and the assembled send is clamped to 20
   const huge = "x".repeat(199_990);
   await controller.dispatch({ target: memberTarget(codex), text: huge });
   const text = adapter.started.at(-1).sent.at(-1).text;
-  assert.equal(text.length, 200_000, "the host's 256 KiB send limit is never approached");
-  assert.ok(text.startsWith(huge), "the person's own text is never cut");
+  assert.ok(text.length <= 200_000, "the host's 256 KiB send limit is never approached");
+  assert.equal(text, huge,
+    "a prompt that leaves no room for the envelope sends its own text and no half-open marker");
 });
 
 test("settings.json overrides the context budget and invalid values fall back to the defaults", async () => {

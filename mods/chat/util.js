@@ -81,6 +81,15 @@ export function providerFromAgentKey(key) {
 }
 // A chat opened with no agent named (a layout block `{mod: "chat"}`) and no registry entry.
 export const DEFAULT_PROVIDER = "pi";
+// The semantic rail's per-provider tint: a Delegation Run or Member Turn reads
+// as its own Provider before amber blocked / red failure take over. A Provider
+// this build does not know falls back to the accent.
+const PROVIDER_TINT = { pi: "ansi6", claude: "ansi5", codex: "ansi4", agy: "ansi3", myflicker: "ansi2" };
+export function providerTint(provider, t) {
+  const token = PROVIDER_TINT[provider];
+  return (token && t?.[token]) || t?.accent || null;
+}
+
 export function providerIcon(provider, size = 14) {
   const record = providerRecords().find((entry) => entry.id === provider);
   const asset = record?.icon;

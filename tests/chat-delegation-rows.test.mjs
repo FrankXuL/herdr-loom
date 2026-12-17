@@ -213,7 +213,7 @@ const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, item };`,
@@ -222,6 +222,7 @@ const cardsModule = new Function(
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, (id) => { const el = fakeElement(); el.id(id); return el; }, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
+  (provider, t) => ({ codex: t.ansi4, claude: t.ansi5 }[provider] ?? t.accent),
   (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; }, (id) => { const el = fakeElement(); el.id(`copy-${id}`); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
@@ -232,7 +233,7 @@ const cardsModule = new Function(
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
-  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", solid: "#111",
+  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", ansi4: "#04f", ansi5: "#a0f", accent: "#07c", blocked: "#e80", solid: "#111",
   solid_foreground: "#fff", raised: "#f4f4f4", input: "#ccc", background: "#fff",
 };
 
@@ -292,7 +293,8 @@ test("a delegation reply renders inline Markdown on a 2px rail that follows the 
   const blocked = { ...normal, id: "run-b", dialog: { id: "d", title: "Allow?", message: "", choices: [] } };
   const failed = { ...normal, id: "run-f", status: "failed", error: "Provider exited" };
 
-  assert.equal(railOf(normal), theme.accent, "a normal reply wears the provider tint");
+  assert.equal(railOf(normal), theme.ansi4, "a normal reply wears its Provider's tint");
+  assert.equal(railOf({ ...normal, id: "run-c", provider: "claude" }), theme.ansi5, "each Provider reads as itself");
   assert.equal(railOf(blocked), theme.blocked, "a blocked reply turns amber");
   assert.equal(railOf(failed), theme.ansi1, "a failed reply turns red");
 

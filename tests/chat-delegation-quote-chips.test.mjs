@@ -156,7 +156,7 @@ const strings = (iconName) => { const el = element(); el.child(`icon:${iconName}
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${moduleBody(cardsSource)}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
@@ -164,6 +164,7 @@ const cardsModule = new Function(
   element, element, element, () => "", () => "#000000", (s) => s, String, String, element,
   strings, String, (n, word) => `${n} ${word}`, String, String, () => [], () => {}, element, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = element(); el.child(`provider-icon:${provider}`); return el; },
+  (provider, t) => t?.accent ?? null,
   () => element(), () => element(), () => element(),
   (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
   (id, text) => { const el = element(); el.child(text); return el; }, () => element(),

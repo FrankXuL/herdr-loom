@@ -7,7 +7,8 @@ import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } f
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
-  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", accent: "#07c", blocked: "#e80", solid: "#111",
+  hover: "#eee", ansi1: "#f00", ansi2: "#0a0", ansi3: "#0a3", ansi4: "#04f", ansi5: "#a0f", ansi6: "#0aa",
+  accent: "#07c", blocked: "#e80", solid: "#111",
   solid_foreground: "#fff", raised: "#f4f4f4", input: "#ccc",
 };
 
@@ -390,11 +391,21 @@ function allText(value) {
   return [value._children, value._props?.child].map(allText).join(" ");
 }
 
+// util.js is a GPUI module too: load the real per-provider tint map with stubs.
+const utilSource = await readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8");
+const { providerTint } = new Function(
+  "svg", "image", "div", "h_flex", "appHome", "exec", "readTextFile", "settings", "setShared", "shared", "randomBytes", "randomUUID",
+  `${utilSource.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "")}\nreturn { providerTint };`,
+)(
+  () => ({}), () => ({}), () => ({}), () => ({}), () => "/app", async () => ({ code: 0, stdout: "[]" }),
+  async () => null, () => ({}), () => {}, () => undefined, () => "ab", () => "cd",
+);
+
 const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
 const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
+  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
@@ -403,6 +414,7 @@ const cardsModule = new Function(
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
+  providerTint,
   () => fakeElement(), () => fakeElement(),
   (key, lines) => { const el = fakeElement(); el.child(`diffview:${key}:${lines.length}`); return el; },
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
@@ -499,6 +511,21 @@ test("a permission card shows the command it would run and the change it would a
     },
   });
   assert.match(allText(textual), /textdiff:approval-run-g:/, "a host that sends the diff as text still renders it");
+});
+
+test("a Delegation Run's rail carries its Provider's tint; amber blocked and red failure still win", () => {
+  const railOf = (run) => allNodes(render(run)).find((node) => node._id === `delegation-rail-${run.id}`)?._props?.border_color?.[0];
+  const base = { id: "run-r", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Work", status: "running" };
+
+  assert.equal(railOf(base), theme.ansi4, "codex reads as its own tint");
+  assert.equal(railOf({ ...base, id: "run-c", provider: "claude" }), theme.ansi5, "claude as its own");
+  assert.equal(railOf({ ...base, id: "run-p", provider: "pi" }), theme.ansi6);
+  assert.equal(railOf({ ...base, id: "run-u", provider: "custom" }), theme.accent, "an unknown Provider falls back to the accent");
+  assert.equal(railOf({
+    ...base, id: "run-b",
+    dialog: { id: "dlg", title: "Run it?", choices: [{ id: "allow", kind: "allow", label: "Allow" }] },
+  }), theme.blocked, "a blocked turn is amber whatever its Provider");
+  assert.equal(railOf({ ...base, id: "run-f", status: "failed", error: "boom" }), theme.ansi1, "a failure is red");
 });
 
 test("a card without a pending dialog shows no approval controls", () => {

@@ -11,7 +11,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
+import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, providerTint, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
 import { blocks, copyButton, diffView, markdown, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupContextLabel, groupSummary, latestAgentTool } from "./rows.js";
 import { SPACE } from "./space.js";
@@ -815,7 +815,7 @@ export function delegationReply(r, c) {
   const waiting = dialog ? null : r.waiting ?? run.waiting ?? null;
   const blocked = Boolean(dialog || waiting);
   const failed = run.status === "failed" || Boolean(run.error);
-  const rail = blocked ? t.blocked : failed ? t.ansi1 : t.accent;
+  const rail = blocked ? t.blocked : failed ? t.ansi1 : providerTint(run.provider, t);
   const session = c.delegationSession?.(run.sessionId) ?? null;
   const body = replyBody(run);
   const errorText = active ? "" : detailText(run.error ?? "");

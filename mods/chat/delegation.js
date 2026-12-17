@@ -122,16 +122,36 @@ function answerChoice(choice) {
   };
 }
 
-// The permission dialog a host is blocked on, as a card needs it: the question
-// and the choices its host accepts. Null for any other dialog method.
+// The tool a permission is about, as the card reads it: the command about to run
+// or the change about to land. The host's own detail (its type, plan, …) travels
+// with it; only the two fields a card renders are normalized.
+function permissionTool(tool) {
+  if (!tool || typeof tool !== "object") return null;
+  const detail = tool.detail && typeof tool.detail === "object" ? tool.detail : {};
+  const name = typeof tool.name === "string" && tool.name.trim() ? tool.name : null;
+  const command = typeof detail.command === "string" && detail.command.trim() ? detail.command : null;
+  const diff = typeof detail.diff === "string" && detail.diff.trim() ? detail.diff : null;
+  const diffLines = Array.isArray(detail.diffLines) && detail.diffLines.length ? detail.diffLines : null;
+  if (!name && !command && !diff && !diffLines) return null;
+  return {
+    ...(name ? { name } : {}),
+    detail: { ...detail, ...(command ? { command } : {}), ...(diff ? { diff } : {}), ...(diffLines ? { diffLines } : {}) },
+  };
+}
+
+// The permission dialog a host is blocked on, as a card needs it: the question,
+// the tool it is about (its command or diff), and the choices its host accepts.
+// Null for any other dialog method.
 export function permissionDialog(dialog) {
   if (!dialog || dialog.method !== "permission") return null;
   const choices = (dialog.choices ?? []).map(answerChoice).filter((choice) => choice.id);
   if (!choices.length) return null;
+  const tool = permissionTool(dialog.tool);
   return {
     id: String(dialog.id),
     title: String(dialog.title ?? ""),
     message: typeof dialog.message === "string" ? dialog.message : "",
+    ...(tool ? { tool } : {}),
     choices,
   };
 }

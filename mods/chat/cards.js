@@ -864,6 +864,11 @@ export function delegationReply(r, c) {
       .child(icon("shield", 11)).child(dialog.title || "Approval needed"))
     .when(Boolean(dialog.message), (e) => e.child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(dialog.message)))
     .when(Boolean(dialog.tool?.detail?.command), (e) => e.child(mono(dialog.tool.detail.command, c, t.foreground, 11.5)))
+    .when(Boolean(dialog.tool?.detail?.diffLines?.length || dialog.tool?.detail?.diff), (e) => e.child(
+      div().id(`delegation-approval-diff-${run.id}`).max_h(240).overflow_y_scroll()
+        .child(dialog.tool.detail.diffLines?.length
+          ? diffView(`approval-${run.id}`, dialog.tool.detail.diffLines, c)
+          : textDiff(`approval-${run.id}`, dialog.tool.detail.diff, c))))
     .child(h_flex().gap(6).flex_wrap().children(dialog.choices.map((ch) => approvalButton(run, ch, c)))) : null;
   // Any other question (questions, select, input, editor, confirm) is a form:
   // it opens in Peek instead of fighting the Composer for the keyboard.

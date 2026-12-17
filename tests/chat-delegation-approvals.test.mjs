@@ -65,6 +65,7 @@ test("a blocked permission request marks its Delegation Run card and answers ove
     id: "dlg-1",
     title: "Run this command?",
     message: "rg -n parser src",
+    tool: { name: "Bash", detail: { type: "bash", command: "rg -n parser src" } },
     choices: [
       { id: "allow", kind: "allow", label: "Allow once" },
       { id: "always", kind: "allow_always", label: "Always allow", description: "rg in this folder" },
@@ -402,10 +403,12 @@ const cardsModule = new Function(
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
   String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  () => fakeElement(), () => fakeElement(), () => fakeElement(),
+  () => fakeElement(), () => fakeElement(),
+  (key, lines) => { const el = fakeElement(); el.child(`diffview:${key}:${lines.length}`); return el; },
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; },
-  () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  (key, text) => { const el = fakeElement(); el.child(`textdiff:${key}:${text}`); return el; },
+  () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
   "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
   commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
@@ -456,6 +459,46 @@ test("a blocked Delegation Run card renders inline Allow / Deny that answer the 
     "the clicked choice answers the Delegated Session that owns the host, not one run");
   assert.equal(nodes.some((node) => node._id === "delegation-peek-waiting-run-a"), false,
     "a permission request never needs Peek to answer it");
+});
+
+test("a permission card shows the command it would run and the change it would apply", () => {
+  const base = {
+    id: "run-e", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Go ahead", status: "running",
+    choices: [{ id: "allow", kind: "allow", label: "Allow once" }],
+  };
+  const bash = render({
+    ...base,
+    dialog: {
+      id: "dlg-b", title: "Run this command?", message: "It reads the build folder.",
+      tool: { name: "Bash", detail: { type: "bash", command: "rm -rf build && make" } },
+      choices: base.choices,
+    },
+  });
+  assert.match(allText(bash), /rm -rf build && make/, "the command being approved is in view, not just its title");
+
+  const edit = render({
+    ...base,
+    id: "run-f",
+    dialog: {
+      id: "dlg-e", title: "Apply this edit?", message: "src/main.js",
+      tool: { name: "Edit", detail: { type: "edit", diffLines: [{ kind: "add", new: 1, spans: [{ text: "+x" }] }] } },
+      choices: base.choices,
+    },
+  });
+  const nodes = allNodes(edit);
+  assert.ok(nodes.some((node) => node._id === "delegation-approval-diff-run-f"), "an edit approval carries its diff");
+  assert.match(allText(edit), /diffview:approval-run-f:1/, "the change is drawn with the diff view");
+
+  const textual = render({
+    ...base,
+    id: "run-g",
+    dialog: {
+      id: "dlg-t", title: "Apply this patch?", message: "",
+      tool: { name: "Patch", detail: { diff: "@@ -1 +1 @@\n-a\n+b" } },
+      choices: base.choices,
+    },
+  });
+  assert.match(allText(textual), /textdiff:approval-run-g:/, "a host that sends the diff as text still renders it");
 });
 
 test("a card without a pending dialog shows no approval controls", () => {

@@ -58,6 +58,24 @@ function progressOf(store) {
   return store.state.phase === "compacting" ? "Compacting" : "Working";
 }
 
+// The live answer body may change on every host frame. It reaches the timeline
+// at most once per window: the pulse (`progress`) stays immediate while the
+// Markdown body coalesces.
+const STREAM_THROTTLE_MS = 100;
+
+// The model that answered, named as the chat state names it: a provider/id pair
+// when the host reports both, else the id, else a plain string from a simpler
+// host. Null when the host never said.
+function modelOf(store) {
+  const model = store.state.model;
+  if (typeof model === "string" && model) return model;
+  if (!model || typeof model !== "object") return null;
+  const id = typeof model.id === "string" && model.id ? model.id : null;
+  if (!id) return null;
+  const provider = typeof model.provider === "string" && model.provider ? model.provider : null;
+  return provider ? `${provider}/${id}` : id;
+}
+
 function isProviderOutput(item) {
   return item.kind === "assistant" && item.stopReason !== "error"
     || item.kind === "tool"
@@ -101,6 +119,11 @@ export class DelegatedHost {
     this.dialogKey = null;
     this.sessionFile = undefined;
     this.exited = false;
+    // The streaming answer body is published at a readable rate; one pending
+    // publish per window is enough.
+    this.lastStreamAt = null;
+    this.streamPending = false;
+    this.streamFlush = null;
     // A Peek dialog can send into this very host without the parent Chat
     // dispatching anything. `knownItemIds` notices such a new user turn, and
     // `external` tracks it until its answer lands so the parent card follows it.
@@ -160,6 +183,7 @@ export class DelegatedHost {
       aborted: false,
       error: null,
       lastProgress: null,
+      lastStream: null,
       completionPending: false,
     };
     this.onUpdate?.({ externalTurn: "start", runId, text: this.external.text, progress: progressOf(this.store) }, null);
@@ -357,6 +381,7 @@ export class DelegatedHost {
       if (run.completionPending && run.accepted) this.queueFinish(run);
       if (run.accepted && !run.terminal) this.updateProgress(run);
     }
+    this.#emitStream();
     this.#emitSessionFile();
     this.#emitDialog();
   }
@@ -430,10 +455,10 @@ export class DelegatedHost {
     acceptance.promise.catch(() => {});
     const run = {
       runId, baseIds: null, promptIds: new Set(),
-      text, images, mode,
+      text, images, mode, startedAt: Date.now(),
       accepted: false, started: false, queued: false, sawWorking: false, completionPending: false,
       rejection: null, terminal: false, acceptance,
-      lastError: null, assistantError: null, lastProgress: null, finishQueued: false,
+      lastError: null, assistantError: null, lastProgress: null, lastStream: null, finishQueued: false,
     };
     this.runs.push(run);
     const copies = [];
@@ -519,6 +544,58 @@ export class DelegatedHost {
     this.#emit(run, { progress });
   }
 
+  // The turn whose live answer is being streamed: a Peek turn while one runs,
+  // else the newest accepted turn (a queued follow-up has no turn of its own
+  // yet, so its prompt echo cannot borrow the previous turn's body).
+  #streamTarget() {
+    if (this.external) return this.external;
+    for (let i = this.runs.length - 1; i >= 0; i--) {
+      const run = this.runs[i];
+      if (run.accepted && !run.terminal && !run.queued) return run;
+    }
+    return null;
+  }
+
+  // The streaming assistant body of that turn, never an earlier turn's answer.
+  #streamBody(target) {
+    const assistant = [...this.store.items].reverse().find((item) => item.kind === "assistant"
+      && item.streaming && !target.baseIds?.has(item.id));
+    const text = assistant?.text;
+    return typeof text === "string" && text ? text : null;
+  }
+
+  // Publish the live answer body as its own update, distinct from `progress`:
+  // the card keeps its pulse immediate while the Markdown follows at a readable
+  // rate. An unchanged body is never published twice.
+  #emitStream(force = false) {
+    const target = this.#streamTarget();
+    if (!target) return;
+    const text = this.#streamBody(target);
+    if (text == null || text === target.lastStream) return;
+    const now = Date.now();
+    const wait = this.lastStreamAt == null || force ? 0 : STREAM_THROTTLE_MS - (now - this.lastStreamAt);
+    if (wait > 0) {
+      this.streamPending = true;
+      this.#flushStream(wait);
+      return;
+    }
+    target.lastStream = text;
+    this.lastStreamAt = now;
+    this.streamPending = false;
+    this.onUpdate?.({ streamText: text }, target.runId);
+  }
+
+  #flushStream(wait) {
+    if (this.streamFlush) return;
+    this.streamFlush = this.cx.spawn(async (cx) => {
+      await cx.sleep(wait);
+      this.streamFlush = null;
+      if (this.closed || this.exited || !this.streamPending) return;
+      this.streamPending = false;
+      this.#emitStream(true);
+    });
+  }
+
   queueFinish(run) {
     if (run.finishQueued || run.terminal) return;
     run.finishQueued = true;
@@ -539,8 +616,24 @@ export class DelegatedHost {
   finish(run, status, value) {
     if (run.terminal) return;
     run.terminal = true;
-    if (status === "failed") this.#emit(run, { status, error: value ?? "The delegated agent failed" });
-    else this.#emit(run, { status, result: value });
+    if (status === "failed") {
+      this.#emit(run, { status, error: value ?? "The delegated agent failed" });
+      return;
+    }
+    if (status === "completed") {
+      // What the timeline's footer shows for a finished reply: the model that
+      // answered and the turn's own duration, each only when it is known.
+      const model = modelOf(this.store);
+      const durationMs = Number.isFinite(run.startedAt) ? Math.max(0, Date.now() - run.startedAt) : null;
+      this.#emit(run, {
+        status,
+        result: value,
+        ...(model ? { model } : {}),
+        ...(durationMs == null ? {} : { durationMs }),
+      });
+      return;
+    }
+    this.#emit(run, { status, result: value });
   }
 
   // The host's dialog-answer protocol: an approval decision from this client.
@@ -759,59 +852,7 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     }
   }
 
-  // Follow a host this adapter did not start: a promoted Delegated Session's
-  // own tab owns it, so this only opens an `attachOnly` observation client on
-  // the live terminal. `close()` disconnects; the host keeps running.
-  async function attachHost({ id, terminal, onUpdate }) {
-    if (!validChatId(id)) throw new Error(`invalid delegated chat id: ${id}`);
-    if (!terminal) throw new Error("attachHost needs the live host's terminal");
-    const hostCwd = typeof cwd === "function" ? cwd() : cwd;
-    const ready = deferred();
-    let host;
-    const connection = new Connection({
-      chat: id,
-      cwd: hostCwd,
-      attachOnly: true,
-      onRecord: (rec) => {
-        host?.record(rec);
-        if (rec.t === "snapshot") ready.resolve(rec);
-      },
-      onChange: () => host?.connectionChanged(),
-    });
-    host = new DelegatedHost({ cx, connection, onUpdate });
-    connection.start(cx);
-    let stopWaiting = false;
-    try {
-      await Promise.race([
-        ready.promise,
-        (async () => {
-          const startedAt = Date.now();
-          while (!stopWaiting && Date.now() - startedAt < DELEGATION_START_MS) await cx.sleep(100);
-          if (!stopWaiting) throw new Error("delegated host observe connection timed out");
-        })(),
-      ]);
-    } catch (error) {
-      host.close();
-      throw error;
-    } finally {
-      stopWaiting = true;
-    }
-    const alive = () => host.isAlive()
-      && !terminals().some((t) => t.address === terminal && t.state !== "live");
-    return {
-      address: terminal,
-      observer: true,
-      answer: (payload) => host.answer(payload),
-      stop: () => host.stop(),
-      close: () => host.close(),
-      // The tab's host is not this client's to end: shutdown degrades to a
-      // disconnect so no caller can ever kill a promoted tab's host.
-      shutdown: () => host.close(),
-      isAlive: alive,
-    };
-  }
-
-  return { installedProviders: listProviders, now: () => Date.now(), startHost, attachHost };
+  return { installedProviders: listProviders, now: () => Date.now(), startHost };
 }
 
 /** Where the person's settings live (README "Configuration"); install never writes it. */

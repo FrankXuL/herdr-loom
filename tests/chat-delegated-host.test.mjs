@@ -486,7 +486,11 @@ test("a pending send settles on provider output while the run remains active", a
     { id: "assistant-1", kind: "assistant", text: "Finished", streaming: false },
   ]);
   await until(() => updates.some((update) => update.status === "completed"), "the separate turn completion update");
-  assert.deepEqual(updates.at(-1), { status: "completed", result: "Finished" });
+  assert.deepEqual(
+    { status: updates.at(-1).status, result: updates.at(-1).result },
+    { status: "completed", result: "Finished" },
+  );
+  assert.ok(Number.isFinite(updates.at(-1).durationMs), "a finished turn also reports its duration");
   host.close();
 });
 
@@ -789,7 +793,11 @@ test("a rejected abort can be retried without losing the delegated run", async (
   ]);
   const outcome = await settleWithin(sending, "the run after an abort refusal");
   assert.equal(outcome.state, "fulfilled");
-  assert.deepEqual(updates.at(-1), { status: "completed", result: "Completed after the refused abort" });
+  assert.deepEqual(
+    { status: updates.at(-1).status, result: updates.at(-1).result },
+    { status: "completed", result: "Completed after the refused abort" },
+  );
+  assert.ok(Number.isFinite(updates.at(-1).durationMs), "the finished turn reports its duration too");
 
   const secondStop = host.stop();
   await until(() => request(runtime.link, "abort", 1), "the retry abort request");
@@ -1250,4 +1258,78 @@ test("a stopped connection before the first welcome does not mark a fresh host e
   host.connectionChanged();
   assert.equal(host.isAlive(), false, "after a welcome, a stopped connection is a real exit");
   assert.deepEqual(updates, [[null, { hostExited: true }]]);
+});
+
+// A host driven directly: a connection that only answers requests, so the test
+// controls every frame the host records.
+function directHost(runtime, updates) {
+  const connection = {
+    status: "connected", connects: 1, error: null,
+    req: async (op) => (op === "send" ? { disposition: "started" } : {}),
+    close() {},
+  };
+  return new runtime.DelegatedHost({
+    cx: fakeCx(runtime.clock),
+    connection,
+    onUpdate: (update, runId) => updates.push([runId, update]),
+  });
+}
+
+test("the live streaming answer travels as a throttled streamText update, separate from progress", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const updates = [];
+  const host = directHost(runtime, updates);
+  await host.send({ runId: "run-stream", text: "Stream the answer" });
+  const streams = () => updates.filter(([, update]) => Object.hasOwn(update, "streamText"));
+
+  host.record({ t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+    { id: "user-stream", kind: "user", text: "Stream the answer", source: "composer", ts: 1 },
+    { id: "a-stream", kind: "assistant", text: "Hel", streaming: true, ts: 2 },
+  ] });
+  assert.deepEqual(streams().map(([runId, update]) => [runId, update.streamText]), [["run-stream", "Hel"]],
+    "the first streaming frame is published at once for the run it belongs to");
+  assert.equal(updates.some(([, update]) => Object.hasOwn(update, "streamText") && Object.hasOwn(update, "progress")), false,
+    "the streaming body and the activity pulse are separate updates");
+
+  host.record({ t: "patch", seq: 2, state: { phase: "working" }, upsert: [
+    { id: "tool-stream", kind: "tool", title: "Read src/main.js", status: "running", ts: 3 },
+    { id: "a-stream", kind: "assistant", text: "Hello", streaming: true, ts: 4 },
+  ] });
+  assert.deepEqual(streams().map(([, update]) => update.streamText), ["Hel"],
+    "a frame inside the throttle window is not published synchronously");
+  assert.equal(updates.some(([, update]) => update.progress === "Read src/main.js"), true,
+    "tool activity still reaches the pulse without waiting for the throttled body");
+
+  await until(() => streams().some(([, update]) => update.streamText === "Hello"), "the throttled streaming frame");
+  assert.deepEqual(streams().map(([, update]) => update.streamText), ["Hel", "Hello"],
+    "the frame is coalesced into one publish, never a queue of them");
+
+  host.record({ t: "patch", seq: 3, state: { phase: "working" }, upsert: [
+    { id: "a-stream", kind: "assistant", text: "Hello", streaming: true, ts: 5 },
+  ] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(streams().length, 2, "an unchanged body is never re-published");
+  host.close();
+});
+
+test("a finished turn reports the model that answered and how long its turn took", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const updates = [];
+  const host = directHost(runtime, updates);
+  await host.send({ runId: "run-finish", text: "Answer me" });
+
+  host.record({ t: "patch", seq: 1, state: { phase: "working", model: { provider: "codex", id: "gpt-5-codex", name: "GPT-5 Codex" } }, upsert: [
+    { id: "a-finish", kind: "assistant", text: "The answer", streaming: true, ts: 2 },
+  ] });
+  host.record({ t: "patch", seq: 2, state: { phase: "idle" }, upsert: [
+    { id: "a-finish", kind: "assistant", text: "The answer", streaming: false, ts: 3 },
+  ] });
+  await until(() => updates.some(([, update]) => update.status === "completed"), "the finished turn");
+
+  const done = updates.find(([, update]) => update.status === "completed")[1];
+  assert.equal(done.result, "The answer");
+  assert.equal(done.model, "codex/gpt-5-codex", "the model that answered travels with the finished turn");
+  assert.ok(Number.isFinite(done.durationMs) && done.durationMs >= 0,
+    "the turn reports its duration from the moment it was sent");
+  host.close();
 });

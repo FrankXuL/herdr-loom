@@ -180,14 +180,17 @@ function abortError(message) {
 // restores them when a scope opens. Restored sessions start cold (`host: null`)
 // and lazily relaunch their host from the saved native session file on demand.
 export class DelegationController {
-  constructor({ installedProviders, startHost, attachHost = null, now = Date.now, onChange = () => {}, openTab = null, persist = null }) {
+  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null, persist = null, latestAnchor = null }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
-    this.attachHost = attachHost;
     this.now = now;
     this.onChange = onChange;
     this.openTab = openTab;
     this.persist = persist;
+    // Where the Primary Chat's newest top-level item sits right now: a Peek turn
+    // appended to the timeline anchors there. Optional so a controller without a
+    // view keeps restoring its session-level anchor.
+    this.latestAnchor = latestAnchor;
     this.runs = [];
     this.runById = new Map();
     this.sessions = new Map();
@@ -425,51 +428,13 @@ export class DelegationController {
     return { ok: true, chat: session.id, terminal, provider: session.provider, label: session.label };
   }
 
-  // A promoted session lives in its own Chat tab, whose view owns the host. A
-  // parent Chat can still follow that conversation: `attachHost` opens a
-  // read-only client onto the already live host (`attachOnly`), so the tab's
-  // later turns keep updating this Chat's single card. The tab's host is never
-  // this Chat's to end: closing or switching scope only disconnects the client.
-  async attachPromoted(id, terminal) {
-    const session = this.sessions.get(id);
-    if (!session || session.status !== "open" || !session.promoted) return false;
-    if (!this.attachHost || !terminal || this.closed) return false;
-    if (session.starting || session.attaching || this.#aliveHost(session)) return false;
-    const attaching = (async () => {
-      const host = await this.attachHost({
-        id: session.id,
-        terminal,
-        provider: session.provider,
-        onUpdate: (update, runId) => this.#applyUpdate(session, update, runId),
-      });
-      if (this.closed || session.retired || this.sessions.get(id) !== session
-        || session.status !== "open" || !session.promoted || session.host) {
-        try { host?.close?.(); } catch {}
-        return false;
-      }
-      session.host = host;
-      session.observer = true;
-      this.onChange(this.runs);
-      return true;
-    })();
-    session.attaching = attaching;
-    try {
-      return await attaching;
-    } finally {
-      if (session.attaching === attaching) session.attaching = null;
-    }
-  }
-
-  // The parent Chat lets go of a promoted session's host client: a disconnect,
-  // never a shutdown. The tab (or the paneless host it left running) is not the
-  // parent's to end. `observers` limits this to clients this Chat attached for
-  // a tab it does not own (a Chat close keeps its own promotion client as it
-  // always did).
-  #disconnectPromoted(session, { observers = false } = {}) {
+  // A promoted session lives in its own Chat tab, which owns its host: promotion
+  // detaches it from this Chat completely. When the parent lets go (a scope
+  // switch or its own close) it only disconnects the client it started; the
+  // tab's host is never the parent's to end and no turn of it is mirrored back.
+  #releasePromoted(session) {
     if (!session?.promoted) return;
-    if (observers && !session.observer) return;
     const host = session.host;
-    session.observer = false;
     session.host = null;
     session.dialog = null;
     session.waiting = null;
@@ -548,11 +513,16 @@ export class DelegationController {
 
     const ts = this.now();
     const id = `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    // Enter on a running Delegated Session steers it: the prompt just sent
+    // becomes the turn being worked on, and the turns it superseded stay as
+    // lightweight Stopped entries with no answer of their own.
+    if (mode === "auto") this.#settleSuperseded(session);
     const run = {
       id, ts, sessionId: session.id, provider: session.provider, label: session.label,
-      text, images, mode, status: "starting", progress: null, result: null, error: null,
+      text, images, imageCount: images.length, mode, status: "starting", progress: null, result: null, error: null,
       anchorItemId: typeof anchorItemId === "string" && anchorItemId ? anchorItemId : null,
       terminal: null, dialog: null, waiting: null, sessionClosed: false,
+      external: false, steered: false, streamText: null, model: null, durationMs: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -619,6 +589,34 @@ export class DelegationController {
     if (controllers.get(session.id) === this) controllers.delete(session.id);
   }
 
+  // Enter while a Delegated Session works steers it: every turn still in flight
+  // is superseded by the prompt just sent. Its partial streamed text and answer
+  // are dropped so the stop reads like any other Stop, and `steered` tells the
+  // timeline to label it instead of hinting at a reply that never came.
+  #settleSuperseded(session) {
+    for (const id of session.runIds) {
+      const run = this.runById.get(id);
+      if (!run || TERMINAL.has(run.status)) continue;
+      // A turn waiting on the person is not superseded: its approval must stay
+      // answerable, and the host decides what to do with the new prompt.
+      if (run.dialog || run.waiting) continue;
+      // A queued Alt+Enter follow-up is its own turn: steering supersedes only
+      // the turn actually working (or an Enter prompt still on its way to it).
+      if (run.status === "starting" && run.mode !== "auto") continue;
+      run.steered = true;
+      this.#markStopped(run);
+    }
+  }
+
+  // A stopped turn keeps no half-streamed text and no answer: an abort looks the
+  // same in memory, in the sidecar and after a restart.
+  #markStopped(run) {
+    run.status = "stopped";
+    run.streamText = null;
+    run.result = null;
+    this.#clearDialogs(run);
+  }
+
   #latestRun(session) {
     for (let i = session.runIds.length - 1; i >= 0; i--) {
       const run = this.runById.get(session.runIds[i]);
@@ -654,15 +652,15 @@ export class DelegationController {
     const id = typeof update.runId === "string" && update.runId ? update.runId : `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
     const existing = this.runById.get(id);
     if (existing) return existing;
-    const first = session.runIds.length ? this.runById.get(session.runIds[0]) : null;
     const run = {
       id, ts: this.now(), sessionId: session.id, provider: session.provider, label: session.label,
-      text: String(update.text ?? ""), images: [], mode: "auto", status: "running",
+      text: String(update.text ?? ""), images: [], imageCount: 0, mode: "auto", status: "running",
       progress: update.progress ?? null, result: null, error: null,
-      // The card stays where the session's first run was dispatched.
-      anchorItemId: first?.anchorItemId ?? null,
+      // The turn lands where the person is reading now (see #externalAnchor).
+      anchorItemId: this.#externalAnchor(session),
       terminal: session.host?.address ?? null, dialog: null, waiting: null, sessionClosed: false,
-      stopRequested: false, stopPromise: null, external: true,
+      external: true, steered: false, streamText: null, model: null, durationMs: null,
+      stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
     this.runById.set(id, run);
@@ -670,6 +668,17 @@ export class DelegationController {
     this.onChange(this.runs);
     this.#persist();
     return run;
+  }
+
+  // A turn the person starts in the Peek dialog lands where they are reading
+  // now, not at the session's first card: the parent Chat supplies its newest
+  // top-level anchor. A view that cannot say (or an older controller) keeps the
+  // first run's anchor, which is where a session-level card was anchored before.
+  #externalAnchor(session) {
+    const latest = typeof this.latestAnchor === "function" ? this.latestAnchor() : null;
+    if (typeof latest === "string" && latest) return latest;
+    const first = session.runIds.length ? this.runById.get(session.runIds[0]) : null;
+    return first?.anchorItemId ?? null;
   }
 
   #setSessionFile(session, sessionFile) {
@@ -681,8 +690,11 @@ export class DelegationController {
 
   #setStatus(run, status) {
     if (TERMINAL.has(run.status) || run.status === status) return;
-    run.status = status;
-    if (TERMINAL.has(status)) this.#clearDialogs(run);
+    if (status === "stopped") this.#markStopped(run);
+    else {
+      run.status = status;
+      if (TERMINAL.has(status)) this.#clearDialogs(run);
+    }
     this.onChange(this.runs);
     this.#persist();
   }
@@ -749,6 +761,16 @@ export class DelegationController {
       run.progress = update.progress;
       changed = true;
     }
+    // The live streaming answer body, separate from the single-line progress
+    // pulse. It changes on every host frame, so it is never written to the
+    // sidecar: a restart reads the settled reply instead.
+    if (Object.hasOwn(update, "streamText")) {
+      const text = typeof update.streamText === "string" ? update.streamText : null;
+      if (run.streamText !== text) {
+        run.streamText = text;
+        changed = true;
+      }
+    }
     if (Object.hasOwn(update, "result")) {
       run.result = update.result;
       changed = true;
@@ -759,10 +781,31 @@ export class DelegationController {
       changed = true;
       durable = true;
     }
+    // What a finished turn reports about itself: the model that answered and how
+    // long its turn took. Both stay optional (older hosts never send them).
+    if (Object.hasOwn(update, "model")) {
+      const model = typeof update.model === "string" && update.model ? update.model : null;
+      if (run.model !== model) {
+        run.model = model;
+        changed = true;
+        durable = true;
+      }
+    }
+    if (Object.hasOwn(update, "durationMs")) {
+      const durationMs = Number.isFinite(update.durationMs) && update.durationMs >= 0 ? update.durationMs : null;
+      if (run.durationMs !== durationMs) {
+        run.durationMs = durationMs;
+        changed = true;
+        durable = true;
+      }
+    }
     const status = STATUSES.has(update.status) ? update.status : Object.hasOwn(update, "error") ? "failed" : null;
     if (status && run.status !== status) {
-      run.status = status;
-      if (TERMINAL.has(status)) this.#clearDialogs(run);
+      if (status === "stopped") this.#markStopped(run);
+      else {
+        run.status = status;
+        if (TERMINAL.has(status)) this.#clearDialogs(run);
+      }
       changed = true;
       durable = true;
     }
@@ -822,6 +865,17 @@ export class DelegationController {
       this.onChange(this.runs);
       this.#persist();
     }
+    return true;
+  }
+
+  // The card's Reopen on its own: a Closed Delegated Session becomes a cold,
+  // open one again — back in `@`, its Runs no longer reading as closed — without
+  // launching a host and without opening Peek. A closed session that saved no
+  // native conversation has nothing to restore, so it stays a snapshot.
+  reopenSession(id) {
+    const session = this.sessions.get(id);
+    if (!session || session.status !== "closed" || !session.sessionFile) return false;
+    this.#reopen(session);
     return true;
   }
 
@@ -963,9 +1017,9 @@ export class DelegationController {
     const leaving = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     await Promise.all(leaving.map((session) => this.#suspendSession(session)));
     // A promoted session's host belongs to its own tab: it is dropped from this
-    // scope's bookkeeping, never shut down here. Only the observation client
-    // this Chat attached is disconnected.
-    for (const session of this.sessionOrder) this.#disconnectPromoted(session);
+    // scope's bookkeeping, never shut down here. Only the client this Chat
+    // started is disconnected.
+    for (const session of this.sessionOrder) this.#releasePromoted(session);
     for (const session of this.sessionOrder) this.#release(session);
     this.runs = [];
     this.runById = new Map();
@@ -1028,6 +1082,14 @@ export class DelegationController {
         ...saved,
         images: [],
         mode: "auto",
+        // The live streaming body is never written to the sidecar: a restored
+        // turn reads its settled reply instead.
+        streamText: null,
+        steered: saved.steered === true,
+        imageCount: Number.isInteger(saved.imageCount) ? saved.imageCount : 0,
+        external: saved.external === true,
+        model: typeof saved.model === "string" ? saved.model : null,
+        durationMs: Number.isFinite(saved.durationMs) ? saved.durationMs : null,
         progress: null,
         terminal: null,
         dialog: null,
@@ -1057,9 +1119,16 @@ export class DelegationController {
         id, provider, ordinal, label, sessionFile: sessionFile ?? null, status, promoted: promoted === true,
         ...(autonomous === true ? { autonomous: true } : {}),
       })),
-      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed }) => ({
+      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs }) => ({
         id, sessionId, provider, label, ts, anchorItemId: anchorItemId ?? null, text,
         status, result: result ?? null, error: error ?? null, sessionClosed: sessionClosed === true,
+        // Optional additive fields: written only when they carry something, so a
+        // manifest of plain completed turns keeps the shape it always had.
+        ...(steered === true ? { steered: true } : {}),
+        ...(imageCount > 0 ? { imageCount } : {}),
+        ...(external === true ? { external: true } : {}),
+        ...(typeof model === "string" && model ? { model } : {}),
+        ...(Number.isFinite(durationMs) ? { durationMs } : {}),
       })),
     };
   }
@@ -1077,9 +1146,9 @@ export class DelegationController {
     if (this.closed) return this.closePromise ?? Promise.resolve();
     this.closed = true;
     for (const session of this.sessionOrder) this.#release(session);
-    // Promoted sessions stay warm in their own tabs; this Chat only drops the
-    // observation clients it attached (a disconnect, never a shutdown).
-    for (const session of this.sessionOrder) this.#disconnectPromoted(session, { observers: true });
+    // Promoted sessions stay warm in their own tabs: this Chat only disconnects
+    // the clients it started (a disconnect, never a shutdown).
+    for (const session of this.sessionOrder) this.#releasePromoted(session);
     const sessions = this.sessionOrder.filter((session) => session.status === "open" && !session.promoted);
     this.closePromise = Promise.all(sessions.map((session) => this.#suspendSession(session)))
       .then(() => {

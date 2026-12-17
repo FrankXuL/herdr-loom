@@ -762,7 +762,7 @@ function sessionLifecycle(run, session, c, latest) {
     return h_flex().gap(6).items_center()
       .child(tag("Closed", t.dim, t))
       .when(Boolean(session.reopenable), (e) => e.child(btn(`delegation-reopen-${run.id}`, "Reopen", t.accent,
-        "Reopen this Delegated Session on its saved conversation", (cx) => c.peekDelegation?.(run.sessionId, cx))));
+        "Reopen this Delegated Session on its saved conversation", (cx) => c.reopenDelegation?.(run.sessionId, cx))));
   }
   const peekable = Boolean(run.sessionId) && !run.sessionClosed;
   const stop = active ? btn(`delegation-stop-${run.id}`, "Stop", t.ansi1, "Stop this Delegation Run", (cx) => c.stopDelegation?.(run.id, cx)) : null;

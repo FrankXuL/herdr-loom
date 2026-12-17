@@ -85,6 +85,43 @@ test("find omits nested matches with no visible row and ignores outputLines with
   assert.ok(matches.every(({ rowId, rowIndex }) => rowId && rowIndex >= 0));
 });
 
+test("find searches every Delegation Run's prompt, reply and error at its own turn", () => {
+  const items = [
+    { id: "u-1", kind: "user", text: "Start", ts: 10 },
+    { id: "a-1", kind: "assistant", text: "Summary", ts: 40 },
+  ];
+  const runs = [
+    { id: "run-a", sessionId: "s-1", ts: 20, provider: "codex", label: "codex #1", status: "completed", text: "Review the needle parser", result: "The needle parser looks fine" },
+    { id: "run-b", sessionId: "s-1", ts: 30, provider: "codex", label: "codex #1", status: "failed", text: "Second pass", result: null, error: "needle parser crashed" },
+  ];
+  const rows = buildRows(items, { phase: "idle", dialog: null }, runs);
+  const matches = findMatches("needle", items, rows, runs);
+
+  assert.deepEqual(itemHits(matches), [
+    ["run-a", "prompt", 11],
+    ["run-a", "reply", 4],
+    ["run-b", "error", 0],
+  ]);
+  assert.deepEqual(matches.map(({ rowId, rowIndex }) => [rowId, rowIndex]), [
+    ["run-a", 1],
+    ["reply-run-a", 2],
+    ["reply-run-b", 4],
+  ], "a hit lands on the prompt bubble or the reply block it was drawn in");
+  assert.ok(matches.every(({ expandKeys }) => Array.isArray(expandKeys) && !expandKeys.length),
+    "a Delegation Run's turns are already whole rows");
+});
+
+test("find leaves a Delegation Run's activity pulse and unfinalized text unsearched", () => {
+  const runs = [
+    { id: "run-live", sessionId: "s-1", ts: 20, provider: "codex", label: "codex #1", status: "running", text: "", progress: "Running needle search", result: null, error: null },
+  ];
+  const items = [{ id: "u-1", kind: "user", text: "Start", ts: 10 }];
+  const rows = buildRows(items, { phase: "working", dialog: null }, runs);
+
+  assert.deepEqual(findMatches("needle", items, rows, runs), [],
+    "a live pulse is activity, not a turn's prompt or reply");
+});
+
 test("tool matches use the renderer's full-output priority and ignore outputLines without output", () => {
   const items = [
     { id: "u-1", kind: "user", text: "Review logs" },
@@ -94,7 +131,7 @@ test("tool matches use the renderer's full-output priority and ignore outputLine
   const rows = rowsFor(items);
   const full = new Map([["tool-full", "Complete needle output"]]);
 
-  const matches = findMatches("needle", items, rows, full);
+  const matches = findMatches("needle", items, rows, [], full);
   assert.deepEqual(itemHits(matches), [["tool-full", "output", 9]]);
   assert.deepEqual(matches[0].expandKeys, ["g-tool-lines", "tool-full"]);
   assert.deepEqual(findMatches("hidden", items, rows), []);

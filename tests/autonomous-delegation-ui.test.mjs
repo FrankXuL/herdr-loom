@@ -264,7 +264,7 @@ test("edit-and-resend and failed-send restore fold the envelope out of the Compo
   // editResend contains a regex literal the brace scanner would misread; slice
   // it by its neighbouring method signature instead.
   const editStart = mainSource.indexOf("  editResend(it, cx) {");
-  const editEnd = mainSource.indexOf("\n  enlarge(", editStart);
+  const editEnd = mainSource.indexOf("\n  editResendRun(", editStart);
   assert.ok(editStart >= 0 && editEnd > editStart);
   const editSource = mainSource.slice(editStart, editEnd);
   const editResend = new Function("stripClientEnvelopes", "parseQuotedMessage", "QUOTE_HEADER", "typedText",

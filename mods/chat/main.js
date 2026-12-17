@@ -38,6 +38,7 @@ import { Connection, NotTaken, delegationAdapter, readConfig, readRegistry, regi
 import { DelegationController, QUOTE_HEADER, composeOutgoingMessage, markDelegationPromoted, parseQuotedMessage, quoteChipFromReply, quoteChipFromDelegationRun } from "./delegation.js";
 import { DelegationSidecar } from "./sidecar.js";
 import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, foldClientEnvelopes, stripClientEnvelopes } from "./autonomous-delegation.js";
+import { stripGroupContext } from "./group-context.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -194,6 +195,87 @@ function findRowTop(rows, id, timeline) {
   return top;
 }
 
+// A Delegation Run's prompt as the person wrote it: the Chat's own directive
+// envelopes (autonomous delegation guidance, Group Chat context) are plumbing,
+// never part of the turn a card, a search hit or Edit and resend sees.
+function readableRunText(text) {
+  return stripGroupContext(stripClientEnvelopes(text));
+}
+
+// What a Delegation Run can ask the person to look at, in the order the jump
+// pill prefers it: a pending approval or question, a failure, a finished reply.
+const JUMP_ORDER = { blocked: 0, error: 1, done: 2 };
+
+function jumpKind(run) {
+  if (!run) return null;
+  if (run.dialog || run.waiting) return "blocked";
+  if (run.status === "failed" || run.error) return "error";
+  if (run.status === "completed") return "done";
+  return null;
+}
+
+// The pill above the Composer: the highest-priority turn that asked for
+// attention while the person was reading further up. `state.seen` is the kind
+// this view last drew for a run (a turn is announced once); `state.arrived`
+// holds the turns still waiting off screen. Nothing here moves the timeline —
+// only the pill's click does — so reading up is never hijacked. `visible(rowId)`
+// answers whether that row is inside the viewport now.
+function jumpNotice(runs, state, { sticky, visible }) {
+  const { seen, arrived } = state;
+  const live = new Set();
+  for (const run of runs ?? []) {
+    live.add(run.id);
+    const kind = jumpKind(run);
+    if (kind === (seen.get(run.id) ?? null)) continue;
+    if (kind) seen.set(run.id, kind);
+    else seen.delete(run.id);
+    if (!kind) arrived.delete(run.id);
+    else if (!sticky && !visible(`reply-${run.id}`)) arrived.add(run.id);
+  }
+  for (const id of [...seen.keys()]) {
+    if (live.has(id)) continue;
+    seen.delete(id);
+    arrived.delete(id);
+  }
+  if (sticky) {
+    arrived.clear();
+    return null;
+  }
+  let best = null;
+  for (const run of runs ?? []) {
+    if (!arrived.has(run.id)) continue;
+    const kind = jumpKind(run);
+    if (!kind || visible(`reply-${run.id}`)) {
+      arrived.delete(run.id);
+      continue;
+    }
+    if (!best || JUMP_ORDER[kind] < JUMP_ORDER[best.kind]) {
+      best = { runId: run.id, rowId: `reply-${run.id}`, kind, label: run.label ?? run.provider ?? "" };
+    }
+  }
+  return best ? { ...best, count: arrived.size } : null;
+}
+
+// What the jump pill says: the member waiting, or how many turns are.
+function jumpLabel(jump) {
+  const what = jump.kind === "blocked" ? "needs you" : jump.kind === "error" ? "failed" : "finished";
+  return jump.count > 1 ? `${jump.count} turns waiting off screen · Jump` : `${jump.label} ${what} · Jump`;
+}
+
+// One Delegation Run as the debug dump and the E2E see it: its own state, the
+// streaming and metadata fields its turn renders, and whether it is its
+// Delegated Session's newest turn.
+function delegationRunDump(run, session = null, latest = false) {
+  const { id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed } = run;
+  return {
+    id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed,
+    latest: Boolean(latest),
+    steered: Boolean(run.steered), external: Boolean(run.external),
+    streamText: run.streamText ?? null, model: run.model ?? null, durationMs: run.durationMs ?? null, imageCount: run.imageCount ?? 0,
+    session,
+  };
+}
+
 // A chat in a tab of `space`, or the tab already showing it. `subagent` is the chat's host terminal: it stays
 // paneless under its parent, so closing that tab (which ends its panes' terminals) leaves the host running.
 async function openChatTab({ chat, subagent, provider, cwd, name, space }) {
@@ -243,6 +325,9 @@ export default class HerdrChat extends View {
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
     this.expanded = new Set();
     this.chatFind = { open: false, input: null, matches: [], at: -1, pending: null };
+    this.jump = null; // {rowId, runId, kind, label, count}: the pill above the Composer
+    this.jumpState = { seen: new Map(), arrived: new Set() }; // per run: its attention kind, whether it waits off screen
+    this.jumpFlash = null; // {rowId, at}: the turn a jump just landed on
     this.full = new Map();
     this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.focusInput());
     this.picker = null;
@@ -327,6 +412,8 @@ export default class HerdrChat extends View {
           parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
         }),
         persist: this.delegationPersist,
+        // A turn continued in Peek lands where the person is reading now.
+        latestAnchor: () => this.latestPrimaryItemId(),
         openTab: (target) => this.openDelegationTab(target),
         onChange: () => { this.autonomous?.syncRuns(this.delegation?.runs); this.syncAgentScrolls(); this.debug.mark(); cx.notify(); },
       });
@@ -1069,9 +1156,6 @@ export default class HerdrChat extends View {
           } catch (e) {
             this.log(`delegations scope: ${message(e)}`);
           }
-          // Promoted sessions may still run in their own tabs: follow them so
-          // this Chat's cards stay live after the reload.
-          await this.attachPromotedTabs();
           // Runs retired with the leaving scope can never reach a terminal
           // transition: release their concurrent slots now.
           this.autonomous?.reapRuns(this.delegation.runs);
@@ -2274,6 +2358,22 @@ export default class HerdrChat extends View {
     });
   }
 
+  // The newest turn's Reopen on a Closed Delegated Session: cold open again, back
+  // in `@`, on its saved conversation. Nothing is launched and Peek does not
+  // open — the next Delegation Run wakes the host.
+  reopenDelegation(sessionId, cx) {
+    if (!sessionId) return;
+    try {
+      if (!this.delegation?.reopenSession(sessionId)) {
+        this.flash("That Delegated Session has no saved conversation to reopen", cx);
+      }
+    } catch (e) {
+      this.flash(`Reopen Delegated Session: ${message(e)}`, cx);
+    }
+    this.debug.mark();
+    cx.notify();
+  }
+
   // Inline Allow / Deny on a blocked Delegation Run card: the choice travels
   // over the delegated host's own dialog-answer protocol.
   answerDelegation(sessionId, choice, cx) {
@@ -2320,8 +2420,6 @@ export default class HerdrChat extends View {
             run("tab.select", { id: open.tab });
             run("pane.focus", { pane: open.pane });
             this.lastPeek = { chat: sessionId, terminal: open.props.subagent };
-            // Observe in the background so a slow/busy host never blocks focusing the tab.
-            void this.attachPromotedSession(sessionId, open.props.subagent);
             return;
           }
           // Its tab was closed, but the paneless host may still run: attach a
@@ -2336,7 +2434,6 @@ export default class HerdrChat extends View {
               label: state.label,
             });
             this.lastPeek = { chat: sessionId, terminal: host.address };
-            void this.attachPromotedSession(sessionId, host.address);
             return;
           }
           // Both the tab and its host are gone: relaunch the saved conversation.
@@ -2375,29 +2472,6 @@ export default class HerdrChat extends View {
       this.debug.mark();
       cx.notify();
     });
-  }
-
-  // A promoted Delegated Session's tab keeps its host: attach an observation
-  // client so this Chat's single card follows the tab's later turns. Attaching
-  // twice, or to a session that already has a host, is a no-op.
-  async attachPromotedSession(sessionId, terminal) {
-    if (!this.delegation || !terminal) return;
-    try {
-      await this.delegation.attachPromoted(sessionId, terminal);
-    } catch (e) {
-      this.log(`attach promoted ${sessionId}: ${message(e)}`);
-    }
-  }
-
-  // After the primary scope is restored (a Chat reload or a /resume), a promoted
-  // Delegated Session may still run in its own tab: attach its observers so its
-  // later turns keep updating this Chat's card.
-  async attachPromotedTabs() {
-    for (const session of this.delegation?.sessionOrder ?? []) {
-      if (session.status !== "open" || !session.promoted) continue;
-      const host = registeredHost(await readRegistry(session.id));
-      if (host) await this.attachPromotedSession(session.id, host.address);
-    }
   }
 
   delegationOpenError(reason) {
@@ -2471,6 +2545,37 @@ export default class HerdrChat extends View {
     const parsed = typed.includes(QUOTE_HEADER) ? parseQuotedMessage(typed) : null;
     this.composer.set(parsed?.quotes.length ? parsed.instruction : typed);
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  // Edit and resend a past @member bubble: the pure instruction and its Quote
+  // Chips go back to the Composer. The `@` target pill is restored only while
+  // the Delegated Session can still take it; otherwise the `@` the person would
+  // type opens the member menu, so this prompt never falls through to the
+  // Primary Agent and never wakes a session they closed.
+  editResendRun(run, cx) {
+    if (!run) return;
+    const prompt = readableRunText(run.text);
+    const parsed = prompt.includes(QUOTE_HEADER) ? parseQuotedMessage(prompt) : null;
+    const instruction = parsed?.quotes.length ? parsed.instruction : prompt;
+    const session = run.sessionId ? this.delegation?.sessionState(run.sessionId) : null;
+    const target = session?.status === "open" && !session.promoted && session.resumable
+      ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
+      : null;
+    for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
+    if (target) this.composer.set(instruction, target);
+    else {
+      // The `@` the person would type, caret right after it: the Composer's own
+      // member menu opens, and picking one replaces that `@` with the pill. The
+      // prompt therefore has no route to the Primary Agent by accident.
+      this.composer.set(`@${instruction}`);
+      this.composer.cursor = 1;
+      this.composer.ta?.set_selected_range?.({ start: 1, end: 1 });
+      this.updateMenu(cx);
+      this.flash(`${run.label ?? run.provider ?? "That Delegated Session"} can't take this prompt · @ the member to resend`, cx);
+    }
     this.composer.focus();
     this.debug.mark();
     cx.notify();
@@ -2729,9 +2834,22 @@ export default class HerdrChat extends View {
     return notices.length ? [...items, ...notices] : items;
   }
 
+  // The Primary Agent's newest top-level turn: what a Delegation Run dispatched
+  // here is put behind, and where a turn continued in Peek lands.
+  latestPrimaryItemId() {
+    const items = this.store?.items ?? [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (!it.parent && it.kind !== "notice") return it.id;
+    }
+    return null;
+  }
+
+  // The Delegation Runs as the timeline, the find bar and Edit and resend read
+  // them: their prompts with the Chat's own directive envelopes stripped.
   timelineRuns() {
     return (this.delegation?.runs ?? []).map((run) => {
-      const text = foldClientEnvelopes(run.text);
+      const text = readableRunText(run.text);
       return text === run.text ? run : { ...run, text };
     });
   }
@@ -2810,7 +2928,9 @@ export default class HerdrChat extends View {
     const f = this.chatFind;
     if (!f.open || !f.input) return;
     const previous = f.matches[f.at] ?? null;
-    const matches = findMatches(f.input.value(), this.timelineItems(), rows, this.full);
+    // Every Primary Agent item and every Delegation Run's prompt, reply and
+    // error: a multi-agent timeline is searchable as one conversation.
+    const matches = findMatches(f.input.value(), this.timelineItems(), rows, this.timelineRuns(), this.full);
     let at = -1;
     if (reset) at = matches.length ? 0 : -1;
     else if (previous) at = matches.findIndex((match) => match.itemId === previous.itemId && match.field === previous.field && match.offset === previous.offset);
@@ -2832,7 +2952,10 @@ export default class HerdrChat extends View {
         this.groupAnims.delete(key);
       } else this.expanded.add(key);
     }
-    this.chatFind.pending = match.itemId;
+    // A hit that is already a whole row scrolls to that row: a Delegation Run's
+    // prompt and reply are two rows, so a reply never lands on its prompt.
+    const direct = !(match.expandKeys ?? []).length && rows.some((row) => row.id === match.rowId);
+    this.chatFind.pending = direct ? match.rowId : match.itemId;
   }
 
   stepChatFind(direction, cx) {
@@ -2856,6 +2979,48 @@ export default class HerdrChat extends View {
     if (top == null) return;
     this.timeline.sticky = false;
     this.timeline.top = Math.max(0, top - 48);
+  }
+
+  // What the pill above the Composer says now: the turn that asked for attention
+  // while the person read further up (jumpNotice). It only ever appears; the
+  // timeline moves when its click does.
+  updateJump() {
+    this.jump = jumpNotice(this.delegation?.runs ?? [], this.jumpState, {
+      sticky: this.timeline.sticky,
+      visible: (rowId) => this.rowVisible(rowId),
+    });
+    return this.jump;
+  }
+
+  // Whether a drawn row sits inside the timeline's viewport at this layout.
+  rowVisible(rowId) {
+    const laid = this.timeline.laid;
+    if (!laid || !rowId) return false;
+    const at = laid.items.findIndex((row) => row.id === rowId);
+    if (at < 0) return false;
+    const top = laid.offs[at];
+    return top + this.timeline.h(laid.items[at]) > this.timeline.top && top < this.timeline.top + this.timeline.viewH;
+  }
+
+  // The jump pill's click: the turn it names, the same scroll a find hit gets,
+  // and a short highlight so the eye lands on it.
+  jumpToTurn(rowId, cx) {
+    const rows = this.rows ?? this.chatRows();
+    const top = rowId ? findRowTop(rows, rowId, this.timeline) : null;
+    this.jump = null;
+    this.jumpFlash = rowId ? { rowId, at: Date.now() } : null;
+    if (rowId?.startsWith("reply-")) this.jumpState.arrived.delete(rowId.slice(6));
+    if (top != null) {
+      this.timeline.sticky = false;
+      this.timeline.top = Math.max(0, top - 48);
+    }
+    this.debug.mark();
+    cx.notify();
+    cx.timer.after(1200, (later) => {
+      if (this.jumpFlash?.rowId !== rowId) return;
+      this.jumpFlash = null;
+      later.notify();
+    });
   }
 
   chatFindBar(t) {
@@ -3164,6 +3329,7 @@ export default class HerdrChat extends View {
     const m = this.composer.menu;
     // Built here too, not taken from the last render: a window that isn't drawn (locked screen) doesn't render.
     const rows = buildRows(this.timelineItems(), s, this.timelineRuns());
+    const latestTurns = new Set(rows.filter((r) => r.latest && r.run).map((r) => r.run.id));
     const group = (r) => {
       const open = this.groups.get(r.id) ?? defaultOpen(r);
       return { items: r.items.map((x) => x.id), open, cards: groupCards(r, open, rows.children).map((x) => x.id) };
@@ -3192,7 +3358,10 @@ export default class HerdrChat extends View {
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: uiScale(), rowsAt: this.timeline.rowsAt(), shown: this.timeline.shown,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => homeRel(c.path, appHome())), chipSizes: this.composer.chips.map((c) => c.size), recoveries: this.composer.recoveries.map(({ id, status, kind, provider, label, text, images }) => ({ id, status, kind, provider, label, text, images: images.map((im) => im.path) })), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
-      delegationRuns: (this.delegation?.runs ?? []).map(({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed }) => ({ id, ts, provider, label, status, progress, result, error, sessionId, anchorItemId, terminal, dialog, waiting, sessionClosed, ...(sessionId ? { session: this.delegation.sessionState(sessionId) } : {}) })),
+      delegationRuns: (this.delegation?.runs ?? []).map((run) => delegationRunDump(run,
+        run.sessionId ? this.delegation.sessionState(run.sessionId) : null,
+        latestTurns.has(run.id))),
+      jump: this.jump ? { ...this.jump } : null, jumpFlash: this.jumpFlash?.rowId ?? null, jumpWaiting: this.jumpState.arrived.size,
       delegationScope: this.delegation ? { ready: this.delegation.scopeReady, sessionFile: this.delegation.primarySessionFile } : null,
       autoDelegation: this.autonomous ? this.autonomous.snapshot() : null,
       autoDelegateNotices: this.autonomous?.timelineNotices().length ?? 0,
@@ -3522,7 +3691,7 @@ export default class HerdrChat extends View {
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.followMarkdownLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
-      editResendRun: (run, cx) => this.editResendRun?.(run, cx),
+      editResendRun: (run, cx) => this.editResendRun(run, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupHovered: (id) => this.hoveredGroup === id, setGroupHover: (id, on, cx) => this.setGroupHover(id, on, cx),
@@ -3533,6 +3702,8 @@ export default class HerdrChat extends View {
       answerDelegation: (id, choice, cx) => this.answerDelegation(id, choice, cx),
       delegationSession: (id) => this.delegationSession(id),
       peekDelegation: (id, cx) => this.peekDelegation(id, cx),
+      reopenDelegation: (id, cx) => this.reopenDelegation(id, cx),
+      jumpToTurn: (rowId, cx) => this.jumpToTurn(rowId, cx),
       promoteDelegation: (id, cx) => this.promoteDelegation(id, cx),
       quoteReply: (it, cx) => this.quoteReply(it, cx), quoteDelegation: (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
@@ -3648,14 +3819,20 @@ export default class HerdrChat extends View {
     }
     const projectionContext = activeFind ? { ...c, expanded: new Set([...this.expanded].filter((key) => !key.startsWith("kids:"))) } : c;
     this.positionChatFind(timelineRows);
+    const flash = this.jumpFlash?.rowId ?? null;
     const timeline = this.timeline.view(timelineRows, (r) => {
       let content = row(r, r.findDepth == null ? c : projectionContext);
       if (r.findDepth > 0) content = div().pl(12 * r.findDepth).pr(8).child(content);
+      // The turn a jump landed on: a soft band behind it for a moment.
+      if (flash && r.id === flash) content = div().rounded(8).bg(alpha(t.accent, 0.14)).child(content);
       return this.column(content);
     }, {
       onNearTop: () => this.wantOlder(),
       thumb: alpha(t.muted, 0.35),
     });
+    // Laid out above, so a turn that arrived while the person reads up is
+    // measured at its real position: the pill never moves the timeline.
+    const jump = this.updateJump();
     const timelineFrame = div().relative().flex_1().min_h(0).flex().flex_col()
       .child(timeline)
       // Scrolled up: a band of background at the bottom edge, so ↓ Latest sits on it, never on text.
@@ -3665,9 +3842,20 @@ export default class HerdrChat extends View {
       .hover((x) => x.bg(t.hover)).on_click((_e, cx) => this.control("latest", cx))
       .child(icon("arrow-down", 12)).child("Latest");
     const latestOverlay = div().absolute().top(-14).left(0).right(0).flex().justify_center().child(latest);
+    // Scrolled up, a turn that needs the person says so here, centered above the
+    // Composer: a pending approval first, then a failure, then a finished reply.
+    const jumpColor = jump?.kind === "blocked" ? t.blocked : jump?.kind === "error" ? t.ansi1 : t.accent;
+    const jumpPill = jump ? h_flex().id("chat-jump-pill").h(26).px(11).gap(6).items_center()
+      .rounded(13).bg(t.popover).border_1().border_color(alpha(jumpColor, 0.45)).shadow_md()
+      .text_size(11.5).text_color(jumpColor).cursor_pointer().hover((x) => x.bg(t.hover))
+      .tooltip("Jump to the turn waiting off screen")
+      .on_click((_e, cx) => this.jumpToTurn(jump.rowId, cx))
+      .child(icon("arrow-up", 12)).child(jumpLabel(jump)) : null;
     const bottomFrame = div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
       .when(!this.timeline.sticky, (e) => e.child(latestOverlay));
-    let chatRoot = root.child(timelineFrame).child(bottomFrame).children(this.columnWidthHandles(t));
+    let chatRoot = root.child(timelineFrame)
+      .when(Boolean(jumpPill), (e) => e.child(h_flex().id("chat-jump-bar").w_full().pb(6).flex().justify_center().child(jumpPill)))
+      .child(bottomFrame).children(this.columnWidthHandles(t));
     if (findBar) chatRoot = chatRoot.child(findBar);
     return this.hud(chatRoot);
   }

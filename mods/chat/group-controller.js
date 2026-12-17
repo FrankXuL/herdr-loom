@@ -408,7 +408,13 @@ export class GroupController {
     this.runtime.set(memberId, live);
     if (Object.hasOwn(update, "dialog")) live.dialog = update.dialog ?? null;
     if (Object.hasOwn(update, "waiting")) live.waiting = update.waiting ?? null;
-    if (update.hostExited) live.host = null;
+    if (update.hostExited) {
+      // The host went away: no card may keep pointing at an approval nobody can
+      // answer, and the member is cold until the next prompt wakes it.
+      live.host = null;
+      live.dialog = null;
+      live.waiting = null;
+    }
     if (Object.hasOwn(update, "sessionFile")) {
       const file = typeof update.sessionFile === "string" && update.sessionFile ? update.sessionFile : null;
       if (file && member && member.sessionFile !== file) {

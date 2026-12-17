@@ -229,6 +229,25 @@ test("a queued Alt+Enter follow-up is never superseded by a steer", async () => 
   assert.equal(steering.status, "running");
 });
 
+test("a host that exits while blocked leaves no approval behind", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "ship it" });
+  const host = adapter.started[0];
+  host.updates({ status: "running" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+  host.updates({ dialog: { id: "d1", method: "permission", title: "Run it?", choices: [{ id: "allow", kind: "allow", label: "Allow" }] } }, null);
+  await until(() => controller.status(codex.id) === "blocked", "the member blocks");
+
+  host.updates({ hostExited: true }, null);
+
+  assert.notEqual(controller.status(codex.id), "blocked", "a dead host leaves nobody able to answer its approval");
+  assert.equal(controller.runs()[0].dialog, null, "and keeps no unanswerable approval on its card");
+  assert.equal(controller.runs()[0].waiting, null);
+  await controller.dispatch({ target: memberTarget(codex), text: "try again" });
+  assert.equal(adapter.started.length, 2, "the next prompt wakes a fresh host");
+});
+
 test("a blocked member refuses dispatch and the Group Chat keeps its history", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();

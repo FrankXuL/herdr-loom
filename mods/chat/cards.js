@@ -703,11 +703,12 @@ function promptParts(run) {
 }
 
 // The reply body: the run's live Markdown while it streams, else its result.
-// The progress line covers providers that never stream a body.
+// A working turn's progress and elapsed time are the pulse line, never a body:
+// a provider that streams nothing still shows one line of what it is doing.
 function replyBody(run) {
   const live = typeof run.streamText === "string" ? run.streamText : "";
   const active = run.status === "starting" || run.status === "running";
-  const text = live.trim() ? live : active ? progressText(run.progress) : detailText(run.result ?? "");
+  const text = live.trim() ? live : active ? "" : detailText(run.result ?? "");
   return { text, lines: text.split("\n").length, live: live.trim().length > 0 };
 }
 
@@ -833,10 +834,13 @@ export function delegationReply(r, c) {
     .when(Boolean(pill), (e) => e.child(pill))
     .child(div().flex_1())
     .when(Boolean(controls), (e) => e.child(controls));
+  // One line while the turn works: what it is doing now, and for how long.
   const pulse = progressText(run.progress);
-  const pulseLine = active && body.live ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).items_center().text_size(11.5).text_color(t.dim)
+  const elapsed = Number.isFinite(run.ts) ? duration(Math.max(0, c.now - run.ts)) : "";
+  const pulseLine = active ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).items_center().text_size(11.5).text_color(t.dim)
     .child(spinner(10, blocked ? t.blocked : t.working))
-    .child(div().min_w(0).truncate().child(pulse || "Working…")) : null;
+    .child(div().min_w(0).truncate().child(pulse || "Working…"))
+    .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(elapsed))) : null;
   const bodyEl = body.text.trim()
     ? div().id(`delegation-body-${run.id}`).text_size(13.5).line_height("20px").text_color(t.foreground)
       .child(!active && run.blocks?.length ? blocks({ id: `delegation-reply-${run.id}`, blocks: run.blocks, text: body.text }, c)

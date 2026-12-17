@@ -305,6 +305,25 @@ test("a delegation reply renders inline Markdown on a 2px rail that follows the 
   assert.match(allText(element), /Working on it/, "streaming Markdown is the reply body");
 });
 
+test("a working turn shows one pulse line with its progress and elapsed time, stream or not", () => {
+  const run = { id: "run-p", provider: "codex", label: "codex #1", ts: 0, status: "running", progress: { text: "Reading src/main.js" } };
+  const element = render(replyRow(run), context({ now: 4200 }));
+  const pulse = allNodes(element).find((node) => node._id === "delegation-pulse-run-p");
+  assert.ok(pulse, "a turn that streams nothing still shows a pulse");
+  assert.match(allText(pulse), /Reading src\/main\.js/, "it says what the agent is doing");
+  assert.match(allText(pulse), /4\.2s/, "and how long it has been at it");
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-body-run-p"), false,
+    "the progress is the pulse line, never a second body");
+
+  const streaming = render(replyRow({ ...run, streamText: "Here is the plan" }), context({ now: 4200 }));
+  assert.match(allText(streaming), /Here is the plan/);
+  assert.match(allText(allNodes(streaming).find((node) => node._id === "delegation-pulse-run-p")), /4\.2s/,
+    "a streaming turn keeps the elapsed clock too");
+
+  const done = render(replyRow({ ...run, status: "completed", result: "Done" }), context({ now: 4200 }));
+  assert.equal(allNodes(done).some((node) => node._id === "delegation-pulse-run-p"), false, "a finished turn has no pulse");
+});
+
 test("a finished reply falls back to its result when no stream arrived", () => {
   const run = { id: "run-r", provider: "claude", label: "claude #1", status: "completed", result: "**Done** and safe" };
   const element = render(replyRow(run), context());

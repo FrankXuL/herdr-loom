@@ -1,13 +1,20 @@
 // What needs the person, for the Dock badge: every agent herdr reports blocked,
-// plus the paneless sub-agents that hang under one. A Delegated Session is a
-// `--parent` chat host: it has no pane, so it is in terminals() but never in
-// agents(), and its errored state needs the person just the same — the same
-// account mods/wb-agents draws its "Needs you" sections with.
+// plus the paneless sub-agents that hang under one, plus every Group Member of a
+// Group Chat. A Delegated Session is a `--parent` chat host and a Group Member a
+// `--no-parent` one (spec #34): neither has a pane and neither is in agents(), so
+// their blocked or errored state needs the person just the same — the same account
+// mods/wb-agents draws its "Needs you" rows with.
 //
-// A sub-agent that does have a pane is already one of agents(): it is counted
-// there, never twice.
+// A sub-agent or member that does have a pane is already one of agents(): it is
+// counted there, never twice. The Group Chat itself is a pane and a mod, not a
+// terminal: its own status is its members', so it never gets a count of its own.
 
 const NEEDS = new Set(["blocked", "error"]);
+
+// A member host is labelled `herdr-chat.role=group-member` and `herdr-chat.group=<groupId>`;
+// Promote relabels it a host and drops the group, so it stops counting here.
+const isGroupMember = (terminal) => terminal.labels?.["herdr-chat.role"] === "group-member"
+  && Boolean(terminal.labels?.["herdr-chat.group"]);
 
 export function blockedCount(agents = [], terminals = []) {
   const agentAt = new Map((agents ?? []).filter((agent) => agent?.address).map((agent) => [agent.address, agent]));
@@ -24,8 +31,9 @@ export function blockedCount(agents = [], terminals = []) {
   for (const agent of agentAt.values()) if (agent.status === "blocked") count++;
   for (const terminal of terminalAt.values()) {
     if (terminal.state !== "live" || agentAt.has(terminal.address)) continue;
-    if (!NEEDS.has(terminal.status) || !underAgent(terminal)) continue;
-    count++;
+    if (!NEEDS.has(terminal.status)) continue;
+    // One tally per member, whether or not it also hangs in an agent's tree.
+    if (isGroupMember(terminal) || underAgent(terminal)) count++;
   }
   return count;
 }

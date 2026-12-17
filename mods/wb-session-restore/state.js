@@ -126,6 +126,16 @@ function paneKey(spaceId, tabId, layoutPath, node) {
 
 function chatRecord(chat, props, chats, providerRegistry = null) {
   const registry = object(chats?.[chat]);
+  // A Group Chat has no Primary Agent and no native session file: its cwd and
+  // title come from `<stateDir>/groups/<groupId>.json`, and any valid cwd is
+  // enough to restore the pane (even an empty group with no turns yet).
+  const group = props?.mode === "group" || registry?.mode === "group";
+  if (group) {
+    const cwd = text(registry?.cwd) ?? text(props?.cwd);
+    if (!cwd) return null;
+    const title = text(registry?.title) ?? text(registry?.sessionName);
+    return { chat, mode: "group", cwd, ...(title ? { title } : {}) };
+  }
   if (!registry) return null;
   const provider = normalizedProviderId(registry.provider, providerRegistry);
   const cwd = text(registry.cwd);
@@ -198,17 +208,33 @@ function normalizeProcess(value) {
   return { terminal, ...(pid ? { pid } : {}), ...(foregroundPid ? { foregroundPid } : {}), ...(createdAt != null ? { createdAt } : {}) };
 }
 
+// A Group Chat's live evidence is its member hosts: one saved process per
+// `role=group-member` terminal, ordered as found and deduplicated by address.
+function normalizeProcesses(value) {
+  if (!Array.isArray(value)) return [];
+  const processes = [], seen = new Set();
+  for (const entry of value) {
+    const process = normalizeProcess(entry);
+    if (!process || seen.has(process.terminal)) continue;
+    seen.add(process.terminal);
+    processes.push(process);
+  }
+  return processes;
+}
+
 function normalizePane(pane, providerRegistry = null) {
   const source = object(pane);
   if (!source || !text(source.key)) return null;
   const kind = source.kind;
   const process = normalizeProcess(source.process);
-  const common = { key: source.key, kind, ...(process ? { process } : {}) };
+  const processes = normalizeProcesses(source.processes);
+  const common = { key: source.key, kind, ...(process ? { process } : {}), ...(processes.length ? { processes } : {}) };
   if (kind === "chat") {
     const chat = text(source.chat);
     if (!chat) return null;
     return {
       ...common, chat,
+      ...(source.mode === "group" ? { mode: "group" } : {}),
       ...(normalizedProviderId(source.provider, providerRegistry) ? { provider: normalizedProviderId(source.provider, providerRegistry) } : {}),
       ...(text(source.cwd) ? { cwd: source.cwd } : {}),
       ...(text(source.sessionFile) ? { sessionFile: source.sessionFile } : {}),
@@ -270,9 +296,19 @@ function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, cha
     const chat = text(props.chat);
     const record = chat && chatRecord(chat, props, chats, providerRegistry);
     if (!record) return null;
+    // A Group Chat has no Primary Agent host: its liveness evidence is every
+    // live member host labelled with this groupId.
+    const members = record.mode === "group"
+      ? terminals.filter((item) => item.labels?.["herdr-chat.role"] === "group-member" && item.labels?.["herdr-chat.group"] === chat)
+      : [];
+    const processes = members.map(terminalProcess).filter(Boolean);
     const host = terminals.find((item) => item.address === chats?.[chat]?.terminal)
       ?? terminals.find((item) => item.labels?.["herdr-chat.chat"] === chat && !item.labels?.["herdr-chat.tui"]) ?? null;
-    return { key, kind: "chat", paneId: text(node?.id), layoutPath: path, ...record, ...(host ? { process: terminalProcess(host) } : {}) };
+    return {
+      key, kind: "chat", paneId: text(node?.id), layoutPath: path, ...record,
+      ...(host ? { process: terminalProcess(host) } : {}),
+      ...(processes.length ? { processes } : {}),
+    };
   }
   if (content.mod === "ide-editor") {
     const pathValue = text(props.path) ?? text(meta.path);
@@ -406,15 +442,19 @@ function processStillLive(saved, current, kind) {
   return sameTerminalInstance ? true : null;
 }
 
-function savedProcessState(pane, liveTerminals) {
-  const saved = pane.process;
+function savedProcessState(saved, kind, liveTerminals) {
   if (!saved?.terminal) return false;
   const exact = liveTerminals.find((terminal) => terminal?.address === saved.terminal) ?? null;
-  return exact ? processStillLive(saved, exact, pane.kind) : false;
+  return exact ? processStillLive(saved, exact, kind) : false;
 }
 
 function restorable(pane, folder) {
-  if (pane.kind === "chat") return Boolean(pane.chat && (pane.provider || pane.sessionFile || pane.sessionId) && (pane.cwd || folder));
+  if (pane.kind === "chat") {
+    // A Group Chat needs only its groupId and a cwd; a Primary Chat also needs a
+    // provider/session coordinate so it can relaunch its agent.
+    const coordinate = pane.mode === "group" || pane.provider || pane.sessionFile || pane.sessionId;
+    return Boolean(pane.chat && coordinate && (pane.cwd || folder));
+  }
   if (pane.kind === "agent" || pane.kind === "terminal") return Boolean(pane.cwd || folder);
   if (pane.kind === "file") return Boolean(pane.path);
   return false;
@@ -524,11 +564,14 @@ export function detectRecoveryPlan(snapshotValue, currentSpaces = [], liveTermin
   if (!snapshot) return { eligible: false, reason: "invalid-snapshot", actions: [], skipped: [] };
   if (!Array.isArray(liveTerminals)) return { eligible: false, reason: "terminal-state-unknown", actions: [], skipped: [] };
   const existingSpaces = Array.isArray(currentSpaces) ? currentSpaces : [];
-  const processes = flattenPanes(snapshot).filter(({ pane }) => pane.process?.terminal);
-  for (const { pane } of processes) {
-    const alive = savedProcessState(pane, liveTerminals);
-    if (alive === true) return { eligible: false, reason: "process-live", terminal: pane.process.terminal, actions: [], skipped: [] };
-    if (alive == null) return { eligible: false, reason: "terminal-state-unknown", terminal: pane.process.terminal, actions: [], skipped: [] };
+  const processes = flattenPanes(snapshot).flatMap(({ pane }) => [
+    ...(pane.process?.terminal ? [{ process: pane.process, kind: pane.kind }] : []),
+    ...(Array.isArray(pane.processes) ? pane.processes.filter((process) => process?.terminal).map((process) => ({ process, kind: pane.kind })) : []),
+  ]);
+  for (const { process, kind } of processes) {
+    const alive = savedProcessState(process, kind, liveTerminals);
+    if (alive === true) return { eligible: false, reason: "process-live", terminal: process.terminal, actions: [], skipped: [] };
+    if (alive == null) return { eligible: false, reason: "terminal-state-unknown", terminal: process.terminal, actions: [], skipped: [] };
   }
   const current = currentPaneRecords(existingSpaces);
   const actions = [], skipped = [], consumeKeys = [];
@@ -633,7 +676,14 @@ export function restoreCommand(paneValue, { spaceId = null, name = null, command
     return {
       kind: "tab.new",
       key: pane.key,
-      args: { ...common, mod: "chat", props: { chat: pane.chat, ...(pane.provider ? { provider: pane.provider } : {}), ...(pane.cwd ? { cwd: pane.cwd } : {}), ...(session ? { session } : {}), restoreKey: pane.key } },
+      args: { ...common, mod: "chat", props: {
+        chat: pane.chat,
+        ...(pane.mode === "group" ? { mode: "group" } : {}),
+        ...(pane.provider ? { provider: pane.provider } : {}),
+        ...(pane.cwd ? { cwd: pane.cwd } : {}),
+        ...(session ? { session } : {}),
+        restoreKey: pane.key,
+      } },
     };
   }
   if (pane.kind === "file") {

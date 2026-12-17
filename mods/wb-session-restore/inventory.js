@@ -81,11 +81,34 @@ function referencedChats(layoutTabs) {
   return chats;
 }
 
+// Mirrors `groupFileName` in `mods/chat/groups.js` (ids are opaque `g-<8hex>`),
+// kept local because this mod must not import the Chat mod or Node builtins.
+function groupFileName(groupId) {
+  return `${String(groupId ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 80) || "group"}.json`;
+}
+
+async function readGroupSnapshot(api, appRoot, groupId) {
+  if (!/^[A-Za-z0-9_-]+$/.test(groupId)) return null;
+  const text = await api.readTextFile(`${appRoot.replace(/[\\/]+$/, "")}/data/herdr-chat/groups/${groupFileName(groupId)}`);
+  if (text == null || text === "") return null;
+  let entry;
+  // A corrupt or future-versioned snapshot must not block restoring other panes.
+  try { entry = JSON.parse(text); } catch { return null; }
+  if (!isObject(entry) || entry.version !== 1 || entry.id !== groupId) return null;
+  return {
+    mode: "group",
+    ...(nonempty(entry.cwd) ? { cwd: entry.cwd } : {}),
+    ...(nonempty(entry.title) ? { title: entry.title } : {}),
+  };
+}
+
 async function readChatRegistries(api, appRoot, references) {
   const chats = {};
   for (const [chat, props] of references) {
     let entry = null;
-    if (/^[A-Za-z0-9_-]+$/.test(chat)) {
+    if (props?.mode === "group") {
+      entry = await readGroupSnapshot(api, appRoot, chat);
+    } else if (/^[A-Za-z0-9_-]+$/.test(chat)) {
       const text = await api.readTextFile(`${appRoot.replace(/[\\/]+$/, "")}/data/herdr-chat/chats/${chat}.json`);
       if (text != null && text !== "") {
         entry = parseJson(text, `chat registry ${chat}`);
@@ -191,7 +214,10 @@ function hasPotentialAgentProcess(terminal) {
 function savedProcessAddresses(snapshot) {
   const addresses = new Set();
   for (const space of snapshot?.spaces ?? []) for (const tab of space.tabs ?? []) for (const pane of tab.panes ?? []) {
-    if (typeof pane?.process?.terminal === "string" && pane.process.terminal) addresses.add(pane.process.terminal);
+    const processes = [pane?.process, ...(Array.isArray(pane?.processes) ? pane.processes : [])];
+    for (const process of processes) {
+      if (typeof process?.terminal === "string" && process.terminal) addresses.add(process.terminal);
+    }
   }
   return addresses;
 }
@@ -214,8 +240,14 @@ function requiredTerminalAddresses(spaces, layoutTabs, panes, appTerminals, chat
   });
 
   const chatIds = new Set(Object.keys(chats));
+  const groupIds = new Set(Object.entries(chats).filter(([, entry]) => entry?.mode === "group").map(([id]) => id));
   for (const terminal of appTerminals) {
     const labels = terminal?.labels ?? {};
+    // A Group Chat's liveness lives on each member host, addressed by its groupId.
+    if (labels["herdr-chat.role"] === "group-member" && groupIds.has(labels["herdr-chat.group"])) {
+      if (typeof terminal.address === "string" && terminal.address) addresses.add(terminal.address);
+      continue;
+    }
     const chat = labels["herdr-chat.chat"];
     if (chatIds.has(chat) && !labels["herdr-chat.tui"]) {
       if (typeof terminal.address === "string" && terminal.address) addresses.add(terminal.address);

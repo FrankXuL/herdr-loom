@@ -2,8 +2,9 @@
 // panel, so another project is one click away even with the tool panel collapsed.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, run, spaces, shared, home, openOverlay } from "herdr";
+import { theme, run, spaces, panes, shared, home, openOverlay } from "herdr";
 import { ROOTS } from "./common.js";
+import { spaceDotStatus } from "./groups.js";
 
 // The same tints the space switcher uses, so a space keeps its color in both places.
 const TINTS = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
@@ -17,8 +18,10 @@ const markOf = (s) => `mods/ide-explorer/icons/${pick(MARKS, s.id)}.svg`;
 export default class Projects extends View {
   init() { this.hoverSpace = null; }
 
-  row(s, t, shared_name) {
+  row(s, t, shared_name, groups, allPanes) {
     const root = shared(ROOTS)?.[s.id]?.path ?? s.folder ?? "";
+    // Its agents' status, or its Group Chats' when that is more urgent (mods/wb-projects/groups.js).
+    const status = spaceDotStatus(s, groups, allPanes);
     const tip = [s.name, root ? root.replace(home(), "~") : "no folder", `⌃${s.index}`, s.machine ?? "this Mac"].filter(Boolean).join("\n");
     const hovered = this.hoverSpace === s.id;
     return h_flex().id(`wb-space-${s.id}`).h(34).flex_none().px(8).gap(8).items_center().rounded(10).cursor_pointer()
@@ -37,7 +40,7 @@ export default class Projects extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(12.3).when(s.active, (e) => e.font_semibold()).child(s.name))
       // Two spaces can share a folder, and so a name: the number tells them apart.
       .when(shared_name, (e) => e.child(div().flex_none().px(4).rounded(7).bg(t.raised).text_size(9.5).text_color(t.muted).child(`#${s.index}`)))
-      .when(Boolean(s.status) && s.status !== "idle", (e) => e.child(div().size(6).flex_none().rounded(3).bg(t[s.status])))
+      .when(Boolean(status) && status !== "idle", (e) => e.child(div().size(6).flex_none().rounded(3).bg(t[status])))
       .when(hovered, (e) => e.child(div().id(`wb-space-close-${s.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7)
         .text_color(t.dim).hover((x) => x.bg(t.raised).text_color(t.foreground)).tooltip("Close project")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -47,6 +50,7 @@ export default class Projects extends View {
 
   render() {
     const t = theme(), all = spaces();
+    const groups = shared("quartz.chat.groups"), allPanes = panes();
     const names = new Map();
     for (const s of all) names.set(s.name, (names.get(s.name) ?? 0) + 1);
     return v_flex().id("wb-projects").size_full().min_h(0).bg(t.chrome).text_color(t.foreground)
@@ -57,7 +61,7 @@ export default class Projects extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => run("wb-tabs.new_space"))
           .child(svg("mods/workspace-chrome/plus.svg").size(12))))
       .child(v_flex().id("wb-projects-list").flex_1().min_h(0).px(5).gap(2).overflow_y_scrollbar()
-        .children(all.map((s) => this.row(s, t, names.get(s.name) > 1))))
+        .children(all.map((s) => this.row(s, t, names.get(s.name) > 1, groups, allPanes))))
       .when(!all.length, (e) => e.child(div().px(10).pb(10).text_size(11.5).text_color(t.dim).child("No space yet")));
   }
 }

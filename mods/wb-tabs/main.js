@@ -3,6 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
 import { SHORTCUTS, SAVED, USAGE, ACCOUNT_LABEL } from "./config.js";
 import { blockedCount } from "./blocked.js";
+import { GROUP_ICON, groupTabPanes, isGroupTab, groupTabStatus, groupTabTitle, liveGroups, noteGroups } from "./groups.js";
 import { project, activeSpace, relTo, languageName, fileTint, editorCommand, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
 import { createCloseController, isHomeTab } from "./close-controller.js";
 
@@ -52,6 +53,9 @@ export default class Tabs extends View {
     this.hoverTab = null;
     cx.timer.every(150, (cx) => this.files(cx));
     this.agentState = {}; this.turnStarts = {};
+    // A Group Chat's finished reply is news until its tab is looked at (spec #34 2D-2): the
+    // statuses seen so far, and the ones that finished out of sight (cleared on focus).
+    this.groupSeen = new Map(); this.unseenDone = new Set();
     this.launchAt = shared("ide.launch")?.at;
     this.closer = createCloseController({
       spaces,
@@ -79,6 +83,23 @@ export default class Tabs extends View {
       });
     }
     if (!checking()) cx.timer.every(700, (cx) => this.trackTurns(cx));
+    cx.timer.every(400, (cx) => this.trackGroups(cx));
+  }
+
+  // The Group Chats the workbench can see: the chat runtime publishes `quartz.chat.groups`
+  // (groupId → {groupId, title, tab, pane, space, status, blockedCount, members, updatedAt}), and
+  // an entry whose pane closed is stale, so it is dropped before anything draws it.
+  groupsNow() {
+    return liveGroups(shared("quartz.chat.groups"), panes());
+  }
+
+  // Arms the done dot of a group that finished while its tab was not being looked at, and clears
+  // it once that tab has focus. In memory only: a restart is not something anyone watched happen.
+  trackGroups(cx) {
+    const active = spaces().find((p) => p.active)?.tabs.find((t) => t.active)?.id ?? null;
+    const before = [...this.unseenDone].join(",");
+    noteGroups({ entries: this.groupsNow(), activeTab: active, seen: this.groupSeen, unseen: this.unseenDone });
+    if ([...this.unseenDone].join(",") !== before) cx.notify();
   }
 
   // A fresh read every minute.
@@ -360,12 +381,19 @@ export default class Tabs extends View {
           .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
           .child(isDirty && !hovered ? div().size(7).rounded(7).bg(c.active ? t.foreground : t.muted) : (c.active || hovered) ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div()));
     };
+    // A Group Chat's panes carry no program: its tab, title and status come from the published
+    // catalog. A group split beside an agent is a mixed tab and keeps that agent's icon.
+    const groups = liveGroups(shared("quartz.chat.groups"), allPanes);
     const item = (c, i) => {
       const file = fileOf(c.id);
       if (file) return fileItem(c, i, file);
       const isHome = isHomeTab(c.id, allPanes);
+      const groupPanes = groupTabPanes(groups, c.id);
+      const group = isGroupTab(c.id, groups, allPanes);
       const program = isHome ? null : (allPanes.find(p => p.tab === c.id && p.program?.agent)?.program ?? allPanes.find(p => p.tab === c.id)?.program);
-      const name = isHome ? "Welcome" : (/^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name);
+      const name = isHome ? "Welcome" : group ? groupTabTitle(c.name, groupPanes[0])
+        : (/^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name);
+      const status = groupPanes.length ? groupTabStatus([{ status: c.status }, ...groupPanes], this.unseenDone) : c.status;
       return h_flex().id(`tab-${c.id}`).pl(10).pr(isHome ? 10 : 5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
         .on_hover((h, cx) => { const next = h ? c.id : this.hoverTab === c.id ? null : this.hoverTab; if (next !== this.hoverTab) { this.hoverTab = next; cx.notify(); } })
         .when(c.active, lit)
@@ -384,10 +412,11 @@ export default class Tabs extends View {
             : { mod: "wb-tab-menu", kind: "popup", width: 200, height: 104, props: { mode: "tab", tab: c.id, space: space.id } });
         })
         .when(isHome, el => el.child(svg("mods/ide-explorer/icons/home.svg").size(12).text_color(t.muted)))
-        .when(!isHome && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(t.muted) : image(program.icon).size(13)))
+        .when(group, el => el.child(svg(GROUP_ICON).size(13).flex_none().text_color(t.muted)))
+        .when(!isHome && !group && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(t.muted) : image(program.icon).size(13)))
         .child(div().max_w(160).truncate().child(c.zoomed ? `${name} Z` : name))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+        .when(status === "blocked" || status === "done", el => el.child(div().size(6).rounded(3).bg(t[status])))
         .when(!isHome, el => el.child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
           .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
           .child(c.active || this.hoverTab === c.id ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div())));

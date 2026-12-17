@@ -1,7 +1,7 @@
 // Workbench command palette (⌘⇧P): the workbench's own commands with their keys,
 // filtered as you type. Herdr's palette is one entry away ("Herdr commands…").
-// It knows the new tool tabs and the search popup; the old Search and Problems panels
-// have no entry because the layout no longer has them.
+// It knows the new tool tabs, the search popup and the two ways into a Chat; the old
+// Search and Problems panels have no entry because the layout no longer has them.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, openOverlay, theme, run, exec, shared, setShared, notify, pickFolder, focused, panes } from "herdr";
@@ -55,6 +55,10 @@ function commands() {
     ["Git: fetch", "", () => git("Fetch", ["fetch", "--all", "--prune"])],
     ["Git: pull (fast-forward)", "", () => git("Pull", ["pull", "--ff-only"])],
     ["Git: push", "", () => git("Push", ["push"])],
+    ["New Chat…", "⌘I", () => run("mod.open", { name: "new-chat" })],
+    // A Group Chat has no Primary Agent and no launcher row of its own to remember: the command
+    // goes straight to new-chat's `new-chat.group`, which mints the group id and its pane.
+    ["New Group Chat", "", () => run("new-chat.group")],
     ["New terminal in project", "", () => run("tab.new", p && !p.on ? { space: space?.id, folder: p.path } : {})],
     ["Split right", "⌘D", () => run("pane.split", { direction: "right" })],
     ["Split down", "⌘⇧D", () => run("pane.split", { direction: "down" })],

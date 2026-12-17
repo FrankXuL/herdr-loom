@@ -216,3 +216,19 @@ test("a blocked Delegated Session under its parent Chat opens its own Peek from 
       "the sidebar's status never changes where a click goes");
   }
 });
+
+test("a Group Chat's sidebar row focuses the group's pane, in its own tab", () => {
+  const calls = [];
+  const openGroup = extractMethod(agentsSource, "  openGroup(parent) {", {
+    run: (name, args) => calls.push([name, args]),
+  });
+
+  openGroup.call({}, { address: "g-1a2b3c4d", group: true, pane: "pane-7", tab: "tab-4" });
+  assert.deepEqual(calls, [
+    ["tab.select", { id: "tab-4" }],
+    ["pane.focus", { pane: "pane-7" }],
+  ], "the click lands on the Group Chat, whichever tab is showing");
+
+  openGroup.call({}, { address: "g-1a2b3c4d", group: true, tab: "tab-4" });
+  assert.equal(calls.length, 2, "a row without a pane does nothing");
+});

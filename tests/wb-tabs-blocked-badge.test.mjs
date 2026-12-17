@@ -8,6 +8,17 @@ const agent = (address, status = "working") => ({ address, status, pane: "p1", t
 const terminal = (address, { parent = null, state = "live", status = "idle", labels = {} } = {}) => ({
   address, parent, state, status, labels,
 });
+// A Group Member host: `hc run --no-parent`, so it has no parent and never appears in agents().
+const member = (address, status, { groupId = "g-1a2b3c4d", state = "live", role = "group-member" } = {}) => terminal(address, {
+  parent: null, state, status,
+  labels: {
+    "herdr-chat.chat": `s-${address}`,
+    "herdr-chat.role": role,
+    ...(role === "group-member" ? { "herdr-chat.group": groupId } : {}),
+    "herdr-chat.provider": "codex",
+    "herdr-chat.session-label": "codex #1",
+  },
+});
 const delegated = (address, parent, status, state = "live") => terminal(address, {
   parent, state, status,
   labels: {
@@ -93,6 +104,39 @@ test("a parent chain that loops back on itself ends the walk", () => {
   ];
 
   assert.equal(blockedCount(agents, terminals), 0);
+});
+
+test("every blocked or errored member of a Group Chat needs the person", () => {
+  const agents = [];
+
+  assert.equal(blockedCount(agents, [
+    member("t1", "blocked"),
+    member("t2", "error"),
+    member("t3", "working"),
+    member("t4", "idle"),
+    member("t5", "done"),
+  ]), 2, "each waiting member counts once, whatever its provider");
+  assert.equal(blockedCount(agents, [
+    member("t1", "blocked", { groupId: "g-11111111" }),
+    member("t2", "blocked", { groupId: "g-22222222" }),
+  ]), 2, "two groups' members are two people waiting");
+  assert.equal(blockedCount(agents, [member("t1", "blocked", { state: "exited" })]), 0,
+    "a member host that already quit is nobody's business");
+  assert.equal(blockedCount(agents, [member("t1", "blocked", { role: "host" })]), 0,
+    "a promoted member is a Primary Chat of its own, not a member of the group it left");
+});
+
+test("a member is never counted twice, and a group pane never at all", () => {
+  const agents = [agent("t-parent", "working")];
+  const terminals = [
+    terminal("t-parent", { state: "live", status: "working" }),
+    // A member that somehow also hangs under an agent tree is still one person.
+    { ...member("t-member", "blocked"), parent: "t-parent" },
+  ];
+
+  assert.equal(blockedCount(agents, terminals), 1);
+  assert.equal(blockedCount([], [terminal("t-group", { state: "live", status: "idle", labels: { "herdr-chat.group": "g-1a2b3c4d" } })]), 0,
+    "the Group Chat itself is a mod pane, and its status is the members' - counted member by member");
 });
 
 test("the tab strip's Dock badge is fed by that count", async () => {

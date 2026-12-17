@@ -23,6 +23,13 @@ import {
   parseTranscriptLine,
 } from "../mods/wb-agents/context-transcript.mjs";
 import {
+  GROUP_ICON,
+  agentOrder,
+  groupMembers,
+  groupParents,
+  providerIconPath,
+} from "../mods/wb-agents/groups.js";
+import {
   collectTuiReadings,
   parseTranscriptLine as parseTuiTranscriptLine,
   readTranscriptIncrementally,
@@ -45,6 +52,11 @@ async function loadAgentsClass(ports = {}) {
     contextPresentation,
     contextTerminals,
     supportedProviderForTerminal,
+    GROUP_ICON,
+    agentOrder,
+    groupMembers,
+    groupParents,
+    providerIconPath,
     localStorage: { getItem: () => null, removeItem() {}, setItem() {} },
     ...ports,
   };

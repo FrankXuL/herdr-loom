@@ -15,7 +15,7 @@ const records = [
   { id: "unavailable", label: "Unavailable", icon: null, installed: false, resolvedCommand: null },
 ];
 
-function loadNewChat(dependencies) {
+function loadNewChatModule(dependencies) {
   const source = readFileSync(new URL("../mods/new-chat/main.js", import.meta.url), "utf8")
     .replace(/^import .*;\s*$/gm, "")
     .replace(/^export default class /gm, "class ")
@@ -24,21 +24,30 @@ function loadNewChat(dependencies) {
     "View", "div", "image", "svg", "v_flex", "h_flex", "appHome", "closeOverlay", "exec", "focused", "hc",
     "knownAgents", "nextCommand", "notify", "openOverlay", "panes", "props", "readTextFile", "run", "setShared",
     "shared", "spaces", "terminals", "theme", "fs", "randomBytes", "randomUUID", "os", "UpdateQuestion",
-    "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "providerChoices",
+    "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "splitNewGroup", "providerChoices",
     "readProviderRegistry",
   ];
   const values = {
     View: class {}, div() {}, image() {}, svg() {}, v_flex() {}, h_flex() {},
-    appHome: () => "/app", closeOverlay() {}, exec: dependencies.exec, focused: () => null, hc: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    appHome: () => "/app", closeOverlay() {}, exec: dependencies.exec,
+    focused: dependencies.focused ?? (() => null),
+    hc: async () => ({ code: 0, stdout: "{}", stderr: "" }),
     knownAgents: dependencies.knownAgents ?? (async () => [{ key: "pi", installed: true }, { key: "claude-code", installed: false }, { key: "codex", installed: false }]),
     nextCommand: dependencies.nextCommand ?? (async () => { throw new Error("end command loop"); }), notify() {}, openOverlay() {}, panes: () => [], props: dependencies.props ?? (() => ({})),
-    readTextFile: dependencies.readTextFile, run: dependencies.run ?? (() => {}), setShared() {}, shared: () => null, spaces: () => [], terminals: () => [], theme: () => ({}),
+    readTextFile: dependencies.readTextFile, run: dependencies.run ?? (() => {}), setShared() {}, shared: () => null,
+    spaces: dependencies.spaces ?? (() => []), terminals: () => [], theme: () => ({}),
     fs: dependencies.fs ?? fs, randomBytes, randomUUID, os, UpdateQuestion: class {}, checkHosts: async () => true, checkRelease: async () => {},
-    checkRunning: async () => false, captureSplitOrigin: () => null, splitNewChat: dependencies.splitNewChat ?? (async () => ({})),
+    checkRunning: async () => false, captureSplitOrigin: () => null,
+    splitNewChat: dependencies.splitNewChat ?? (async () => ({})),
+    splitNewGroup: dependencies.splitNewGroup ?? (async () => ({})),
     providerChoices: dependencies.providerChoices, readProviderRegistry: dependencies.readProviderRegistry,
   };
-  const module = new Function(...names, `${source}\nreturn { NewChat };`)(...names.map((name) => values[name]));
-  return module.NewChat;
+  const module = new Function(...names, `${source}\nreturn { NewChat, choiceIcon };`)(...names.map((name) => values[name]));
+  return { NewChat: module.NewChat, choiceIcon: module.choiceIcon };
+}
+
+function loadNewChat(dependencies) {
+  return loadNewChatModule(dependencies).NewChat;
 }
 
 function loadProviderHelpers() {
@@ -47,12 +56,12 @@ function loadProviderHelpers() {
   return new Function(`${source}\nreturn { providerChoices, readProviderRegistry };`)();
 }
 
-async function mountLauncher({ registryRecords = records, runCalls = [], splitCalls = [] } = {}) {
+async function mountLauncher({ registryRecords = records, runCalls = [], splitCalls = [], groupSplits = [], focused = () => null, spaces = () => [], writes = [], last = null } = {}) {
   const calls = [];
   const tasks = [];
   const readTextFile = async (path) => path.endsWith("/mods/chat/config.json")
     ? JSON.stringify({ host: "/unused/host", node: "/runtime/node" })
-    : null;
+    : path.endsWith("/data/herdr-chat/launcher.json") && last ? JSON.stringify({ last }) : null;
   const exec = async (command, args) => {
     calls.push({ command, args });
     if (args.some((arg) => arg.endsWith("/data/quartz/providers/registry.mjs"))) {
@@ -65,7 +74,10 @@ async function mountLauncher({ registryRecords = records, runCalls = [], splitCa
     readTextFile,
     run: (...args) => runCalls.push(args),
     splitNewChat: async (provider) => { splitCalls.push(provider); },
-    fs: { mkdir: async () => {}, writeFile: async () => {} },
+    splitNewGroup: async (origin) => { groupSplits.push(origin); },
+    focused,
+    spaces,
+    fs: { mkdir: async () => {}, writeFile: async (path, text) => writes.push([path, text]) },
     ...loadProviderHelpers(),
   });
   const view = new NewChat();
@@ -77,7 +89,7 @@ async function mountLauncher({ registryRecords = records, runCalls = [], splitCa
   };
   view.init({}, cx);
   await Promise.allSettled(tasks.map((task) => task(cx)));
-  return { view, cx, tasks, calls, runCalls, splitCalls };
+  return { view, cx, tasks, calls, runCalls, splitCalls, groupSplits, writes };
 }
 
 test("launcher loads Registry providers, keeps known or executable agents, and applies display fallbacks", async () => {
@@ -89,6 +101,7 @@ test("launcher loads Registry providers, keeps known or executable agents, and a
     { id: "myflicker", label: "MyFlicker", icon: "myflicker", letter: "m" },
     { id: "custom-acp", label: "Acme Assistant", icon: null, letter: "q" },
     { id: "custom-agent", label: "Custom Agent", icon: null, letter: "" },
+    { id: "group", label: "Group Chat", icon: null, letter: "g" },
     { id: "terminal", label: "Terminal", icon: "terminal", letter: "t" },
   ]);
   assert.ok(calls.some(({ command, args }) => command === "/runtime/node" && args[0] === "/app/data/quartz/providers/registry.mjs"
@@ -208,4 +221,102 @@ test("Chat loads overridden names and provider icons from Registry with an empty
   });
   assert.equal(util.providerIcon("custom-acp", 14).path, "mods/chat/icons/providers/codex.svg");
   assert.equal(util.providerIcon("unknown-agent", 14).path, "mods/chat/icons/terminal.svg");
+});
+
+// ---- Group Chat (spec #34 Phase 2D-1): a peer Chat with no Primary Agent. ----
+
+test("Group Chat sits between the installed providers and Terminal, on its own glyph", async () => {
+  const { view } = await mountLauncher();
+  const { choiceIcon } = await loadNewChatModule({
+    exec: async (_command, args) => args[0].endsWith("registry.mjs")
+      ? { code: 0, stdout: JSON.stringify(records), stderr: "" }
+      : { code: 0, stdout: "", stderr: "" },
+    readTextFile: async () => null,
+    ...loadProviderHelpers(),
+  });
+  const ids = view.visible().map((c) => c.id);
+  const group = view.visible().at(-2);
+
+  assert.deepEqual(ids.slice(-3), view.visible().slice(-3).map((c) => c.id), "the row list is the launcher's order");
+  assert.deepEqual(ids.slice(-2), ["group", "terminal"], "Group Chat comes last among the choices, just before Terminal");
+  assert.equal(group.label, "Group Chat");
+  assert.equal(group.letter, "g", "the launcher's free shortcut letter");
+  assert.equal(group.installed, undefined, "a Group Chat needs no installed agent: any member can be added later");
+  assert.equal(choiceIcon(group), "mods/wb-tabs/group.svg", "the group glyph, not an agent's icon");
+  assert.equal(choiceIcon({ isTerminal: true }), "mods/chat/icons/terminal.svg");
+  assert.equal(choiceIcon({ icon: "codex" }), "mods/chat/icons/providers/codex.svg");
+});
+
+test("Group Chat opens a peer Chat tab in the focused folder and remembers the choice", async () => {
+  const runCalls = [], writes = [];
+  const { view, cx, tasks } = await mountLauncher({
+    runCalls,
+    writes,
+    focused: () => ({ cwd: "/work/repo", space: "space-1", pane: "pane-1" }),
+    spaces: () => [{ id: "space-1", folder: "/work/repo", machine: null }],
+  });
+
+  view.open(view.visible().findIndex((c) => c.id === "group"), cx);
+  await tasks.at(-1)(cx);
+
+  const tab = runCalls.find(([command]) => command === "tab.new");
+  assert.equal(tab?.[1]?.name, "Group Chat", "the tab starts on the default title");
+  assert.equal(tab?.[1]?.mod, "chat", "a Group Chat reuses the chat mod");
+  assert.match(tab?.[1]?.props?.chat ?? "", /^g-[0-9a-f]{8}$/, "a new group id, minted like the Group Chat store's");
+  assert.equal(tab?.[1]?.props?.mode, "group", "and it says it is not a Primary Chat");
+  assert.equal(tab?.[1]?.props?.cwd, "/work/repo");
+  assert.deepEqual(JSON.parse(writes.at(-1)?.[1] ?? "{}"), { last: "group" }, "the launcher remembers the choice");
+});
+
+test("Group Chat Split right splits a peer Chat pane instead of a new tab", async () => {
+  const runCalls = [], groupSplits = [], splitCalls = [];
+  const { view, cx, tasks } = await mountLauncher({ runCalls, groupSplits, splitCalls });
+
+  view.split(view.visible().findIndex((c) => c.id === "group"), cx);
+  await tasks.at(-1)(cx);
+
+  assert.equal(groupSplits.length, 1, "the split goes through the group's own split action");
+  assert.deepEqual(splitCalls, [], "no primary Chat is launched beside it");
+  assert.deepEqual(runCalls.filter(([command]) => command === "tab.new"), [], "nothing opens in a new tab");
+});
+
+test("new-chat.group opens a Group Chat before the Registry answers", async () => {
+  const runCalls = [], tasks = [];
+  const commands = ["group"];
+  const NewChat = loadNewChat({
+    ...loadProviderHelpers(),
+    exec: async (_command, args) => args[0].endsWith("registry.mjs")
+      ? { code: 0, stdout: JSON.stringify(records), stderr: "" }
+      : { code: 0, stdout: "", stderr: "" },
+    readTextFile: async () => null,
+    run: (...args) => runCalls.push(args),
+    splitNewGroup: async () => {},
+    fs: { mkdir: async () => {}, writeFile: async () => {} },
+    props: () => ({ role: "commands" }),
+    focused: () => ({ cwd: "/work/repo", space: "space-1", pane: "pane-1" }),
+    spaces: () => [{ id: "space-1", folder: "/work/repo", machine: null }],
+    nextCommand: async () => {
+      const command = commands.shift();
+      if (command) return command;
+      throw new Error("end command loop");
+    },
+  });
+  const view = new NewChat();
+  const cx = { spawn: (task) => tasks.push(task), timer: { after() {}, every() {} }, focus_handle: () => ({ focus() {} }), notify() {} };
+
+  view.init({}, cx);
+  await tasks[0](cx);
+  await Promise.allSettled([tasks[1](cx)]);
+
+  const tab = runCalls.find(([command]) => command === "tab.new");
+  assert.equal(tab?.[1]?.props?.mode, "group");
+  assert.match(tab?.[1]?.props?.chat ?? "", /^g-[0-9a-f]{8}$/);
+});
+
+test("the launcher comes back on the last choice, a Group Chat included", async () => {
+  const { view } = await mountLauncher({ last: "group" });
+  assert.equal(view.visible()[view.selected(view.visible())].id, "group", "⌘I opens where it was left");
+
+  const other = await mountLauncher({ last: "codex" });
+  assert.equal(other.view.visible()[other.view.selected(other.view.visible())].id, "codex");
 });

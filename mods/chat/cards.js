@@ -13,7 +13,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { absTime, alpha, baseName, count, duration, fileChip, icon, money, plural, relTime, shortPath, skillsOf, spinner, thumbnail, typedText, unwrapHc, PROVIDER_NAMES, providerIcon } from "./util.js";
 import { blocks, copyButton, diffView, markdown, outputBox, prose, textDiff } from "./rich.js";
-import { cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "./rows.js";
+import { cardLive, defaultOpen, groupCards, groupContextLabel, groupSummary, latestAgentTool } from "./rows.js";
 import { SPACE } from "./space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips } from "./tool-format.js";
@@ -245,7 +245,25 @@ function user(it, c) {
     .child(v_flex().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised)
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
-      .children([images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)));
+      .children([groupContextChip(it, c), images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)));
+}
+
+// The Group Chat context a member was sent, folded into one collapsed chip: the
+// raw block stays one click away for debugging, never in the bubble's reading.
+function groupContextChip(it, c) {
+  const group = it.groupContext;
+  if (!group) return null;
+  const t = c.t;
+  const key = `group-context:${it.id}`;
+  const open = c.expanded.has(key);
+  return v_flex().gap(3).child(h_flex().id(`group-context-${it.id}`).flex_none().gap(5).items_center().rounded(6).px(7).py(2)
+    .bg(alpha(t.accent, 0.10)).text_color(t.accent).text_size(11).cursor_pointer().hover((s) => s.bg(alpha(t.accent, 0.18)))
+    .on_click((_e, cx) => c.toggle(key, cx))
+    .child(icon("message", 11))
+    .child(div().max_w(240).truncate().child(groupContextLabel(group.count)))
+    .child(icon(open ? "chevron-up" : "chevron-down", 10)))
+    .when(open, (e) => e.child(div().pl(6).text_size(12.5).line_height("19px").text_color(t.muted)
+      .child(prose(`group-context-${it.id}-body`, group.context || " ", c.openLink))));
 }
 
 // The key in `c.expanded` that opens a message's i-th skill.

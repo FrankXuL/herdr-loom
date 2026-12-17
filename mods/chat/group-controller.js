@@ -10,7 +10,7 @@
 // the injected `GroupStore` io and `files`, time through `now`.
 
 import { stripClientEnvelopes } from "./autonomous-delegation.js";
-import { stripGroupContext } from "./group-context.js";
+import { composeGroupMessage, encodeGroupContext, loadGroupContextLimits, stripGroupContext } from "./group-context.js";
 
 const WORKING = new Set(["starting", "running"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -113,11 +113,38 @@ export function readableMemberText(text) {
   return stripGroupContext(stripClientEnvelopes(text));
 }
 
+// The host's own `/command` a prompt starts with, or null. Same lead the bundled
+// host parses (`parseBuiltin`), so a command stays at index 0 of the send.
+export function commandName(text) {
+  const m = /^\/([A-Za-z][\w:-]*)(?:\s|$)/.exec(String(text ?? "").trim());
+  return m ? m[1] : null;
+}
+
+// Host builtins that switch or trim session state rather than converse. Their
+// commands carry no conversation to share, so an imageless one travels bare.
+const HOST_BUILTINS = new Set([
+  "new", "clear", "compact", "reload", "name", "resume", "fork",
+  "model", "thinking", "fast", "copy", "transcript", "tui", "login", "settings", "scoped-models",
+]);
+
+// Whether a prompt is a host `/builtin`. A warm member's own command list is
+// authoritative; a cold one still names the builtins every host ships.
+export function hostBuiltin(text, commands = []) {
+  const name = commandName(text);
+  if (!name) return false;
+  const known = (Array.isArray(commands) ? commands : []).find((command) => command?.name === name);
+  return known ? known.source === "builtin" : HOST_BUILTINS.has(name);
+}
+
+// `/new` (or its `/clear` alias) starts a native conversation the Group Chat's
+// context block never entered, so the member's cursor restarts from zero.
+const isSessionReset = (name) => name === "new" || name === "clear";
+
 // The Group Chat's runtime: the roster's warm hosts, the Member Turns they
 // serve, and the composer-facing view of both. One instance owns one `groupId`;
 // the snapshot (`GroupStore`) is the durable half, this is the live half.
 export class GroupController {
-  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, io = null, files = null }) {
+  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, io = null, files = null, settingsFile = null, limits = null }) {
     this.groupId = groupId;
     this.cwd = cwd;
     this.store = store;
@@ -126,14 +153,24 @@ export class GroupController {
     this.onChange = onChange;
     this.io = io;
     this.filesProvider = files;
+    this.settingsFile = settingsFile;
+    this.limits = limits;
     this.onPromote = null;
     this.runtime = new Map(); // memberId → {host, starting, dialog, waiting}
+    // A Peek dialog sends into the member's own host, not the Group Chat: its
+    // turns flow back under the run id the host gives them (`x-…`).
+    this.externalPending = new Map(); // runId → {memberId, text}: a Peek turn awaiting its prompt echo
+    this.externalRuns = new Map(); // runId → {memberId, turnId}: the Member Turn it became
     this.closed = false;
     this.shutdownPromise = null;
   }
 
   async load() {
     await this.store.load?.();
+    this.limits ??= await loadGroupContextLimits(
+      async (file) => (file && this.io?.readFile ? this.io.readFile(file) : null),
+      this.settingsFile,
+    );
     return this.state();
   }
 
@@ -229,6 +266,12 @@ export class GroupController {
     if (host) return Promise.resolve(host);
     if (live.starting) return live.starting;
     live.starting = (async () => {
+      // A cold member with no native session file starts a conversation no
+      // Group Chat context ever reached: its first prompt is a full one again.
+      const current = this.member(member.id) ?? member;
+      if (!current.sessionFile && (current.syncedBodySeq ?? 0) > 0) {
+        this.store.update((draft, api) => api.updateMember(member.id, { syncedBodySeq: 0 }));
+      }
       const started = await this.adapter.startHost({
         groupId: this.groupId,
         memberId: member.id,
@@ -244,8 +287,12 @@ export class GroupController {
   }
 
   // One host update: a Member Turn's lifecycle, the member's native session
-  // file, or the dialog it blocks on.
+  // file, a dialog it blocks on, or a turn the person sent from its Peek dialog.
   #update(memberId, update = {}, runId = null) {
+    const member = this.member(memberId);
+    // Promote detaches the member: its own tab's turns never flow back, and no
+    // Group Chat delta reaches it again.
+    if (member?.promoted) return;
     const live = this.runtimeFor(memberId);
     this.runtime.set(memberId, live);
     if (Object.hasOwn(update, "dialog")) live.dialog = update.dialog ?? null;
@@ -253,13 +300,68 @@ export class GroupController {
     if (update.hostExited) live.host = null;
     if (Object.hasOwn(update, "sessionFile")) {
       const file = typeof update.sessionFile === "string" && update.sessionFile ? update.sessionFile : null;
-      const member = this.member(memberId);
       if (file && member && member.sessionFile !== file) {
-        this.store.update((draft, api) => api.updateMember(memberId, { sessionFile: file }));
+        // A replaced native file (/new, or a cold relaunch that lost the old
+        // one) holds none of the context the member was sent: read it all again.
+        const reset = Boolean(member.sessionFile);
+        this.store.update((draft, api) => api.updateMember(memberId, reset ? { sessionFile: file, syncedBodySeq: 0 } : { sessionFile: file }));
       }
     }
-    const patch = memberTurnPatch(update);
-    if (runId && patch) this.#settle(runId, patch);
+    if (update.externalTurn === "start") this.#externalStart(memberId, update);
+    if (runId && this.externalPending.has(runId) && typeof update.text === "string") {
+      const pending = this.externalPending.get(runId);
+      pending.text = readableMemberText(update.text);
+      if (pending.text.trim()) this.#recordExternal(runId);
+    }
+    if (runId && this.externalRuns.has(runId)) {
+      const entry = this.externalRuns.get(runId);
+      const patch = memberTurnPatch(update);
+      if (patch && patch.status !== "running") {
+        this.externalRuns.delete(runId);
+        this.#settle(entry.turnId, patch);
+      }
+    } else {
+      if (runId && TERMINAL.has(update.status)) this.externalPending.delete(runId);
+      const patch = memberTurnPatch(update);
+      if (runId && patch) this.#settle(runId, patch);
+    }
+    this.onChange();
+  }
+
+  // A Peek dialog's own turn reached the member's host: it is a Member Turn of
+  // the Group Chat too, appended where the shared timeline stands now.
+  #externalStart(memberId, update) {
+    const runId = update?.runId;
+    if (!runId) return;
+    const member = this.member(memberId);
+    if (!member || member.status !== "open") return;
+    this.externalPending.set(runId, { memberId, text: readableMemberText(update.text) });
+    if (this.externalPending.get(runId).text.trim()) this.#recordExternal(runId);
+  }
+
+  #recordExternal(runId) {
+    const pending = this.externalPending.get(runId);
+    if (!pending) return;
+    const member = this.member(pending.memberId);
+    // A host builtin is not a conversation turn (a `/skill:` still is), and a
+    // closed or promoted member has left the Group Chat's shared body.
+    if (!member || member.status !== "open" || member.promoted || !pending.text.trim()
+      || hostBuiltin(pending.text, this.commands(pending.memberId))) {
+      this.externalPending.delete(runId);
+      return;
+    }
+    let turn = null;
+    this.store.update((draft, api) => {
+      turn = api.addTurn({ memberId: pending.memberId, text: pending.text });
+      if (!turn) return;
+      api.settleTurn(turn.id, { external: true });
+      // The host already echoed this prompt: it was accepted, so it enters the
+      // shared body at this point in the timeline.
+      api.acceptTurn(turn.id);
+    });
+    if (!turn) return;
+    this.externalPending.delete(runId);
+    this.externalRuns.set(runId, { memberId: pending.memberId, turnId: turn.id });
     this.onChange();
   }
 
@@ -301,14 +403,37 @@ export class GroupController {
     this.onChange();
     if (!turn) throw new Error(`${member.label} cannot take this prompt`);
 
+    // A cold member with no native session file starts a conversation no Group
+    // Chat context ever reached: its first prompt is a full one again. A warm
+    // host whose provider never reports a file keeps its cursor.
+    if (!this.warm(member.id) && !member.sessionFile && (member.syncedBodySeq ?? 0) > 0) {
+      this.store.update((draft, api) => api.updateMember(member.id, { syncedBodySeq: 0 }));
+    }
+    // The shared body behind this prompt: everything the member has not seen,
+    // appended after the person's text so index 0 stays the `/builtin` or
+    // `/skill` the host parses. A zero delta and an imageless host command
+    // travel bare. It is read before any await, so two parallel sends see one
+    // state and neither can swallow the other's turn.
+    const current = this.member(member.id) ?? member;
+    const builtin = hostBuiltin(body, this.commands(member.id));
+    const envelope = encodeGroupContext({
+      snapshot: this.state(), member: current, limits: this.limits ?? {}, builtin, images: files,
+    });
+    const outbound = composeGroupMessage(body, envelope?.text ?? null);
+
     try {
       const host = await this.#hostFor(member);
       if (this.closed) throw new Error("This Group Chat is closing");
-      const data = await host.send({ runId: turn.id, text: body, images: files, mode });
+      const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
       let accepted = null;
       await this.store.update((draft, api) => {
         accepted = api.acceptTurn(turn.id);
         if (accepted && accepted.status === "starting" && data?.disposition !== "queued") accepted.status = "running";
+        // The cursor moves only now that the host took the prompt, and only as
+        // far as this envelope actually carried.
+        const command = commandName(body);
+        if (isSessionReset(command)) api.updateMember(member.id, { syncedBodySeq: 0 });
+        else if (envelope) api.updateMember(member.id, { syncedBodySeq: Math.max(current.syncedBodySeq ?? 0, envelope.snapshotBodySeq) });
       });
       this.onChange();
       return accepted ?? turn;
@@ -477,6 +602,10 @@ export class GroupController {
     const live = this.runtimeFor(id);
     const terminal = live.host?.address ?? null;
     live.host = null;
+    // The member leaves the shared body: its Peek turns stop flowing back and no
+    // later delta reaches its own tab.
+    for (const [runId, entry] of this.externalRuns) if (entry.memberId === id) this.externalRuns.delete(runId);
+    for (const [runId, pending] of this.externalPending) if (pending.memberId === id) this.externalPending.delete(runId);
     this.store.update((draft, api) => api.updateMember(id, { promoted: true }));
     const promoted = { ...member, promoted: true, sessionFile: member.sessionFile ?? null, terminal };
     this.onPromote?.(promoted);

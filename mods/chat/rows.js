@@ -12,6 +12,33 @@
 // - an extension's notify repeated word for word (after a resume) shows once.
 // Pure: the view calls it on every render (O(items + runs), or O(items) without runs).
 
+import { foldClientEnvelopes } from "./autonomous-delegation.js";
+import { foldGroupContext } from "./group-context.js";
+
+const GROUP_MARKER = "[[herdr:group-context";
+
+// A timeline item with its client directive envelopes folded away. A Group Chat
+// context envelope becomes a collapsed chip (`groupContext`) instead: the raw
+// block stays inside it for the chip's one click, never in the bubble's text.
+export function visibleItem(item) {
+  let text = foldClientEnvelopes(item.text);
+  let groupContext = null;
+  if (typeof text === "string" && text.includes(GROUP_MARKER)) {
+    const folded = foldGroupContext(text);
+    text = folded.text;
+    if (folded.context) groupContext = { count: folded.count, context: folded.context };
+  }
+  if (text === item.text && !groupContext) return item;
+  return { ...item, text, ...(groupContext ? { groupContext } : {}) };
+}
+
+// The chip's label: how many entries the envelope carried.
+export function groupContextLabel(count) {
+  const n = Number.isInteger(count) && count > 0 ? count : 0;
+  if (!n) return "Group context";
+  return `Group context · ${n} message${n === 1 ? "" : "s"}`;
+}
+
 export function visible(it) {
   if (it.kind === "assistant") {
     if (it.text?.trim() || it.error) return true; // streaming with no text yet: the activity row says so

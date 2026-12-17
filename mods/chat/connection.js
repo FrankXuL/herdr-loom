@@ -979,7 +979,17 @@ export function groupAdapter({ cx, cwd, groupId }) {
     }
   }
 
-  return { installedProviders: listProviders, now: () => Date.now(), startHost };
+  // Promote (`↗ Tab`): the member's warm host stops being a Group Member and
+  // becomes a normal top-level Chat host (spec #34 2C). Labels are how the
+  // workbench finds a host — and `key=` removes one — so this is a single
+  // `hc label`: role=host, group cleared.
+  async function relabelHost(address) {
+    if (typeof address !== "string" || !address) return;
+    const result = await hc(["label", address, "herdr-chat.role=host", "herdr-chat.group="]);
+    if (result.code !== 0) throw new Error((result.stderr || result.stdout).trim() || `hc label ${address} failed`);
+  }
+
+  return { installedProviders: listProviders, now: () => Date.now(), startHost, relabelHost };
 }
 
 /** Where the person's settings live (README "Configuration"); install never writes it. */

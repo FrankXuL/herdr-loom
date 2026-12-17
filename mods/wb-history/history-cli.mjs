@@ -9,11 +9,15 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { groupFileName, normalizeGroupSnapshot } from "../chat/groups.js";
+import { stripGroupContext } from "../chat/group-context.js";
 
 const execFile = promisify(nodeExecFile);
 const HISTORY_DRIVERS = new Set(["claude-jsonl", "codex-jsonl", "agy-jsonl", "pi-jsonl", "myflicker-jsonl"]);
+const GROUP_PROVIDER = "groups";
 const MAX_FIRST_MESSAGE = 200;
 const MAX_PREVIEW_TEXT = 1600;
+const MAX_GROUP_BODY = 4000;
 const MAX_INDEX_BYTES = 2 * 1024 * 1024;
 
 const defaultAppHome = () => path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -107,6 +111,10 @@ const UNCLOSED_LEADING_CONTEXT_RE = /^\s*<(system-reminder|CONTEXT_SUMMARY|SYSTE
 export function stripInjectedContext(value) {
   let text = String(value ?? "");
   if (!text) return "";
+  // Group Chat context envelopes are injected into native provider transcripts too
+  // (members read their own copy), so every history/search surface strips them the
+  // same way the Group Chat timeline does.
+  text = stripGroupContext(text);
   text = text.replace(INJECTED_CONTEXT_BLOCK_RE, "\n");
   if (UNCLOSED_LEADING_CONTEXT_RE.test(text)) return "";
   return text.replace(/\n{3,}/g, "\n\n").trim();
@@ -918,10 +926,120 @@ function isEmptySession(session) {
   return !session.title && !session.firstMessage && session.messageCount === 0;
 }
 
+function groupsDir(appHome) {
+  return path.join(appHome, "data", "herdr-chat", "groups");
+}
+
+// A native history id without asking the provider registry: Codex keeps its
+// thread id inside the rollout filename, every other driver's leaf is the id.
+function nativeSessionId(provider, reference) {
+  const leaf = String(reference ?? "").split(/[\\/]/).pop() ?? "";
+  if (!leaf) return null;
+  if (provider === "codex") {
+    return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl)?$/i.exec(leaf)?.[1] ?? null;
+  }
+  return leaf.replace(/\.(?:db|jsonl)$/i, "") || null;
+}
+
+function groupBody(snapshot) {
+  const parts = [];
+  for (const turn of snapshot.turns) {
+    const prompt = stripGroupContext(turn.text).trim();
+    if (prompt) parts.push(prompt);
+    const reply = typeof turn.result === "string" ? stripGroupContext(turn.result).trim() : "";
+    if (reply) parts.push(reply);
+  }
+  return trimText(parts.join("\n\n"), MAX_GROUP_BODY);
+}
+
+function groupMatchesQuery(row, query) {
+  if (!query) return true;
+  const needle = query.toLocaleLowerCase();
+  return [row.id, row.title, row.firstMessage, row.cwd, row.body, ...row.members.map((member) => member.label)]
+    .some((value) => String(value ?? "").toLocaleLowerCase().includes(needle));
+}
+
+// Every Group Chat snapshot below `groups/`, plus the native session files of its
+// unpromoted members: those transcripts are fragments of the group conversation,
+// not standalone history, so they are hidden from every filter.
+async function readGroupSnapshots(appHome) {
+  const directory = groupsDir(appHome);
+  let entries;
+  try { entries = await fs.readdir(directory, { withFileTypes: true }); } catch { return { groups: [], suppressed: [] }; }
+  const groups = [];
+  const suppressed = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const groupId = entry.name.slice(0, -".json".length);
+    let raw = null;
+    try { raw = JSON.parse(await fs.readFile(path.join(directory, entry.name), "utf8")); } catch { continue; }
+    // Corrupt or future-versioned files are not this build's history: skip, never fail the list.
+    const snapshot = normalizeGroupSnapshot(raw, { id: groupId });
+    if (!snapshot) continue;
+    groups.push(snapshot);
+    for (const member of snapshot.members) {
+      if (member.promoted === true || !member.sessionFile) continue;
+      suppressed.push({ provider: member.provider, sessionFile: member.sessionFile });
+    }
+  }
+  return { groups, suppressed };
+}
+
+async function groupRows(snapshotList, cwd) {
+  const rows = [];
+  for (const snapshot of snapshotList) {
+    if (!snapshot.cwd || !await sameCwd(snapshot.cwd, cwd)) continue;
+    const firstTurn = snapshot.turns.find((turn) => stripGroupContext(turn.text).trim());
+    const firstMessage = firstTurn ? trimText(stripGroupContext(firstTurn.text), MAX_FIRST_MESSAGE) : "";
+    rows.push({
+      kind: "group",
+      id: snapshot.id,
+      groupId: snapshot.id,
+      chat: snapshot.id,
+      provider: GROUP_PROVIDER,
+      cwd: snapshot.cwd,
+      title: snapshot.title ?? (firstMessage || null),
+      firstMessage,
+      body: groupBody(snapshot),
+      members: snapshot.members.map((member) => ({
+        label: member.label,
+        provider: member.provider,
+        status: member.status,
+        promoted: member.promoted,
+      })),
+      updatedAt: snapshot.updatedAt,
+      messageCount: snapshot.turns.length,
+      turnCount: snapshot.turns.length,
+    });
+  }
+  return rows;
+}
+
+// Both `realpath` and provider session-id matching, so a symlinked or copied
+// member transcript cannot leak back into single-provider history.
+async function suppressedSession(suppressed) {
+  if (!suppressed.length) return () => false;
+  const paths = new Set();
+  const ids = new Set();
+  for (const entry of suppressed) {
+    const resolved = await normalizeCwd(entry.sessionFile);
+    if (resolved) paths.add(resolved);
+    const id = nativeSessionId(entry.provider, entry.sessionFile);
+    if (id) ids.add(`${entry.provider}\u0000${id}`);
+  }
+  return async (session) => {
+    const resolved = await normalizeCwd(session.sessionRef);
+    if (resolved && paths.has(resolved)) return true;
+    const id = nativeSessionId(session.provider, session.sessionRef);
+    return Boolean(id && ids.has(`${session.provider}\u0000${id}`));
+  };
+}
+
 function sessionMatchesQuery(session, query) {
   if (!query) return true;
   const needle = query.toLocaleLowerCase();
-  return [session.id, session.provider, session.cwd, session.title, session.firstMessage, session.sessionRef]
+  return [session.id, session.provider, session.cwd, session.title, session.firstMessage, session.sessionRef, session.body,
+    ...(session.members ?? []).map((member) => member.label)]
     .some((value) => String(value ?? "").toLocaleLowerCase().includes(needle));
 }
 
@@ -933,31 +1051,45 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
   if (!Number.isSafeInteger(max) || max < 1) throw new Error("--limit must be a positive integer");
   const context = registryContext ?? await providerContext(appHome);
   const records = historyProviders(context.providers);
-  const selected = kind === "all" ? records : records.filter((record) => record.id === kind);
-  if (!selected.length) throw new Error(`unsupported provider: ${provider}`);
-  const results = await Promise.all(selected.map(async (record) => {
-    const roots = historyRoots(record, { home, env, paths: context.paths });
-    const root = roots[0];
-    const driver = record.history.driver;
-    if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id);
-    if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id);
-    if (driver === "agy-jsonl") {
-      const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
-      return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
+  const selected = kind === GROUP_PROVIDER ? [] : kind === "all" ? records : records.filter((record) => record.id === kind);
+  if (!selected.length && kind !== GROUP_PROVIDER) throw new Error(`unsupported provider: ${provider}`);
+  const [groupData, results] = await Promise.all([
+    readGroupSnapshots(appHome),
+    Promise.all(selected.map(async (record) => {
+      const roots = historyRoots(record, { home, env, paths: context.paths });
+      const root = roots[0];
+      const driver = record.history.driver;
+      if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id);
+      if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id);
+      if (driver === "agy-jsonl") {
+        const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
+        return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
+      }
+      if (driver === "pi-jsonl") return listPi(normalizedCwd, root, record.id);
+      if (driver === "myflicker-jsonl") {
+        return listMyFlicker(normalizedCwd, cwd, record.id, {
+          projectsRoots: roots,
+          paths: context.paths,
+        });
+      }
+      return [];
+    })),
+  ]);
+  const hidden = await suppressedSession(groupData.suppressed);
+  const needle = String(query ?? "").trim();
+  const sessions = [];
+  for (const session of results.flat()) {
+    if (isEmptySession(session) || await hidden(session)) continue;
+    if (sessionMatchesQuery(session, needle)) sessions.push(session);
+  }
+  if (kind === "all" || kind === GROUP_PROVIDER) {
+    for (const row of await groupRows(groupData.groups, normalizedCwd)) {
+      if (groupMatchesQuery(row, needle)) sessions.push(row);
     }
-    if (driver === "pi-jsonl") return listPi(normalizedCwd, root, record.id);
-    if (driver === "myflicker-jsonl") {
-      return listMyFlicker(normalizedCwd, cwd, record.id, {
-        projectsRoots: roots,
-        paths: context.paths,
-      });
-    }
-    return [];
-  }));
-  return results.flat()
-    .filter((session) => !isEmptySession(session))
-    .filter((session) => sessionMatchesQuery(session, String(query ?? "").trim()))
-    .sort((a, b) => b.updatedAt - a.updatedAt || a.provider.localeCompare(b.provider) || a.sessionRef.localeCompare(b.sessionRef))
+  }
+  return sessions
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.provider.localeCompare(b.provider)
+      || String(a.id ?? a.sessionRef ?? "").localeCompare(String(b.id ?? b.sessionRef ?? "")))
     .slice(0, max);
 }
 
@@ -1027,11 +1159,31 @@ async function readAgyDatabase(file, retain, historyDisplay = null) {
   return collector;
 }
 
+async function previewGroup({ ref, count, appHome }) {
+  const file = path.join(groupsDir(appHome), groupFileName(ref));
+  let raw = null;
+  try { raw = JSON.parse(await fs.readFile(file, "utf8")); } catch { raw = null; }
+  const snapshot = normalizeGroupSnapshot(raw, { id: ref });
+  if (!snapshot) throw new Error(`group chat preview requires a readable snapshot: ${ref}`);
+  const recent = count > 0 ? snapshot.turns.slice(-count) : [];
+  const turns = [];
+  for (const turn of recent) {
+    // Snapshots store stripped text already; strip again so a hand-edited or
+    // older file can never surface raw protocol markers in a preview.
+    const prompt = stripGroupContext(turn.text).trim();
+    if (prompt) turns.push({ role: "user", text: trimText(prompt, MAX_PREVIEW_TEXT) });
+    const reply = typeof turn.result === "string" ? stripGroupContext(turn.result).trim() : "";
+    if (reply) turns.push({ role: "assistant", text: trimText(reply, MAX_PREVIEW_TEXT) });
+  }
+  return { provider: GROUP_PROVIDER, ref, turns };
+}
+
 export async function previewSession({ provider, ref, turns = 8, home = os.homedir(), env = process.env, appHome = defaultAppHome(), registryContext = null } = {}) {
   const kind = normalizeProvider(provider);
   if (typeof ref !== "string" || !ref) throw new Error("preview requires --ref REF");
   const count = Number(turns);
   if (!Number.isSafeInteger(count) || count < 0) throw new Error("--turns must be a non-negative integer");
+  if (kind === GROUP_PROVIDER) return previewGroup({ ref, count, appHome });
   const context = registryContext ?? await providerContext(appHome);
   const record = historyProviders(context.providers).find((item) => item.id === kind);
   if (!record) throw new Error(`preview requires a provider with a supported history driver: ${kind}`);

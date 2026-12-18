@@ -513,19 +513,27 @@ test("a permission card shows the command it would run and the change it would a
   assert.match(allText(textual), /textdiff:approval-run-g:/, "a host that sends the diff as text still renders it");
 });
 
-test("a Delegation Run's rail carries its Provider's tint; amber blocked and red failure still win", () => {
-  const railOf = (run) => allNodes(render(run)).find((node) => node._id === `delegation-rail-${run.id}`)?._props?.border_color?.[0];
-  const base = { id: "run-r", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Work", status: "running" };
+test("a Delegation Run's avatar carries its Provider's tint; amber blocked and red failure mark both avatar and bubble", () => {
+  const avatarBgOf = (run) => allNodes(render(run)).find((node) => node._id === `delegation-avatar-${run.id}`)?._props?.bg?.[0];
+  const bubbleBorderOf = (run) => allNodes(render(run)).find((node) => node._id === `delegation-bubble-${run.id}`)?._props?.border_color?.[0];
+  const base = { id: "run-r", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Work", status: "running", streamText: "working" };
 
-  assert.equal(railOf(base), theme.ansi4, "codex reads as its own tint");
-  assert.equal(railOf({ ...base, id: "run-c", provider: "claude" }), theme.ansi5, "claude as its own");
-  assert.equal(railOf({ ...base, id: "run-p", provider: "pi" }), theme.ansi6);
-  assert.equal(railOf({ ...base, id: "run-u", provider: "custom" }), theme.accent, "an unknown Provider falls back to the accent");
-  assert.equal(railOf({
+  assert.equal(avatarBgOf(base), `${theme.ansi4}/0.14`, "codex reads as its own tint");
+  assert.equal(avatarBgOf({ ...base, id: "run-c", provider: "claude" }), `${theme.ansi5}/0.14`, "claude as its own");
+  assert.equal(avatarBgOf({ ...base, id: "run-p", provider: "pi" }), `${theme.ansi6}/0.14`);
+  assert.equal(avatarBgOf({ ...base, id: "run-u", provider: "custom" }), `${theme.accent}/0.14`, "an unknown Provider falls back to the accent");
+  assert.equal(bubbleBorderOf(base), `${theme.foreground}/0.12`, "a normal turn keeps a neutral bubble outline");
+
+  const blockedRun = {
     ...base, id: "run-b",
     dialog: { id: "dlg", title: "Run it?", choices: [{ id: "allow", kind: "allow", label: "Allow" }] },
-  }), theme.blocked, "a blocked turn is amber whatever its Provider");
-  assert.equal(railOf({ ...base, id: "run-f", status: "failed", error: "boom" }), theme.ansi1, "a failure is red");
+  };
+  assert.equal(avatarBgOf(blockedRun), `${theme.blocked}/0.14`, "a blocked turn's avatar is amber whatever its Provider");
+  assert.equal(bubbleBorderOf(blockedRun), `${theme.blocked}/0.36`, "a blocked turn's bubble turns amber");
+
+  const failedRun = { ...base, id: "run-f", status: "failed", error: "boom" };
+  assert.equal(avatarBgOf(failedRun), `${theme.ansi1}/0.14`, "a failure avatar is red");
+  assert.equal(bubbleBorderOf(failedRun), `${theme.ansi1}/0.28`, "a failure bubble turns red");
 });
 
 test("a card without a pending dialog shows no approval controls", () => {
@@ -586,7 +594,7 @@ test("a card offers Peek and Open as Tab, and drops Open as Tab once promoted or
   assert.equal(inTab.some((node) => node._id === "delegation-peek-run-d"), false,
     "a promoted card points at its tab instead of opening a second Peek");
   assert.match(allText(inTab.find((node) => node._id === "delegation-tab-run-d")), /Open tab/);
-  assert.match(allText(inTab.find((node) => node._id === "delegation-run-d")), /in a tab/,
+  assert.match(allText(inTab.find((node) => node._id === "delegation-head-run-d")), /in a tab/,
     "the card says the session lives in a tab now");
   assert.equal(inTab.some((node) => node._id === "delegation-close-run-d"), false,
     "and offers no Close that would end the tab it now lives in");

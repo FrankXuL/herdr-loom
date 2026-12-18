@@ -158,18 +158,33 @@ test("an approval rides the reply row of the run that owns it", () => {
   assert.equal(byId.get("r1").dialog, undefined, "the prompt bubble never becomes the approval surface");
 });
 
-test("timeline spacing keeps a Delegation Run's turn and its reply apart", () => {
+test("timeline spacing keeps a Delegation Run's turn and its reply apart without double-counting the footer slot", () => {
   const rows = space([
     { id: "a1", kind: "item", item: { id: "a1", kind: "assistant" } },
     { id: "r1", kind: "delegation-prompt", run: { id: "r1" } },
-    { id: "reply-r1", kind: "delegation-reply", run: { id: "r1" } },
-    { id: "reply-r2", kind: "delegation-reply", run: { id: "r2" } },
+    { id: "reply-r1", kind: "delegation-reply", run: { id: "r1", status: "completed", result: "Done" } },
+    { id: "r2", kind: "delegation-prompt", run: { id: "r2" } },
+    { id: "reply-r2", kind: "delegation-reply", run: { id: "r2", status: "starting", text: "Check" } },
+    { id: "r3", kind: "delegation-prompt", run: { id: "r3" } },
   ]);
+  const afterSlot = Math.max(6, SPACE.turn - (SPACE.slotGap + SPACE.slot));
 
+  assert.equal(rows[0].slot, true, "an assistant turn before a delegation carries its slot");
   assert.equal(rows[0].gap, SPACE.first);
-  assert.equal(rows[1].gap, SPACE.turn, "a @member prompt opens a turn");
+  assert.equal(rows[1].gap, afterSlot, "the following prompt deducts the assistant footer slot");
+  assert.equal(rows[2].slot, true, "a settled delegation reply reserves its trailing slot once");
   assert.equal(rows[2].gap, SPACE.reply, "its reply follows the prompt like an answer");
-  assert.equal(rows[3].gap, SPACE.block, "two member replies are blocks of one stretch");
+  assert.equal(rows[3].gap, afterSlot, "the next prompt deducts the reply's slot instead of doubling the gap");
+  assert.equal(rows[4].slot, false, "an empty starting reply renders no slot and reserves none");
+  assert.equal(rows[5].gap, SPACE.turn, "without a preceding slot the full turn gap applies");
+
+  const consecutive = space([
+    { id: "reply-a", kind: "delegation-reply", run: { id: "a", status: "completed", result: "1" } },
+    { id: "reply-b", kind: "delegation-reply", run: { id: "b", status: "starting" } },
+    { id: "reply-c", kind: "delegation-reply", run: { id: "c", status: "completed", result: "2" } },
+  ]);
+  assert.equal(consecutive[1].gap, 6, "consecutive replies keep a clean floor below the preceding slot");
+  assert.equal(consecutive[2].gap, SPACE.block, "two member replies without a slot are blocks of one stretch");
 });
 
 // ---- rendering seam: elements, not source text -------------------------------
@@ -253,20 +268,31 @@ function render(row, ctx) {
 const promptRow = (run, extra = {}) => ({ id: run.id, kind: "delegation-prompt", run, latest: true, ...extra });
 const replyRow = (run, extra = {}) => ({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true, ...extra });
 
-test("a delegation prompt is a right-aligned bubble with its @member badge and full text", () => {
-  const run = {
+test("a delegation prompt is a right-aligned accent-tinted bubble with inline short prompts and stacked complex prompts", () => {
+  const stacked = {
     id: "run-a", ts: 9_000, provider: "codex", label: "codex #2", status: "running", external: true,
     text: "First line of the instruction\nSecond line, never clipped",
   };
-  const element = render(promptRow(run), context());
+  const stackedEl = render(promptRow(stacked), context());
 
-  const bubble = allNodes(element).find((node) => node._id === "delegation-prompt-run-a");
-  assert.ok(bubble, "the bubble has its own element id");
-  assert.match(allText(element), /provider-icon:codex/);
-  assert.match(allText(element), /@codex #2/, "the leading badge names the @member");
-  assert.match(allText(element), /from Peek/, "a run started in Peek says so");
-  assert.match(allText(element), /First line of the instruction/);
-  assert.match(allText(element), /Second line, never clipped/, "the instruction is never truncated");
+  const stackedBubble = allNodes(stackedEl).find((node) => node._id === "delegation-prompt-run-a");
+  assert.ok(stackedBubble, "the bubble has its own element id");
+  assert.equal(stackedBubble._props.bg?.[0], `${theme.accent}/0.11`, "user prompt uses an accent-tinted bubble fill instead of invisible raised");
+  assert.equal(stackedBubble._props.border_color?.[0], `${theme.accent}/0.22`, "user prompt keeps a subtle accent border across themes");
+  assert.equal(stackedBubble._props.rounded_br?.[0], 5);
+  assert.match(allText(stackedEl), /provider-icon:codex/);
+  assert.match(allText(stackedEl), /@codex #2/, "the leading badge names the @member");
+  assert.match(allText(stackedEl), /from Peek/, "a run started in Peek says so");
+  assert.match(allText(stackedEl), /First line of the instruction/);
+  assert.match(allText(stackedEl), /Second line, never clipped/, "the instruction is never truncated");
+  assert.equal(stackedBubble._children.length >= 2, true, "multiline/external prompts stack badge and body");
+
+  const shortRun = { id: "run-s", ts: 9_000, provider: "codex", label: "codex #2", status: "running", text: "进度怎么样" };
+  const shortEl = render(promptRow(shortRun), context());
+  const shortBubble = allNodes(shortEl).find((node) => node._id === "delegation-prompt-run-s");
+  assert.equal(shortBubble._children.length, 1, "short single-line @member prompt places pill and instruction inline in one row");
+  assert.equal(shortBubble._children[0]._props.gap?.[0], 8);
+  assert.match(allText(shortBubble._children[0]), /@codex #2.*进度怎么样/);
 });
 
 test("a delegation prompt carries its Quote Chips and attached images", () => {
@@ -295,21 +321,38 @@ test("a Group Turn's { name, path } image renders by its real path, never [objec
   assert.doesNotMatch(allText(element), /\[object Object\]/);
 });
 
-test("a delegation reply renders inline Markdown on a 2px rail that follows the run's state", () => {
-  const railOf = (run) => {
-    const el = render(replyRow(run), context());
-    return allNodes(el).find((node) => node._id === `delegation-rail-${run.id}`)?._props.border_color?.[0];
-  };
-  const normal = { id: "run-n", provider: "codex", label: "codex #1", status: "running", streamText: "Working on it" };
+test("a delegation reply renders inside a left-aligned rounded bubble with semantic avatar and state borders", () => {
+  const nodesOf = (run, ctx) => allNodes(render(replyRow(run), ctx ?? context()));
+  const avatarBgOf = (run) => nodesOf(run).find((node) => node._id === `delegation-avatar-${run.id}`)?._props.bg?.[0];
+  const avatarBorderOf = (run) => nodesOf(run).find((node) => node._id === `delegation-avatar-${run.id}`)?._props.border_color?.[0];
+  const bubbleBorderOf = (run) => nodesOf(run).find((node) => node._id === `delegation-bubble-${run.id}`)?._props.border_color?.[0];
+  const normal = { id: "run-n", sessionId: "s-1", provider: "codex", label: "codex #1", status: "running", streamText: "Working on it" };
   const blocked = { ...normal, id: "run-b", dialog: { id: "d", title: "Allow?", message: "", choices: [] } };
   const failed = { ...normal, id: "run-f", status: "failed", error: "Provider exited" };
+  const claude = { ...normal, id: "run-c", provider: "claude" };
 
-  assert.equal(railOf(normal), theme.ansi4, "a normal reply wears its Provider's tint");
-  assert.equal(railOf({ ...normal, id: "run-c", provider: "claude" }), theme.ansi5, "each Provider reads as itself");
-  assert.equal(railOf(blocked), theme.blocked, "a blocked reply turns amber");
-  assert.equal(railOf(failed), theme.ansi1, "a failed reply turns red");
+  assert.equal(nodesOf(normal).some((node) => node._id === "delegation-rail-run-n"), false, "no raw vertical rail wrapper");
+  assert.equal(avatarBgOf(normal), `${theme.ansi4}/0.14`, "a normal avatar wears its Provider's tint");
+  assert.equal(avatarBorderOf(normal), `${theme.ansi4}/0.28`);
+  assert.equal(avatarBgOf(claude), `${theme.ansi5}/0.14`, "each Provider reads as itself");
+  assert.equal(bubbleBorderOf(normal), `${theme.foreground}/0.12`, "normal reply bubble uses a subtle neutral border");
+  assert.equal(avatarBgOf(blocked), `${theme.blocked}/0.14`, "a blocked avatar turns amber");
+  assert.equal(bubbleBorderOf(blocked), `${theme.blocked}/0.36`, "a blocked reply bubble wears an amber border");
+  assert.equal(avatarBgOf(failed), `${theme.ansi1}/0.14`, "a failed avatar turns red");
+  assert.equal(bubbleBorderOf(failed), `${theme.ansi1}/0.28`, "a failed reply bubble wears a red border");
+
+  const warm = { id: "s-1", status: "open", promoted: false };
+  const warmNodes = nodesOf(normal, context({ delegationSession: () => warm }));
+  const speakerPill = warmNodes.find((node) => node._id === "delegation-run-n");
+  const headRow = warmNodes.find((node) => node._id === "delegation-head-run-n");
+  assert.ok(speakerPill?._props.hover, "only the compact speaker pill hovers/highlights");
+  assert.ok(speakerPill?.onClick, "clicking the compact speaker pill jumps to Peek");
+  assert.equal(headRow?._props.hover, undefined, "the full-width header row never highlights as a grey bar");
+  assert.equal(Object.hasOwn(headRow ?? {}, "onClick"), false);
 
   const element = render(replyRow(normal), context());
+  const bubble = allNodes(element).find((node) => node._id === "delegation-bubble-run-n");
+  assert.equal(bubble?._props.rounded_tl?.[0], 5);
   assert.match(allText(element), /provider-icon:codex/);
   assert.match(allText(element), /codex #1/);
   assert.match(allText(element), /Working/);
@@ -442,15 +485,29 @@ test("a permission stays inline with full details, while a complex question poin
   assert.equal(allNodes(question).some((node) => typeof node._id === "string" && node._id.startsWith("delegation-choice-")), false);
 });
 
-test("the Primary Agent reply grows a speaker header once the Chat has delegations", () => {
+test("user and Primary Agent messages both render as rounded bubbles, with a speaker header only once delegations exist", () => {
+  const userEl = cardsModule.item({ id: "u1", kind: "user", ts: 400, text: "hello" }, { ...context(), provider: "codex" });
+  const userBubble = allNodes(userEl).find((node) => node._id === "user-bubble-u1");
+  assert.ok(userBubble, "ordinary user message renders inside an identifiable rounded bubble");
+  assert.equal(userBubble._props.bg?.[0], `${theme.accent}/0.11`);
+  assert.equal(userBubble._props.border_color?.[0], `${theme.accent}/0.22`);
+  assert.equal(userBubble._props.rounded_br?.[0], 5);
+
   const item = { id: "a1", kind: "assistant", ts: 500, text: "answer" };
   const element = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, true);
   const text = allText(element);
   assert.match(text, /provider-icon:codex/);
   assert.match(text, /Primary Agent/);
+  const multiBubble = allNodes(element).find((node) => node._id === "assistant-bubble-a1");
+  assert.ok(multiBubble, "multi-agent Primary Agent reply renders in a rounded bubble");
+  assert.equal(multiBubble._props.border_color?.[0], `${theme.foreground}/0.12`);
+  assert.equal(multiBubble._props.rounded_tl?.[0], 5);
 
   const bare = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, false);
   assert.doesNotMatch(allText(bare), /Primary Agent/, "a pure Primary Chat stays headerless");
+  const bareBubble = allNodes(bare).find((node) => node._id === "assistant-bubble-a1");
+  assert.ok(bareBubble, "a pure Primary Chat answer also renders in a left-aligned rounded bubble");
+  assert.equal(bareBubble._props.bg?.[0], `${theme.foreground}/0.04`);
 });
 
 test("a closed Delegated Session's speaker header is not a door back into it", () => {

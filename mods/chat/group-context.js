@@ -21,7 +21,7 @@ const HEAD_RATIO = 2_500 / 4_000;
 const REPLY_HINT_CHARS = 48;
 const ERROR_CHARS = 200;
 
-const MARKER_RE = /^(\*?)\[\[(\/?)herdr:group-context\b/gm;
+const MARKER_RE = /^(\\*)\[\[(\/?)herdr:group-context\b/gm;
 const ENVELOPE_RE = /(?:^|\n)\[\[herdr:group-context v=1[^\n]*\]\]\n[\s\S]*?\n\[\[\/herdr:group-context\]\](?=\n|$)/g;
 const ENVELOPE_ONE_RE = /(?:^|\n)\[\[herdr:group-context v=1[^\n]*\]\]\n[\s\S]*?\n\[\[\/herdr:group-context\]\](?=\n|$)/;
 const HEADER_RE = /(?:^|\n)\[\[herdr:group-context v=1 ([^\n]*)\]\]/;
@@ -32,11 +32,11 @@ const positiveInteger = (value) => (Number.isInteger(value) && value > 0 ? value
 
 // A user prompt that quotes the protocol must never open a second envelope.
 export function escapeGroupContext(text) {
-  return String(text ?? "").replace(MARKER_RE, (_, star, slash) => `\\${star}[[${slash}herdr:group-context`);
+  return String(text ?? "").replace(MARKER_RE, (_, slashes, slash) => `\\${slashes}[[${slash}herdr:group-context`);
 }
 
 export function unescapeGroupContext(text) {
-  return String(text ?? "").replace(/^\\\*?\[\[\/?herdr:group-context\b/gm, (match) => match.slice(1));
+  return String(text ?? "").replace(/^(\\+)(?=\[\[\/?herdr:group-context\b)/gm, (slashes) => slashes.slice(1));
 }
 
 function resolveLimits(limits) {

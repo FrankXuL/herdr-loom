@@ -603,8 +603,11 @@ export class GroupController {
       const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
       let accepted = null;
       await this.store.update((draft, api) => {
+        // A Stop that landed while the host was accepting wins: never revive it.
+        const currentTurn = draft.turns.find((candidate) => candidate.id === turn.id);
+        if (currentTurn && TERMINAL.has(currentTurn.status)) return;
         accepted = stateOnly
-          ? (draft.turns.find((candidate) => candidate.id === turn.id) ?? null)
+          ? (currentTurn ?? null)
           : api.acceptTurn(turn.id);
         if (accepted && accepted.status === "starting" && data?.disposition !== "queued") accepted.status = "running";
         // A session switch resets the cursor even as a bare state command; an
@@ -919,10 +922,20 @@ export class GroupController {
     return null;
   }
 
-  // Stop this member's in-flight turn (its own host decides what that means).
+  // Stop this member's in-flight turn, whether it is running, still starting, or
+  // a queued follow-up: all of them settle as stopped (spec #34 P1-8).
   stopMember(id) {
     const host = this.#alive(id);
     host?.stop?.().catch?.(() => {});
+    const turns = (this.state()?.turns ?? []).filter((turn) => turn.memberId === id && !TERMINAL.has(turn.status));
+    if (!turns.length) return;
+    this.store.update((draft, api) => {
+      for (const turn of turns) {
+        api.settleTurn(turn.id, { status: "stopped" });
+        this.turnLive.delete(turn.id);
+      }
+    });
+    this.onChange();
   }
 
   // The person's Close: settle its unfinished turns, shut the host down, and

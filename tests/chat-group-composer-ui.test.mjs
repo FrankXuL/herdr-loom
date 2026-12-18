@@ -256,6 +256,24 @@ test("mid-message @file in a Group Chat completes workspace files, not members",
     "no workspace path leaks into the member menu");
 });
 
+test("completing a member's /cmd keeps the leading @pill", () => {
+  const pickMenu = method("pickMenu(i, cx, { complete = false } = {})", { params: "i, cx, { complete = false } = {}" });
+  const composer = {
+    value: "", target2: null, focused: 0, menu: { kind: "slash", items: [{ name: "compact" }], sel: 0 },
+    delegationPill() { return { token: { text: "@codex #1" } }; },
+    delegationTarget() { return { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" }; },
+    set(value, target) { composer.value = value; composer.target2 = target; },
+    focus() { composer.focused += 1; },
+  };
+  const view = { groupMode: true, composer, sent: 0, picker: null, debug: { mark() {} }, send() { view.sent += 1; } };
+
+  pickMenu.call(view, 0, { notify() {}, spawn(fn) { return fn(); } });
+
+  assert.equal(composer.value, "@codex #1 /compact", "the host command replaces only the /query after the pill");
+  assert.deepEqual(composer.target2, { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" });
+  assert.equal(composer.menu, null);
+});
+
 function fakeCx() {
   const spawned = [];
   const cx = {

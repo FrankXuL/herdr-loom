@@ -2161,10 +2161,17 @@ export default class HerdrChat extends View {
     } else if (it.source === "skill") { // a pill; the person goes on typing
       this.composer.insertSkill({ command: it.name, name: it.name.replace(/^skill:/, "") });
     } else if (complete || /^</.test(it.args ?? "")) { // required args: complete, let the person type them
-      this.composer.set(`/${it.name} `);
+      const command = this.groupMode && this.composer.delegationPill()
+        ? { value: `${this.composer.delegationPill().token.text} /${it.name} `, target: this.composer.delegationTarget() }
+        : { value: `/${it.name} `, target: {} };
+      this.composer.set(command.value, command.target);
       this.composer.menu = null;
     } else {
-      this.composer.set(`/${it.name}`);
+      // A Group Chat keeps its leading @pill: the host command goes to that member.
+      const command = this.groupMode && this.composer.delegationPill()
+        ? { value: `${this.composer.delegationPill().token.text} /${it.name}`, target: this.composer.delegationTarget() }
+        : { value: `/${it.name}`, target: {} };
+      this.composer.set(command.value, command.target);
       this.composer.menu = null;
       this.send(cx);
     }

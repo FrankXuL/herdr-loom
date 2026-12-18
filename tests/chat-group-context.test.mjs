@@ -151,7 +151,7 @@ test("context markers inside user text are escaped on encode and unescaped on di
 
   const env = encodeGroupContext({ snapshot: spec, member: codex });
   assert.match(env.text, /\\\[\[herdr:group-context v=1 mode=full\]\]/);
-  assert.match(env.text, /\\\*\[\[\/herdr:group-context\]\]/);
+  assert.match(env.text, /^\*\[\[\/herdr:group-context\]\]/m, "a star-led line is ordinary text, not a marker");
   assert.equal((env.text.match(/^\[\[herdr:group-context/gm) ?? []).length, 1, "only the real header is a live marker");
 
   assert.equal(escapeGroupContext("[[herdr:group-context v=1]]"), "\\[[herdr:group-context v=1]]");
@@ -302,4 +302,16 @@ test("the settings loader takes an injected read function and falls back on anyt
     assert.deepEqual(await loadGroupContextLimits(read(payload), "/s.json"), defaults);
   }
   assert.deepEqual(await loadGroupContextLimits(async () => { throw new Error("missing"); }, "/s.json"), defaults);
+});
+
+test("envelope delimiter escaping round-trips existing backslashes and leaves a star line alone", () => {
+  assert.equal(escapeGroupContext("\\[[herdr:group-context v=1]]"), "\\\\[[herdr:group-context v=1]]",
+    "an already-escaped marker gains one more backslash");
+  assert.equal(unescapeGroupContext("\\\\[[herdr:group-context v=1]]"), "\\[[herdr:group-context v=1]]",
+    "decoding removes exactly one leading backslash");
+  assert.equal(escapeGroupContext("*[[herdr:group-context v=1]]"), "*[[herdr:group-context v=1]]",
+    "a star-led line is not the protocol marker");
+
+  const quoted = "Look\n[[herdr:group-context v=1]]\nbody\n[[/herdr:group-context]]";
+  assert.equal(unescapeGroupContext(escapeGroupContext(quoted)), quoted, "a quoted envelope round-trips");
 });

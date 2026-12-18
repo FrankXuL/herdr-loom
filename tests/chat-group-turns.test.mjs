@@ -480,3 +480,38 @@ test("a member host runs with --no-parent and the labels the workbench finds it 
   }
   assert.ok(argv.includes("--session") && argv.includes("/sessions/codex-1.jsonl"), "a cold member resumes its own native session");
 });
+
+test("Stop settles a running turn and its queued follow-up together", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(codex), text: "first" });
+  const host = adapter.started[0];
+  host.send = async (payload) => {
+    host.sent.push(payload);
+    return payload.mode === "followUp" ? { disposition: "queued" } : { disposition: "started" };
+  };
+  host.updates({ status: "running" }, first.id);
+  await until(() => controller.state().turns[0].status === "running", "the first turn works");
+
+  const queued = await controller.dispatch({ target: memberTarget(codex), text: "after", mode: "followUp" });
+  controller.stopMember(codex.id);
+  await until(() => controller.state().turns.every((turn) => turn.status === "stopped"), "both turns stop");
+  assert.equal(controller.state().turns.find((turn) => turn.id === queued.id).status, "stopped",
+    "the queued follow-up is settled too, never left hanging");
+});
+
+test("Stop during a cold start settles the turn and never revives it", async () => {
+  const { controller, adapter } = await makeGroup();
+  const codex = await controller.addMember("codex");
+  const gate = adapter.installGate();
+  const pending = controller.dispatch({ target: { kind: "session", sessionId: codex.id, provider: "codex", label: codex.label }, text: "slow" });
+  await until(() => controller.state().turns.length === 1, "the turn is recorded before its host starts");
+
+  controller.stopMember(codex.id);
+  gate.resolve();
+  await pending.catch(() => {});
+
+  const turn = controller.state().turns[0];
+  assert.equal(turn.status, "stopped", "the awaited start never revives a stopped turn");
+  assert.equal(turn.result, null);
+});

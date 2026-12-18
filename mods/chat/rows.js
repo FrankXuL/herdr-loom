@@ -294,23 +294,24 @@ export function buildRows(items, state, runs = []) {
     flush();
     // Once a Delegation Run exists the Primary Agent names itself: the reply
     // row carries `speaker`, and cards.js draws its lightweight header.
-    pushPrimary({ id: it.id, kind: "item", item: it, ...(hasDelegations && it.kind === "assistant" ? { speaker: true } : {}) });
+    pushPrimary({ id: it.id, kind: "item", item: it });
   }
   flush();
   flushAgentPhase();
   endRun(!working);
   if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
-  return markThreadHeads(rows);
+  return markTurnHeads(rows, hasDelegations);
 }
 
 // A turn's output is headed once: the first Primary Agent row after the person's
 // turn, a Delegation Run / Member Turn pair or a system notice draws the avatar
 // and identity line, and every row after it in the same turn only indents to
-// that content column (cards.js reads `threadHead`). A second avatar per tool
-// group would read as a second speaker.
+// that content column (cards.js reads `turnHead`). A second avatar per tool
+// group would read as a second speaker. The `speaker` marker (the chat has
+// Delegation Runs) rides that same head, whatever kind the turn opens with.
 const TURN_BOUNDARY = new Set(["delegation-prompt", "delegation-reply"]);
 
-function markThreadHeads(rows) {
+function markTurnHeads(rows, hasDelegations) {
   let open = false;
   for (const row of rows) {
     const kind = row.kind === "item" ? row.item.kind : row.kind;
@@ -320,10 +321,11 @@ function markThreadHeads(rows) {
     }
     if (row.kind === "activity") continue;
     if (row.kind === "footer") {
-      row.threadHead = false;
+      row.turnHead = false;
       continue;
     }
-    row.threadHead = !open;
+    row.turnHead = !open;
+    if (row.turnHead && hasDelegations) row.speaker = true;
     open = true;
   }
   return rows;

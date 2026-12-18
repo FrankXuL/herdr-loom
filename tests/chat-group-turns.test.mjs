@@ -421,12 +421,12 @@ const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(
 
 // The host's TCP link, faked: the handshake a member host answers with.
 class FakeLink {
-  constructor() {
+  constructor(records = null) {
     this.closed = false;
-    this.queue = [[
+    this.queue = [(records ?? [
       { t: "welcome", v: 1 },
       { t: "snapshot", seq: 0, state: { phase: "idle", editorText: null }, items: [] },
-    ].map((record) => JSON.stringify(record))];
+    ]).map((record) => JSON.stringify(record))];
     this.waiters = [];
   }
 
@@ -449,7 +449,7 @@ const memberTerminal = (labels = {}) => ({
   labels: { "herdr-chat.chat": "s-1", ...labels },
 });
 
-function loadConnection({ config = {}, registryEntry = null, terminals = () => [memberTerminal()] } = {}) {
+function loadConnection({ config = {}, registryEntry = null, terminals = () => [memberTerminal()], linkRecords = null, hcResults = null, onHc = null } = {}) {
   const files = new Map([[`/app/mods/chat/config.json`, JSON.stringify(config)]]);
   const cache = new Map();
   const shared = (key) => cache.get(key);
@@ -471,7 +471,8 @@ function loadConnection({ config = {}, registryEntry = null, terminals = () => [
     () => "/app",
     async (args) => {
       started.push(args);
-      return { code: 0, stdout: JSON.stringify({ address: "t-member" }), stderr: "" };
+      onHc?.(args);
+      return hcResults?.length ? hcResults.shift() : { code: 0, stdout: JSON.stringify({ address: "t-member" }), stderr: "" };
     },
     async () => [],
     async (path) => {
@@ -483,7 +484,7 @@ function loadConnection({ config = {}, registryEntry = null, terminals = () => [
       return JSON.stringify({ chat: id, pid: 7, port: 4171, token: "t", terminal: address, startedAt: 1 });
     },
     terminals,
-    async () => new FakeLink(),
+    async () => new FakeLink(linkRecords ?? undefined),
     Store, util.DEFAULT_PROVIDER, util.MOD, util.PROVIDERS, util.hexId, util.message, util.typedText, util.providerFromAgentKey, util.providerRegistryReady,
     { now: () => 1_000 },
   );
@@ -549,21 +550,34 @@ const groupEntry = (id, terminal = "t-member") => ({
   chat: id, pid: 7, port: 4171, token: "t", terminal, provider: "codex", startedAt: 1,
 });
 
-test("a reload reattaches the Group Member's warm host instead of starting a second one", async () => {
+test("a reload reattaches the Group Member's warm host without replaying its history as a new turn", async () => {
   const runtime = loadConnection({
     config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
     registryEntry: (id) => groupEntry(id),
     terminals: () => [memberTerminal({ "herdr-chat.role": "group-member", "herdr-chat.group": "g-1" })],
+    linkRecords: [
+      { t: "welcome", v: 1 },
+      { t: "snapshot", seq: 0, state: { phase: "working", editorText: null }, items: [
+        { id: "u-old", kind: "user", ts: 1, text: "sent before the reload", source: "composer" },
+        { id: "a-old", kind: "assistant", ts: 2, text: "still going", streaming: true },
+      ] },
+    ],
   });
   const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
   const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+  const updates = [];
 
-  const host = await adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} });
+  const host = await adapter.startHost({
+    memberId: "s-1", provider: "codex", label: "codex #1",
+    onUpdate: (update, runId) => updates.push([update, runId]),
+  });
 
   assert.equal(host.address, "t-member", "the handle names the host that is already running");
   assert.deepEqual(runtime.started, [], "no `hc run --name` is issued after a reload");
   assert.equal(typeof host.req, "function", "the warm host still answers the Group Chat's `@file` menu");
   assert.ok(host.store, "and its conversation state is read from it");
+  assert.deepEqual(updates.filter(([update]) => update?.externalTurn), [],
+    "the host's own history is never replayed as a new Member Turn");
 });
 
 test("another Group Chat's member and a promoted member are never taken back or killed", async () => {
@@ -580,4 +594,62 @@ test("another Group Chat's member and a promoted member are never taken back or 
 
   assert.equal(host.address, "t-member", "a fresh member host starts instead of borrowing another group's");
   assert.deepEqual(runtime.started.map((argv) => argv[0]), ["run"], "nothing is killed: the other host is not ours");
+});
+
+test("a promoted Group Member refuses a rival host in the parent Group Chat", async () => {
+  const promoted = memberTerminal({ "herdr-chat.role": "host" });
+  const runtime = loadConnection({
+    config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
+    registryEntry: (id) => groupEntry(id),
+    terminals: () => [promoted],
+  });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  await assert.rejects(adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} }),
+    /already open in its own tab/);
+  assert.deepEqual(runtime.started, [], "neither a rival `hc run` nor a kill of the tab's host");
+});
+
+test("a Group Member's own login shell on the name is cleared, and a name_taken race retried once", async () => {
+  const zombie = memberTerminal({ "herdr-chat.role": "group-member", "herdr-chat.group": "g-1" });
+  let ran = false;
+  const runtime = loadConnection({
+    config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
+    registryEntry: (id, { address }) => address ? groupEntry(id) : null,
+    terminals: () => (ran ? [zombie] : []),
+    onHc: (argv) => { if (argv[0] === "run") ran = true; },
+    hcResults: [
+      { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named s-1"}}' },
+      { code: 0, stdout: JSON.stringify({ address: "t-member" }), stderr: "" },
+    ],
+  });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  const host = await adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} });
+
+  assert.deepEqual(runtime.started.map((argv) => argv[0]), ["run", "kill", "run"], "one cleanup, one retry");
+  assert.equal(host.address, "t-member");
+  assert.equal(runtime.started[1][1], "t-member", "only this member's own labelled terminal goes");
+});
+
+test("an unrelated shell that holds the member's name is never killed and the error is surfaced", async () => {
+  const stranger = { address: "t-mine", name: "s-1", state: "live", argv: ["-zsh"], labels: {} };
+  const runtime = loadConnection({
+    config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
+    registryEntry: () => null,
+    terminals: () => [stranger],
+    hcResults: [
+      { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named s-1"}}' },
+    ],
+  });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  await assert.rejects(adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} }),
+    /name_taken/);
+  assert.equal(runtime.started.some((argv) => argv[0] === "kill"), false,
+    "a stranger's terminal is never a Group Member's to kill");
+  assert.equal(runtime.started.filter((argv) => argv[0] === "run").length, 1, "no blind retry");
 });

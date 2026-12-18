@@ -14,7 +14,7 @@ export const SPACE = {
   slot: 22, // the row under a turn's answer: hover actions and the run's footer
   slotGap: 4, // the answer → that row
   lineH: 22, // prose line height at 14 px
-  bubble: { x: 14, y: 9, r: 16 }, // chat message bubble padding and corner radius
+  bubble: { x: 14, y: 9, r: 12 }, // chat message bubble padding and corner radius
 };
 
 // What a row's own bottom holds below its content: the slot (actions and
@@ -63,6 +63,9 @@ export function space(rows) {
     let want;
     if (isUser(r) || isPrompt(r)) want = SPACE.turn;
     else if (pk === "user" || isPrompt(prev)) want = SPACE.reply;
+    // A new Primary Agent turn right after another voice (a Member Turn, a
+    // notice, a run's footer) gets a clear turn break, not a squeezed 6 px.
+    else if (r.turnHead === true && (pk === "delegation-reply" || pk === "notice" || pk === "footer")) want = SPACE.turn;
     else if (PROSE.has(k) && PROSE.has(pk)) want = SPACE.block;
     else want = SPACE.work;
     const floor = prev.slot ? 6 : 0;

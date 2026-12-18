@@ -16,7 +16,7 @@ const [connectionSource, storeSource, utilSource, delegationSource] = await Prom
 ]);
 const { DelegationController } = new Function("randomUUID", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID);
 
-function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [] } = {}) {
+function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [], linkRecords = null, onHc = null } = {}) {
   const files = new Map([
     [`${appHome}/mods/chat/config.json`, JSON.stringify(config)],
     [`${appHome}/data/herdr-chat/settings.json`, JSON.stringify(settings)],
@@ -29,7 +29,8 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   const registryCache = new Map();
   const clock = { value: 1_000 };
   let lastAddress = null;
-  const link = new FakeLink();
+  const link = new FakeLink(linkRecords ?? undefined);
+  let firstLink = link;
   const readTextFile = async (path) => {
     if (files.has(path)) return files.get(path);
     if (path.includes("/chats/")) {
@@ -72,6 +73,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     () => appHome,
     async (args) => {
       started.push(args);
+      onHc?.(args);
       const result = hcResults?.length ? hcResults.shift()
         : hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
       try { lastAddress = JSON.parse(result.stdout).address ?? lastAddress; } catch {}
@@ -83,7 +85,16 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     },
     readTextFile,
     terminals,
-    async () => { links.push(link); return link; },
+    async () => {
+      // The first attempt gets `runtime.link` (what the tests hold); a retry
+      // after a failed probe gets a fresh handshake of its own.
+      if (firstLink) { const used = firstLink; firstLink = null; links.push(used); return used; }
+      // A fresh host always welcomes and sends a snapshot: only the probe may
+      // have been given a hostile handshake.
+      const next = new FakeLink();
+      links.push(next);
+      return next;
+    },
     Store,
     util.DEFAULT_PROVIDER,
     util.MOD,
@@ -99,13 +110,13 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
 }
 
 class FakeLink {
-  constructor() {
+  constructor(records = null) {
     this.sent = [];
     this.queue = [];
     this.waiters = [];
     this.closed = false;
     this.onSend = null;
-    this.push([
+    this.push(records ?? [
       { t: "welcome", v: 1 },
       { t: "snapshot", seq: 0, state: { phase: "idle", editorText: null }, items: [] },
     ]);
@@ -1405,26 +1416,21 @@ test("a reload reattaches the still live Delegated Session host instead of start
   assert.equal(typeof host.send, "function", "the reattached host takes the next Delegation Run");
 });
 
-test("a promoted host is never taken back, and its terminal is never killed", async () => {
+test("a promoted host is never taken back, and the parent refuses to start a rival beside it", async () => {
   const promoted = liveHost({
     address: "t-tab", name: `tab-${LIVE_ID}`, labels: { "herdr-chat.chat": LIVE_ID, "herdr-chat.role": "host" },
   });
   const runtime = loadRuntime({
     config: config({ codex: "codex" }),
     agents: [{ key: "codex", installed: true }],
-    // Stale registry entry still naming the promoted terminal: only the launch
-    // writes a new one.
-    registryEntry: (id, { address }) => liveEntry(id, address ?? "t-tab"),
+    registryEntry: (id) => liveEntry(id, "t-tab"),
     terminals: () => [promoted],
   });
   const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
 
-  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
-
-  assert.equal(host.address, "t-parent child", "a promoted host belongs to its tab: a new host starts instead");
-  assert.equal(runtime.started.some((argv) => argv[0] === "kill" && argv[1] === "t-tab"), false,
-    "the tab's host is never killed by the session it left");
-  assert.equal(runtime.started.filter((argv) => argv[0] === "run").length, 1);
+  await assert.rejects(adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} }),
+    /already open in its own tab/);
+  assert.deepEqual(runtime.started, [], "no rival `hc run --name`, and the tab's host is never killed");
 });
 
 test("a login shell left on the session's name is cleared before the host starts again", async () => {
@@ -1450,13 +1456,14 @@ test("a login shell left on the session's name is cleared before the host starts
 
 test("a killed squatter that races the launch is cleared once and the host retried", async () => {
   const zombie = liveHost({ address: "t-zombie", name: LIVE_ID });
-  let calls = 0;
+  // The leftover terminal only becomes visible after the first launch attempt.
+  let ran = false;
   const runtime = loadRuntime({
     config: config({ codex: "codex" }),
     agents: [{ key: "codex", installed: true }],
     registryEntry: (id, { address }) => address ? liveEntry(id, address) : null,
-    // The pre-check sees nothing; the core still refuses the name once.
-    terminals: () => (++calls === 1 ? [] : [zombie]),
+    terminals: () => (ran ? [zombie] : []),
+    onHc: (argv) => { if (argv[0] === "run") ran = true; },
     hcResults: [
       { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named \\"s-b0bb23a1\\""}}' },
       { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" },
@@ -1510,12 +1517,84 @@ test("a reattached host's first snapshot is history, never a from Peek turn", ()
       { id: "a-old", kind: "assistant", ts: 2, text: "still going", streaming: true },
     ],
   });
-  assert.deepEqual(updates, [], "no `from Peek` card is fabricated from the host's history");
+  assert.deepEqual(updates, [], "no `from Peek` turn is fabricated from the host's history");
 
   // A prompt that arrives after the snapshot is a real Peek turn, as before.
   host.record({
     t: "patch", seq: 1, state: { phase: "working" },
     upsert: [{ id: "u-peek", kind: "user", ts: 3, text: "typed in Peek", source: "composer" }],
   });
-  assert.equal(updates[0]?.[0]?.externalTurn, "start", "a later Peek prompt still becomes its own card");
+  assert.equal(updates[0]?.[0]?.externalTurn, "start", "a later Peek prompt still becomes its own turn");
+});
+
+test("reattach refuses a registry entry that names another Chat", () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), terminals: () => [liveHost()] });
+  const target = runtime.reattachTarget(
+    { ...liveEntry(LIVE_ID), chat: "s-other" },
+    { chat: LIVE_ID, role: "subagent", provider: "codex" },
+  );
+  assert.equal(target, null, "a file that names another Chat is never this Chat's host");
+
+  const matched = runtime.reattachTarget(liveEntry(LIVE_ID), { chat: LIVE_ID, role: "subagent", provider: "codex" });
+  assert.equal(matched?.address, "t-live", "the exact Chat id still matches its live terminal");
+});
+
+test("a restored session whose provider changed launches its own host instead of reusing the old one", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex", claude: "claude" }),
+    agents: [{ key: "codex", installed: true }, { key: "claude", installed: true }],
+    registryEntry: (id, { address }) => address ? liveEntry(id, address) : null,
+    terminals: () => [liveHost()],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "claude", label: "claude #1", onUpdate() {} });
+
+  assert.notEqual(host.address, "t-live", "the codex host is not taken for a claude session");
+  const run = runtime.started.find((argv) => argv[0] === "run");
+  assert.equal(run[run.indexOf("--provider") + 1], "claude");
+  assert.ok(runtime.started.some((argv) => argv[0] === "kill" && argv[1] === "t-live"),
+    "the old provider's leftover is cleared so `--name` is free");
+});
+
+test("a snapshot from an exited host is not reattached: the leftover is cleared and a fresh host starts", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: (id, { address }) => liveEntry(id, address ?? "t-live"),
+    terminals: () => [liveHost()],
+    linkRecords: [
+      { t: "welcome", v: 1 },
+      { t: "snapshot", seq: 0, state: { phase: "exited", editorText: null }, items: [] },
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-parent child", "a dead host is never handed to the next turn");
+  assert.deepEqual(runtime.started.map((argv) => argv[0]), ["kill", "run"], "clear the dead terminal, then launch");
+});
+
+test("a host that says bye during the probe fails fast, without leaking a hostExited to the timeline", async () => {
+  const updates = [];
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: (id, { address }) => liveEntry(id, address ?? "t-live"),
+    terminals: () => [liveHost()],
+    linkRecords: [{ t: "welcome", v: 1 }, { t: "bye" }],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({
+    id: LIVE_ID, provider: "codex", label: "Codex #1",
+    onUpdate: (update, runId) => updates.push([update, runId]),
+  });
+
+  assert.equal(host.address, "t-parent child", "the dead host falls back to a fresh launch");
+  assert.equal(updates.some(([update]) => update?.hostExited), false,
+    "a probe that never became healthy never tells the parent its Host exited");
+  assert.deepEqual(runtime.started.map((argv) => argv[0]).filter((op) => op === "kill" || op === "run"),
+    ["kill", "run"]);
 });

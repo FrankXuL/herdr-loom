@@ -236,7 +236,7 @@ const cardsModule = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
+  "groupCards", "groupSummary", "latestAgentTool", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
   `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, item };`,
 ) (
@@ -248,7 +248,7 @@ const cardsModule = new Function(
   (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; }, (id) => { const el = fakeElement(); el.id(`copy-${id}`); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  () => [], () => false, () => [], () => ({}), SPACE,
+  () => [], () => false, () => [], () => ({}), () => null, SPACE,
   QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
   commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
 );
@@ -513,7 +513,7 @@ test("user and Primary Agent messages share one left rail, and only a multi-agen
   assert.match(allText(userHead), /You/, "who is speaking, beside when");
 
   const item = { id: "a1", kind: "assistant", ts: 500, text: "answer" };
-  const element = cardsModule.item(item, { ...context(), provider: "codex", providerLabel: "Codex" }, null, true, true);
+  const element = cardsModule.row({ id: "a1", kind: "item", item, turnHead: true, speaker: true }, { ...context(), provider: "codex", providerLabel: "Codex" });
   const text = allText(element);
   assert.match(text, /provider-icon:codex/);
   assert.match(text, /Codex/, "the Primary Agent names its Provider");
@@ -523,8 +523,8 @@ test("user and Primary Agent messages share one left rail, and only a multi-agen
   assert.equal(multiBubble._props.border_color?.[0], `${theme.foreground}/0.11`);
   assert.equal(multiBubble._props.rounded_tl?.[0], 4);
 
-  const bare = cardsModule.item(item, { ...context(), provider: "codex", providerLabel: "Codex" }, null, true, false);
-  assert.ok(allNodes(bare).find((node) => node._id === "speaker-a1"), "a pure Primary Chat still names its Provider");
+  const bare = cardsModule.row({ id: "a1", kind: "item", item, turnHead: true }, { ...context(), provider: "codex", providerLabel: "Codex" });
+  assert.ok(allNodes(bare).find((node) => node._id === "turn-head-a1"), "a pure Primary Chat still names its Provider");
   assert.doesNotMatch(allText(bare), /Primary/, "but needs no role chip when it is the only voice");
   const bareBubble = allNodes(bare).find((node) => node._id === "assistant-bubble-a1");
   assert.ok(bareBubble, "a pure Primary Chat answer also renders in a left-aligned rounded bubble");
@@ -580,7 +580,7 @@ test("a turn's work group, prose and footer hang under its first row instead of 
     tool("t1", 2), tool("t2", 3),
     { id: "a1", kind: "assistant", ts: 4, text: "answer", durationMs: 800, usage: { output: 2 } },
   ], state());
-  assert.deepEqual(rows.map((row) => [row.id, row.threadHead ?? null]), [
+  assert.deepEqual(rows.map((row) => [row.id, row.turnHead ?? null]), [
     ["u1", null], ["g-t1", true], ["a1", false],
   ], "only the first Primary Agent row of the turn is the head");
 
@@ -592,7 +592,7 @@ test("a turn's work group, prose and footer hang under its first row instead of 
     tool("t3", 5),
     { id: "a2", kind: "assistant", ts: 6, text: "second" },
   ], state());
-  assert.deepEqual(next.map((row) => [row.id, row.threadHead ?? null]), [
+  assert.deepEqual(next.map((row) => [row.id, row.turnHead ?? null]), [
     ["u1", null], ["t1", true], ["a1", false], ["u2", null], ["t3", true], ["a2", false],
   ], "each new person's turn opens a fresh head");
 });
@@ -606,7 +606,7 @@ test("a Delegation Run pair ends the Primary Agent's run of rows: what follows i
   ], state(), [
     { id: "r1", ts: 4, sessionId: "s-1", provider: "codex", label: "codex #1", text: "check", status: "running" },
   ]);
-  assert.deepEqual(rows.map((row) => [row.id, row.threadHead ?? null]), [
+  assert.deepEqual(rows.map((row) => [row.id, row.turnHead ?? null]), [
     ["u1", null], ["t1", true], ["a1", false],
     ["r1", null], ["reply-r1", null],
     ["a2", true],
@@ -615,8 +615,8 @@ test("a Delegation Run pair ends the Primary Agent's run of rows: what follows i
 
 test("a tool row after the head indents to the same content column", () => {
   const bash = { id: "t1", kind: "tool", ts: 2, title: "ls", status: "completed", detail: { type: "bash", command: "ls" } };
-  const lead = render({ id: "t1", kind: "item", item: bash, threadHead: true }, context());
-  const rest = render({ id: "t1", kind: "item", item: bash, threadHead: false }, context());
+  const lead = render({ id: "t1", kind: "item", item: bash, turnHead: true }, context());
+  const rest = render({ id: "t1", kind: "item", item: bash, turnHead: false }, context());
   assert.equal(lead._children[0]._props.pl, undefined, "the head starts on the rail's own left edge");
   assert.equal(rest._children[0]._props.pl?.[0], 38, "the rest of the turn indents past the 28 px avatar and its 10 px gap");
 });
@@ -662,12 +662,87 @@ test("a turn that opens with a work group draws one identity line, and the prose
     { id: "a1", kind: "assistant", ts: 4, text: "done" },
   ], state());
   const lead = render(rows.find((row) => row.id === "g-t1"), context({ provider: "codex", providerLabel: "Codex" }));
-  assert.ok(allNodes(lead).find((node) => node._id === "thread-head-g-t1"), "the work group opens with the speaker's head");
-  assert.ok(allNodes(lead).find((node) => node._id === "thread-avatar-g-t1"), "avatar above the tool summary");
+  assert.ok(allNodes(lead).find((node) => node._id === "turn-head-g-t1"), "the work group opens with the speaker's head");
+  assert.ok(allNodes(lead).find((node) => node._id === "turn-avatar-g-t1"), "avatar above the tool summary");
   assert.match(allText(lead), /Codex/);
 
   const rest = render(rows.find((row) => row.id === "a1"), context({ provider: "codex", providerLabel: "Codex" }));
-  assert.equal(allNodes(rest).some((node) => node._id === "speaker-a1"), false, "the prose in the same turn repeats no avatar");
-  assert.equal(allNodes(rest).some((node) => String(node._id).startsWith("thread-avatar-")), false);
+  assert.equal(allNodes(rest).some((node) => node._id === "turn-head-a1"), false, "the prose in the same turn repeats no avatar");
+  assert.equal(allNodes(rest).some((node) => String(node._id).startsWith("turn-avatar-")), false);
   assert.equal(rest._children[0]._props.pl?.[0], 38, "it only indents to that head's content column");
+});
+
+// ---- the rail is a real two-column layout -------------------------------------
+
+test("every voice opens on one two-column rail: a 28 px avatar, 10 px of air, then the content column", () => {
+  const userItem = { id: "u1", kind: "user", ts: 400, text: "hello" };
+  const userEl = render({ id: "u1", kind: "item", item: userItem }, context());
+  const rail = userEl._children[0];
+  assert.equal(rail._props.gap?.[0], 10, "the avatar slot and the content column are 10 px apart");
+  assert.equal(rail._children[0]._props.size?.[0], 28, "the avatar occupies a fixed 28 px slot");
+  const userColumn = rail._children[1];
+  assert.ok(userColumn._props.flex_1, "and everything else is one flexible content column");
+  assert.equal(userColumn._children[0]._id, "user-head-u1", "the identity line is inside that column");
+  assert.equal(userColumn._children[1]._children[0]._id, "user-bubble-u1",
+    "the bubble starts on the very same x = 38 axis");
+
+  const groupRows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2), tool("t2", 3),
+  ], state("working"));
+  const groupEl = render(groupRows.find((row) => row.id === "g-t1"), context({ provider: "codex", providerLabel: "Codex" }));
+  const groupRail = groupEl._children[0];
+  assert.equal(groupRail._children[0]._props.size?.[0], 28, "a turn head puts its provider avatar in the same slot");
+  assert.equal(groupRail._children[1]._children[0]._id, "turn-head-g-t1");
+  assert.ok(allNodes(groupRail._children[1]).find((node) => node._id === "grp-g-t1"), "the tool summary follows in the column");
+});
+
+test("a turn that opens with a tool still names the Primary Agent when Delegation Runs exist", () => {
+  const rows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2), tool("t2", 3),
+  ], state("working"), [
+    { id: "r1", ts: 9, sessionId: "s-1", provider: "codex", label: "codex #1", text: "check", status: "running", anchorItemId: "u1" },
+  ]);
+  const head = rows.find((row) => row.id === "g-t1");
+  assert.equal(head.speaker, true, "the marker rides the turn's first row, not only an assistant one");
+  const el = render(head, context({ provider: "codex", providerLabel: "Codex" }));
+  assert.match(allText(el), /Codex/);
+  assert.match(allText(el), /Primary/, "the role chip is named even though the turn starts with tools");
+});
+
+test("an agent card and a custom item keep the turn head of the row that opens the turn", () => {
+  const agent = { id: "ag1", kind: "tool", ts: 2, title: "review the diff", status: "running", detail: { type: "agent", agentType: "codex" } };
+  const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }, agent], state("working"));
+  const phase = rows.find((row) => row.agentPhase);
+  assert.equal(phase.turnHead, true, "an agent phase row opens its turn");
+  assert.ok(allNodes(render(phase, context({ provider: "codex", providerLabel: "Codex" })))
+    .find((node) => node._id === `turn-head-${phase.id}`), "the agent card keeps its identity head");
+
+  const customEl = render({ id: "c1", kind: "item", item: { id: "c1", kind: "custom", ts: 3, text: "hi", customType: "note" }, turnHead: true }, context());
+  assert.ok(allNodes(customEl).find((node) => node._id === "turn-head-c1"), "a custom item gets the same head");
+});
+
+test("a continuation row in the same turn keeps its own time; the head's identity line owns it", () => {
+  const answer = { id: "a1", kind: "assistant", ts: 1_000, text: "answer" };
+  const head = render({ id: "a1", kind: "item", item: answer, turnHead: true, slot: true }, context());
+  assert.equal(allNodes(head).some((node) => node._id === "ts-a1"), false,
+    "the head's identity line already shows when");
+  const rest = render({ id: "a2", kind: "item", item: { ...answer, id: "a2" }, turnHead: false, slot: true }, context());
+  assert.equal(allNodes(rest).some((node) => node._id === "ts-a2"), true,
+    "a continuation row has no identity line, so it keeps the time in its action row");
+});
+
+test("bubbles wear a 12 px radius with a 4 px tail, and notices/activity align to the 38 px axis", () => {
+  const user = render({ id: "u1", kind: "item", item: { id: "u1", kind: "user", ts: 1, text: "hello" } }, context());
+  const bubble = allNodes(user).find((node) => node._id === "user-bubble-u1");
+  assert.equal(bubble._props.rounded?.[0], 12);
+  assert.equal(bubble._props.rounded_tl?.[0], 4);
+
+  const notice = render({ id: "n1", kind: "item", item: { id: "n1", kind: "notice", text: "extension warning", level: "warning" } }, context());
+  assert.equal(notice._children[0]._props.pl?.[0], 38, "a notice sits on the content axis, never at the panel edge");
+  const compaction = render({ id: "n2", kind: "item", item: { id: "n2", kind: "notice", source: "compaction", text: "compacted" } }, context());
+  assert.equal(compaction._children[0]._props.pl?.[0], 38);
+  const activity = render({ id: "activity", kind: "activity" }, context({ activity: { text: "Working", since: 9_500 } }));
+  assert.equal(activity._children[0]._props.pl?.[0], 38, "the live activity line shares the axis too");
 });

@@ -769,53 +769,69 @@ export class DelegatedHost {
 // its own Group Chat, and a host recorded for another provider is not this
 // session's (the person switched the agent).
 export function reattachTarget(entry, { chat, role, group = null, provider = null }) {
+  if (!entry || entry.chat !== chat) return null;
   const terminal = registeredHost(entry);
   if (!terminal) return null;
   const labels = terminal.labels ?? {};
   if (labels["herdr-chat.role"] !== role) return null;
-  if (role === "group-member" && labels["herdr-chat.group"] !== group) return null;
-  const recorded = entry?.provider ?? labels["herdr-chat.provider"] ?? null;
+  if (role === "group-member" && (!group || labels["herdr-chat.group"] !== group)) return null;
+  const recorded = entry.provider ?? labels["herdr-chat.provider"] ?? null;
   if (provider && recorded && recorded !== provider) return null;
   return terminal;
 }
 
+// The live terminal of a session already Promoted into its own tab. Its host is
+// that tab's to run: the parent Chat must never start a second one beside it
+// (both would fight for `--name`) and must never kill it.
+function promotedHost(chat) {
+  return terminals().find((t) => t && t.state === "live"
+    && t.labels?.["herdr-chat.chat"] === chat
+    && t.labels?.["herdr-chat.role"] === "host") ?? null;
+}
+
 // A live terminal still squatting on the host's `--name`: herdr-core refuses a
-// second one with `name_taken`. Only a terminal that carries this very Chat's
-// label may go — never a promoted host's (it lives in its own tab now), never
-// another Group Chat's member, never a stranger's shell that happens to share
-// the name.
+// second one with `name_taken`. Kill only a terminal that is provably this
+// Chat's own leftover — it must carry this Chat's label, its own role (and, for
+// a Group Member, the same Group Chat) and be exactly named after the session.
+// A promoted host's terminal, another Group Chat's member and a stranger's
+// shell are never touched.
 export function squatterFor(chat, { role, group = null }) {
   return terminals().find((t) => {
-    if (!t || t.state !== "live") return false;
+    if (!t || t.state !== "live" || t.name !== chat) return false;
     const labels = t.labels ?? {};
     if (labels["herdr-chat.chat"] !== chat) return false;
-    if (t.name && t.name !== chat) return false;
     if (labels["herdr-chat.role"] === "host") return false;
-    // A member's id is globally unique, so its own label is ownership enough: a
-    // different Group Chat's member (or a plain host's terminal) is never ours.
     if (role === "group-member") {
-      const own = labels["herdr-chat.group"];
-      return labels["herdr-chat.role"] === "group-member" && (own == null || own === group);
+      return Boolean(group) && labels["herdr-chat.role"] === "group-member" && labels["herdr-chat.group"] === group;
     }
-    return labels["herdr-chat.role"] !== "group-member";
+    return labels["herdr-chat.role"] === role;
   }) ?? null;
 }
 
-// Kill the Chat's own leftover terminal holding the name, once. Returns whether
-// something was killed (the caller retries `hc run` at most once on it).
+// Kill the Chat's own leftover terminal holding the name, once. True only when
+// herdr-core confirmed the kill: the caller retries `hc run` on that evidence.
 async function clearSquatter(chat, owner) {
   const leftover = squatterFor(chat, owner);
   if (!leftover) return false;
-  await hc(["kill", leftover.address]).catch(() => {});
-  return true;
+  const killed = await hc(["kill", leftover.address]).catch(() => null);
+  return killed?.code === 0;
 }
 
 // One host's client, waited on until its first snapshot or a short deadline: a
-// hung host must not hold the turn (`ready` would never come).
-async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error }) {
-  const since = Date.now();
+// hung host must not hold the turn, and a host already gone (a `bye`, an
+// `exited` phase, a link that never welcomed) fails at once so the caller can
+// clear its leftover and launch a fresh one. Updates stay buffered until the
+// probe proves the host healthy, so a dying host never reaches the timeline.
+async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error, probe = false }) {
   const ready = deferred();
+  const buffered = [];
+  let healthy = false;
   let host;
+  const forward = (update, runId) => {
+    if (!update) return;
+    if (healthy) onUpdate?.(update, runId);
+    else buffered.push([update, runId]);
+  };
   const connection = new Connection({
     chat: id,
     cwd: hostCwd,
@@ -826,20 +842,37 @@ async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error }) {
     },
     onChange: () => host?.connectionChanged(),
   });
-  host = new DelegatedHost({ cx, connection, onUpdate });
+  host = new DelegatedHost({ cx, connection, onUpdate: forward });
   connection.start(cx);
   let stopWaiting = false;
   try {
     await Promise.race([
       ready.promise,
       (async () => {
-        while (!stopWaiting && Date.now() - since < timeout) await cx.sleep(100);
+        // A bounded count of ticks, not wall-clock time: the probe must end even
+        // when a fake clock (or a stalled one) never advances.
+        const steps = Math.max(1, Math.ceil(timeout / 100));
+        for (let i = 0; i < steps && !stopWaiting; i++) {
+          // A reattach probe fails at once when the host said bye or the link
+          // never welcomed: waiting the whole probe out would only delay the
+          // fresh launch. A freshly launched host keeps its full budget (its
+          // registry entry can exist a moment before terminals() lists it).
+          if (probe && (host.exited || connection.status === "stopped" || connection.status === "failed")) {
+            throw new Error(connection.error || error);
+          }
+          await cx.sleep(100);
+        }
         if (!stopWaiting) throw new Error(error);
       })(),
     ]);
+    // A snapshot from a host that is already gone (`exited` phase, or a client
+    // the host said bye to) is not a host to send a turn into.
+    if (host.exited || !host.isAlive() || host.store.state.phase === "exited") throw new Error(error);
+    healthy = true;
+    for (const [update, runId] of buffered.splice(0)) onUpdate?.(update, runId);
     return { host, connection };
   } catch (e) {
-    host.close();
+    try { host.close(); } catch {}
     throw e;
   } finally {
     stopWaiting = true;
@@ -848,7 +881,7 @@ async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error }) {
 
 // The handle Delegated Sessions and Group Members share: one warm host, whatever
 // started it (a fresh `hc run` or a reattach to the one still running).
-function hostHandle({ cx, host, connection, terminal, extra = null }) {
+function hostHandle({ cx, host, terminal, extra = null }) {
   const running = () => terminals().some((t) => t.address === terminal && t.state === "live");
   return {
     address: terminal,
@@ -886,10 +919,107 @@ async function reattachHost({ cx, id, hostCwd, onUpdate, role, group = null, pro
   const live = reattachTarget(await readRegistry(id), { chat: id, role, group, provider });
   if (!live) return null;
   try {
-    const { host, connection } = await attachHost({ cx, id, hostCwd, onUpdate, timeout: REATTACH_PROBE_MS, error });
-    return hostHandle({ cx, host, connection, terminal: live.address, extra: typeof extra === "function" ? extra(host, connection) : null });
+    const { host, connection } = await attachHost({ cx, id, hostCwd, onUpdate, timeout: REATTACH_PROBE_MS, error, probe: true });
+    return hostHandle({ cx, host, terminal: live.address, extra: typeof extra === "function" ? extra(host, connection) : null });
   } catch {
     return null; // a hung host is a squatter now: the caller clears it below
+  }
+}
+
+// The one orchestration a Delegated Session and a Group Member share: take back
+// the live host, refuse one already Promoted into its own tab, clear this Chat's
+// own leftover on the name, launch with `hc run --name`, wait for the new
+// registry entry, then attach. `noun` names the owner in errors; `parent`
+// supplies the Primary Chat's terminal (a Group Member has none); `extra` adds
+// the handle fields an adapter needs.
+async function startOrReattachHost({ cx, id, provider, label, hostCwd, onUpdate, sessionFile = null, role, group = null, parent = null, noun, extra = null }) {
+  const live = await reattachHost({
+    cx, id, hostCwd, onUpdate, role, group, provider,
+    error: `the running ${noun} host did not answer`,
+    extra,
+  });
+  if (live) return live;
+
+  // A Promoted session lives in its own tab, which owns its host: a second one
+  // here would fight for `--name`, and killing it would end a conversation the
+  // person moved away from. Refuse instead of racing it.
+  if (promotedHost(id)) throw new Error(`this ${noun} is already open in its own tab`);
+
+  const cfg = await readConfig();
+  const agent = cfg.agent(provider);
+  if (!cfg.host) throw new Error(`mods/${MOD}/config.json has no "host"`);
+
+  // No host answered: the name may still be held by this Chat's own leftover
+  // (a kept login shell after a herdr-core restart, or a host whose client just
+  // died). Only that terminal may go, and only now.
+  await clearSquatter(id, { role, group });
+
+  const parentAddress = parent ? await parent() : null;
+  const env = { ...agent.env };
+  if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
+  if (cfg.hc) env.HERDR_CHAT_HC = cfg.hc;
+  const labels = [`herdr-chat.chat=${id}`, `herdr-chat.role=${role}`];
+  if (group) labels.push(`herdr-chat.group=${group}`);
+  labels.push(`herdr-chat.provider=${provider}`);
+  const args = [
+    "run", "--bg", "--json", "--keep", "--no-notify",
+    ...(parentAddress ? ["--parent", parentAddress] : ["--no-parent"]),
+    "--name", id, "--cwd", hostCwd,
+    ...labels.flatMap((value) => ["--label", value]),
+    "--label", `herdr-chat.session-label=${label || provider}`,
+    "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
+    "serve", "--chat", id, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
+    // A restored (or already saved) session continues the agent's own native
+    // conversation, exactly as the primary Chat's host does.
+    ...(sessionFile ? ["--session", sessionFile] : []),
+    ...(agent.command ? [`--${provider}`, agent.command] : []),
+    ...(agent.args.length ? ["--", ...agent.args] : []),
+  ];
+  const startedAt = Date.now();
+  let started = await hc(args);
+  // `hc run` can still lose a race with a leftover terminal that died just as
+  // it was checked: one bounded retry after clearing exactly that terminal.
+  if (started.code !== 0 && /name_taken/.test(started.stderr || started.stdout)
+    && await clearSquatter(id, { role, group })) {
+    started = await hc(args);
+  }
+  if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
+  let terminal;
+  try { terminal = JSON.parse(started.stdout).address; } catch {}
+  if (!terminal) throw new Error(`hc run returned no ${noun} terminal address`);
+
+  // A stale chats/<id>.json from a host that already died must never be read as
+  // this new host: the registry entry has to name the terminal just launched
+  // (or, for an older host without one, be written no earlier than the start).
+  const fresh = (candidate) => {
+    if (!candidate?.pid || !candidate?.port || !candidate?.token) return false;
+    if (candidate.chat && candidate.chat !== id) return false;
+    if (candidate.terminal) return candidate.terminal === terminal;
+    const at = Number(candidate.startedAt);
+    return Number.isFinite(at) && at >= startedAt;
+  };
+  let entry = null;
+  while (Date.now() - startedAt < DELEGATION_START_MS) {
+    entry = await readRegistry(id);
+    if (fresh(entry)) break;
+    entry = null;
+    await cx.sleep(100);
+  }
+  if (!entry) {
+    await hc(["kill", terminal]).catch(() => {});
+    throw new Error(`${noun} host did not become ready`);
+  }
+
+  try {
+    const { host, connection } = await attachHost({
+      cx, id, hostCwd, onUpdate,
+      timeout: Math.max(0, DELEGATION_START_MS - (Date.now() - startedAt)),
+      error: `${noun} host connection timed out`,
+    });
+    return hostHandle({ cx, host, terminal, extra: typeof extra === "function" ? extra(host, connection) : null });
+  } catch (error) {
+    await hc(["kill", terminal]).catch(() => {});
+    throw error;
   }
 }
 
@@ -910,93 +1040,10 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     await providerRegistryReady();
     if (!PROVIDERS.includes(provider)) throw new Error(`unknown delegated provider: ${provider}`);
     const hostCwd = typeof cwd === "function" ? cwd() : cwd;
-
-    // Reattach-first: a `--keep` host outlives this mod's reload (or a tab that
-    // closed and reopened), and `hc run --name <id>` would then fail with
-    // `name_taken` while its terminal still lives. Its labels prove it is still
-    // this session's (never a promoted host, never another provider's).
-    const live = await reattachHost({
-      cx, id, hostCwd, onUpdate, role: "subagent", provider,
-      error: "the running delegated host did not answer",
+    return startOrReattachHost({
+      cx, id, provider, label, hostCwd, onUpdate, sessionFile,
+      role: "subagent", parent: parentAddress, noun: "Delegated Session",
     });
-    if (live) return live;
-
-    const cfg = await readConfig();
-    const agent = cfg.agent(provider);
-    if (!cfg.host) throw new Error(`mods/${MOD}/config.json has no "host"`);
-
-    // No host answered: the name may still be held by this session's own
-    // leftover (a kept login shell after a herdr-core restart, or a host whose
-    // client just died). Only that terminal may go, and only now.
-    await clearSquatter(id, { role: "subagent" });
-    const parent = await parentAddress();
-    const env = { ...agent.env };
-    if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
-    if (cfg.hc) env.HERDR_CHAT_HC = cfg.hc;
-    const labels = [
-      `herdr-chat.chat=${id}`,
-      "herdr-chat.role=subagent",
-      `herdr-chat.provider=${provider}`,
-    ];
-    const args = [
-      "run", "--bg", "--json", "--keep", "--no-notify", "--parent", parent,
-      "--name", id, "--cwd", hostCwd,
-      ...labels.flatMap((label) => ["--label", label]),
-      "--label", `herdr-chat.session-label=${label || provider}`,
-      "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
-      "serve", "--chat", id, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
-      // A restored (or already saved) Delegated Session continues the agent's own
-      // native conversation, exactly as the primary Chat's host does.
-      ...(sessionFile ? ["--session", sessionFile] : []),
-      ...(agent.command ? [`--${provider}`, agent.command] : []),
-      ...(agent.args.length ? ["--", ...agent.args] : []),
-    ];
-    const startedAt = Date.now();
-    let started = await hc(args);
-    // `hc run` can still lose a race with a leftover terminal that died just as
-    // it was checked: one bounded retry after clearing exactly that terminal.
-    if (started.code !== 0 && /name_taken/.test(started.stderr || started.stdout)
-      && await clearSquatter(id, { role: "subagent" })) {
-      started = await hc(args);
-    }
-    if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
-    let terminal;
-    try { terminal = JSON.parse(started.stdout).address; } catch {}
-    if (!terminal) throw new Error("hc run returned no delegated terminal address");
-
-    // A stale chats/<id>.json from a host that already died must never be read as
-    // this new host: the registry entry has to name the terminal just launched
-    // (or, for an older host without one, be written no earlier than the start).
-    const fresh = (candidate) => {
-      if (!candidate?.pid || !candidate?.port || !candidate?.token) return false;
-      if (candidate.chat && candidate.chat !== id) return false;
-      if (candidate.terminal) return candidate.terminal === terminal;
-      const at = Number(candidate.startedAt);
-      return Number.isFinite(at) && at >= startedAt;
-    };
-    let entry = null;
-    while (Date.now() - startedAt < DELEGATION_START_MS) {
-      entry = await readRegistry(id);
-      if (fresh(entry)) break;
-      entry = null;
-      await cx.sleep(100);
-    }
-    if (!entry) {
-      await hc(["kill", terminal]).catch(() => {});
-      throw new Error("delegated host did not become ready");
-    }
-
-    try {
-      const { host, connection } = await attachHost({
-        cx, id, hostCwd, onUpdate,
-        timeout: Math.max(0, DELEGATION_START_MS - (Date.now() - startedAt)),
-        error: "delegated host connection timed out",
-      });
-      return hostHandle({ cx, host, connection, terminal });
-    } catch (error) {
-      await hc(["kill", terminal]).catch(() => {});
-      throw error;
-    }
   }
 
   return { installedProviders: listProviders, now: () => Date.now(), startHost };
@@ -1017,86 +1064,11 @@ export function groupAdapter({ cx, cwd, groupId }) {
     await providerRegistryReady();
     if (!PROVIDERS.includes(provider)) throw new Error(`unknown Group Member provider: ${provider}`);
     const hostCwd = typeof cwd === "function" ? cwd() : cwd;
-
-    // Same reattach-first rule as a Delegated Session: a member's warm host
-    // outlives a reload, and only this Group Chat's own unpromoted member may
-    // be taken back.
-    const live = await reattachHost({
-      cx, id: memberId, hostCwd, onUpdate, role: "group-member", group: groupId, provider,
-      error: "the running Group Member host did not answer",
-      extra: (host, connection) => groupExtras(host, connection),
+    return startOrReattachHost({
+      cx, id: memberId, provider, label, hostCwd, onUpdate, sessionFile,
+      role: "group-member", group: groupId, noun: "Group Member",
+      extra: groupExtras,
     });
-    if (live) return live;
-
-    const cfg = await readConfig();
-    const agent = cfg.agent(provider);
-    if (!cfg.host) throw new Error(`mods/${MOD}/config.json has no "host"`);
-
-    await clearSquatter(memberId, { role: "group-member", group: groupId });
-
-    const env = { ...agent.env };
-    if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
-    if (cfg.hc) env.HERDR_CHAT_HC = cfg.hc;
-    const labels = [
-      `herdr-chat.chat=${memberId}`,
-      "herdr-chat.role=group-member",
-      `herdr-chat.group=${groupId}`,
-      `herdr-chat.provider=${provider}`,
-    ];
-    const args = [
-      "run", "--bg", "--json", "--keep", "--no-notify", "--no-parent",
-      "--name", memberId, "--cwd", hostCwd,
-      ...labels.flatMap((value) => ["--label", value]),
-      "--label", `herdr-chat.session-label=${label || provider}`,
-      "--", ...hostArgv(cfg, cfg.host, Object.entries(env).map(([key, value]) => `${key}=${value}`)),
-      "serve", "--chat", memberId, "--cwd", hostCwd, "--state-dir", stateDir(), "--app-home", appHome(), "--provider", provider,
-      ...(sessionFile ? ["--session", sessionFile] : []),
-      ...(agent.command ? [`--${provider}`, agent.command] : []),
-      ...(agent.args.length ? ["--", ...agent.args] : []),
-    ];
-    const startedAt = Date.now();
-    let started = await hc(args);
-    if (started.code !== 0 && /name_taken/.test(started.stderr || started.stdout)
-      && await clearSquatter(memberId, { role: "group-member", group: groupId })) {
-      started = await hc(args);
-    }
-    if (started.code !== 0) throw new Error(startError((started.stderr || started.stdout).trim(), hostCwd));
-    let terminal;
-    try { terminal = JSON.parse(started.stdout).address; } catch {}
-    if (!terminal) throw new Error("hc run returned no Group Member terminal address");
-
-    // A registry entry left by an earlier host of this member must never be read
-    // as the one just launched: it has to name this terminal.
-    const fresh = (candidate) => {
-      if (!candidate?.pid || !candidate?.port || !candidate?.token) return false;
-      if (candidate.chat && candidate.chat !== memberId) return false;
-      if (candidate.terminal) return candidate.terminal === terminal;
-      const at = Number(candidate.startedAt);
-      return Number.isFinite(at) && at >= startedAt;
-    };
-    let entry = null;
-    while (Date.now() - startedAt < DELEGATION_START_MS) {
-      entry = await readRegistry(memberId);
-      if (fresh(entry)) break;
-      entry = null;
-      await cx.sleep(100);
-    }
-    if (!entry) {
-      await hc(["kill", terminal]).catch(() => {});
-      throw new Error("Group Member host did not become ready");
-    }
-
-    try {
-      const { host, connection } = await attachHost({
-        cx, id: memberId, hostCwd, onUpdate,
-        timeout: Math.max(0, DELEGATION_START_MS - (Date.now() - startedAt)),
-        error: "Group Member host connection timed out",
-      });
-      return hostHandle({ cx, host, connection, terminal, extra: groupExtras(host, connection) });
-    } catch (error) {
-      await hc(["kill", terminal]).catch(() => {});
-      throw error;
-    }
   }
 
   // Promote (`↗ Tab`): the member's warm host stops being a Group Member and

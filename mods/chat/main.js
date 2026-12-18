@@ -191,7 +191,10 @@ function projectFindRows(rows, children, match) {
   if (!projected) return rows;
   // Keep the rail aligned while the hit is shown in place: the container's
   // identity head moves onto its first card, the rest indent beneath it.
-  projected.forEach((row, i) => { row.threadHead = i === 0 ? Boolean(container.threadHead) : false; });
+  projected.forEach((row, i) => {
+    row.turnHead = i === 0 ? Boolean(container.turnHead) : false;
+    if (row.turnHead && container.speaker) row.speaker = true;
+  });
   return [...rows.slice(0, at), ...projected, ...rows.slice(at + 1)];
 }
 
@@ -2619,13 +2622,9 @@ export default class HerdrChat extends View {
 
   // Who the left rail names on a message: the person at the keyboard (their home
   // folder's name, short and never a token) and the Primary Agent's provider.
+  // `homeDir` is read once when the view opens; a render never calls home().
   userName() {
-    try {
-      const base = String(home?.() ?? "").split(/[\\/]/).filter(Boolean).pop();
-      return base || "You";
-    } catch {
-      return "You";
-    }
+    return baseName(this.homeDir ?? "") || "You";
   }
 
   providerLabel() {

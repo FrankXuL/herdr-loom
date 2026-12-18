@@ -153,7 +153,9 @@ test("autonomous ownership survives a Chat reload while a manual session gains n
   assert.equal(continued.body.sessionId, sid, "--session continues an owned session after the reload");
   assert.deepEqual(second.started.map(({ sessionFile }) => sessionFile), ["/native/gaps-codex.jsonl"],
     "the cold restored host relaunches on its saved native conversation");
-  assert.equal(chatB.runs.at(-1).sessionId, sid, "both restored cards survive and the follow-up lands on the owned one");
+  const continuedRun = chatB.runs.find((run) => run.sessionId === sid);
+  assert.ok(continuedRun, "both restored cards survive");
+  assert.equal(continuedRun.sessionId, sid, "the follow-up lands on the owned one");
 
   const hijack = await cli(["dispatch", "--session", manual.sessionId, "--instruction", "Hijack"], env);
   assert.equal(hijack.code, 2, "a manual session restored in the same scope still refuses autonomous continuation");

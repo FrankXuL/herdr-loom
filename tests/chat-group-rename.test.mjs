@@ -85,7 +85,7 @@ test("a rename after the first Member Turn is durable with its lock", async () =
   await controller.addMember("codex");
   const codex = controller.active()[0];
   await controller.dispatch({ target: { kind: "session", sessionId: codex.id, provider: "codex", label: codex.label }, text: "first instruction" });
-  adapter.started.at(-1).updates({ status: "completed", result: "Done." }, controller.state().turns[0].id);
+  adapter.started.find((host) => host.memberId === codex.id).updates({ status: "completed", result: "Done." }, controller.state().turns[0].id);
   await until(() => controller.state().turns[0].status === "completed", "the turn settles");
   await store.flush();
   assert.equal(JSON.parse(await readFile(`${dir}/groups/g-rename.json`, "utf8")).titleLocked, false,

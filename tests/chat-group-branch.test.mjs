@@ -92,7 +92,8 @@ test("a warm member's host is the authority once it reported a branch", async ()
   const [codex] = controller.active();
   started.length = 0;
   await controller.dispatch({ target: { kind: "session", sessionId: codex.id, provider: "codex", label: codex.label }, text: "look" });
-  const host = started.at(-1);
+  const host = started[0];
+  assert.ok(host, "the dispatch starts the member's host");
   host.store.state.git = { name: "release/2.0", detached: false };
   io.reads.length = 0;
 

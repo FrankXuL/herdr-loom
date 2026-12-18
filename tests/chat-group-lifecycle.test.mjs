@@ -87,10 +87,15 @@ const until = async (predicate, what) => {
 };
 
 const byProvider = (controller, provider) => controller.active().find((member) => member.provider === provider);
+const hostFor = (adapter, member) => {
+  const host = adapter.started.find((entry) => entry.memberId === member.id);
+  assert.ok(host, `a host for ${member.label}`);
+  return host;
+};
 
 async function peerExchange(controller, adapter, member, text, result) {
   const turn = await controller.dispatch({ target: memberTarget(member), text });
-  const host = adapter.started.at(-1);
+  const host = hostFor(adapter, member);
   host.updates({ status: "completed", result }, turn.id);
   await until(() => controller.state().turns.find((entry) => entry.id === turn.id)?.status === "completed", "the peer turn settles");
   return host;
@@ -182,9 +187,11 @@ test("a Reopened member catches up the body it missed before its next prompt", a
   assert.equal(controller.warm(claude.id), false, "no host until the next prompt");
 
   await controller.dispatch({ target: memberTarget(controller.member(claude.id)), text: "back again" });
-  const host = adapter.started.at(-1);
+  const hosts = adapter.started.filter((entry) => entry.memberId === claude.id);
+  assert.equal(hosts.length, 2, "the reopened member starts a fresh host");
+  const host = hosts[hosts.length - 1];
   assert.equal(host.sessionFile, "/sessions/claude-1.jsonl", "a cold member resumes its own native session");
-  const text = host.sent.at(-1).text;
+  const text = host.sent[host.sent.length - 1].text;
   assert.ok(text.startsWith("back again\n\n[[herdr:group-context v=1 mode=delta"), text.slice(0, 120));
   assert.match(text, /missed prompt/, "the turns it missed while Closed travel in the delta");
   assert.match(text, /missed answer/);

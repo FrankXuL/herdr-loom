@@ -42,7 +42,8 @@ test("a turn continued in Peek anchors at the parent Chat's latest position", as
   // The person kept chatting with the Primary Agent and then continued in Peek.
   latest = "item-9";
   adapter.channel(first.sessionId)({ externalTurn: "start", runId: "x-peek-2", text: "Continue here", progress: "Working" }, null);
-  const turn = controller.runs.at(-1);
+  const turn = controller.runs.find((run) => run.id === "x-peek-2");
+  assert.ok(turn, "the Peek turn is appended");
   assert.equal(turn.id, "x-peek-2");
   assert.equal(turn.anchorItemId, "item-9", "the Peek turn lands where the person was reading");
   assert.equal(turn.external, true, "and reads as from Peek");
@@ -57,7 +58,7 @@ test("a controller without a view keeps the session's first anchor", async () =>
   adapter.channel(first.sessionId)({ status: "completed", result: "First answer" }, first.id);
   adapter.channel(first.sessionId)({ externalTurn: "start", runId: "x-peek-3", text: "Continue", progress: "Working" }, null);
 
-  assert.equal(controller.runs.at(-1).anchorItemId, "anchor-1",
+  assert.equal(controller.runs.find((run) => run.id === "x-peek-3").anchorItemId, "anchor-1",
     "a view that cannot name its newest item keeps the old session-level anchor");
   await controller.close();
 });
@@ -69,6 +70,6 @@ test("an empty latest anchor falls back to the first run's anchor", async () => 
   adapter.channel(first.sessionId)({ status: "completed", result: "First answer" }, first.id);
   adapter.channel(first.sessionId)({ externalTurn: "start", runId: "x-peek-4", text: "Continue", progress: "Working" }, null);
 
-  assert.equal(controller.runs.at(-1).anchorItemId, "anchor-1");
+  assert.equal(controller.runs.find((run) => run.id === "x-peek-4").anchorItemId, "anchor-1");
   await controller.close();
 });

@@ -773,7 +773,8 @@ test("an external Peek turn inherits the first run anchor, notifies once on star
   const beforeChanges = changes;
   update({ externalTurn: "start", runId: "x-late", text: "", progress: "Working" }, null);
   assert.equal(changes - beforeChanges, 1, "starting an external turn notifies once");
-  const external = controller.runs.at(-1);
+  const external = controller.runs.find((run) => run.id === "x-late");
+  assert.ok(external, "the Peek turn is appended");
   assert.equal(external.anchorItemId, "anchor-1", "inherits the session's first run anchor");
 
   update({ text: "Late Peek prompt" }, "x-late");

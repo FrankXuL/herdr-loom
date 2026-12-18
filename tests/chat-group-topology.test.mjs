@@ -252,7 +252,8 @@ test("a live Group Chat publishes its own entry on open and on every durable cha
   assert.equal(cache.get(GROUPS_SHARED)["g-test"].status, "working", "a Member Turn in flight is working");
   assert.equal(cache.get(GROUPS_SHARED)["g-test"].title, "outline the store", "the first instruction names the group");
 
-  const host = adapter.started.at(-1);
+  const host = adapter.started.find((entry) => entry.memberId === member.id);
+  assert.ok(host, "the dispatch starts the member's host");
   host.updates({ status: "completed", result: "Three seams." }, controller.state().turns[0].id);
   await until(() => controller.state().turns[0].status === "completed", "the turn settles");
   assert.equal(cache.get(GROUPS_SHARED)["g-test"].status, "done", "a finished reply is news until the tab gets focus");

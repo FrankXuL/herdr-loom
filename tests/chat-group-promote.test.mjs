@@ -99,9 +99,9 @@ test("promoting a warm member hands its host over as a normal Chat and persists 
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const codex = byProvider(controller, "codex");
   const turn = await controller.dispatch({ target: memberTarget(codex), text: "outline the store" });
-  adapter.started.at(-1).updates({ status: "completed", result: "It holds." }, turn.id);
+  adapter.started.find((host) => host.memberId === codex.id).updates({ status: "completed", result: "It holds." }, turn.id);
   await until(() => controller.state().turns[0].status === "completed", "the turn settles");
-  const host = adapter.started.at(-1);
+  const host = adapter.started.find((entry) => entry.memberId === codex.id);
 
   const promoted = controller.promoteMember(codex.id);
   assert.deepEqual(adapter.relabeled, [host.address],
@@ -122,7 +122,7 @@ test("promoting a cold member with a native file opens the tab directly, with no
   const { controller, adapter, dir } = await makeGroup({ seed: ["claude"] });
   const claude = byProvider(controller, "claude");
   const turn = await controller.dispatch({ target: memberTarget(claude), text: "review it" });
-  const host = adapter.started.at(-1);
+  const host = adapter.started.find((entry) => entry.memberId === claude.id);
   host.updates({ sessionFile: "/sessions/claude-1.jsonl" }, turn.id);
   host.updates({ status: "completed", result: "Done." }, turn.id);
   await until(() => controller.member(claude.id).sessionFile === "/sessions/claude-1.jsonl", "the native file lands");
@@ -227,7 +227,7 @@ test("a closed member cannot be promoted: Reopen is its only way back", async ()
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const codex = byProvider(controller, "codex");
   const turn = await controller.dispatch({ target: memberTarget(codex), text: "outline the store" });
-  adapter.started.at(-1).updates({ status: "completed", result: "It holds." }, turn.id);
+  adapter.started.find((host) => host.memberId === codex.id).updates({ status: "completed", result: "It holds." }, turn.id);
   await until(() => controller.state().turns[0].status === "completed", "the turn settles");
   controller.closeMember(codex.id);
   await until(() => controller.member(codex.id).status === "closed", "the member closes");

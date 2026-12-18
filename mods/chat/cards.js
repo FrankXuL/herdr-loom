@@ -804,9 +804,6 @@ export function delegationPrompt(r, c) {
     .bg(alpha(t.background ?? t.surface, 0.75)).border_1().border_color(alpha(tint, 0.34))
     .text_color(tint).text_size(11.5).font_semibold()
     .child(providerIcon(run.provider, 12)).child(`@${replyLabel(run)}`);
-  const badge = h_flex().gap(6).flex_wrap().items_center()
-    .child(memberPill)
-    .when(Boolean(run.external), (e) => e.child(tag("from Peek", t.dim, t)));
   const quoteRow = renderQuoteChips(quotes, {
     chipId: (i) => `delegation-prompt-chip-${run.id}-${i}`,
     keyId: (i) => `prompt-quote:${run.id}:${i}`,
@@ -816,7 +813,7 @@ export function delegationPrompt(r, c) {
   }, c);
   const trimmed = instruction.trim();
   const inline = Boolean(trimmed) && !instruction.includes("\n") && instruction.length <= 80 && !run.external && !quoteRow;
-  const promptBody = div().text_size(14).line_height(`${SPACE.lineH}px`)
+  const promptBody = () => div().text_size(14).line_height(`${SPACE.lineH}px`)
     .child(prose(`md-prompt-${run.id}`, instruction || " ", c.openLink));
   const hovered = c.hover === `prompt-${run.id}`;
   const acts = h_flex().gap(2).items_center().opacity(hovered ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
@@ -828,10 +825,13 @@ export function delegationPrompt(r, c) {
       .on_click((_e, cx) => c.editResendRun(run, cx)).child(icon("pencil", 12.5))));
   const bubble = styleUserBubble(v_flex().id(`delegation-prompt-${run.id}`).min_w(0).max_w(userBubbleMaxW(c.colW)).gap(6), t);
   if (inline) {
-    bubble.child(h_flex().gap(8).items_center().child(memberPill).child(promptBody.min_w(0)));
+    bubble.child(h_flex().gap(8).items_center().child(memberPill).child(promptBody().min_w(0)));
   } else {
+    const badge = h_flex().gap(6).flex_wrap().items_center()
+      .child(memberPill)
+      .when(Boolean(run.external), (e) => e.child(tag("from Peek", t.dim, t)));
     bubble.child(badge)
-      .when(Boolean(trimmed), (e) => e.child(promptBody));
+      .when(Boolean(trimmed), (e) => e.child(promptBody()));
   }
   return h_flex().id(`delegation-prompt-row-${run.id}`).gap(6).items_end().justify_end()
     .on_hover((h, cx) => c.setHover?.(`prompt-${run.id}`, h, cx))

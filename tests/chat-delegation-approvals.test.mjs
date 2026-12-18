@@ -357,13 +357,20 @@ test("a Delegated Session without a warm host is refused promotion instead of op
 // ---- the timeline card -------------------------------------------------------
 
 function fakeElement() {
-  const node = { _children: [], _props: {} };
+  const node = { _isEl: true, _parented: false, _children: [], _props: {} };
+  const attach = (value) => {
+    if (value && value._isEl) {
+      if (value._parented) throw new Error("element was already added to a parent; elements are single-use values");
+      value._parented = true;
+    }
+    node._children.push(value);
+  };
   const builder = new Proxy(node, {
     get(target, method) {
       if (method in target) return target[method];
       if (method === "id") return (value) => { target._id = value; return builder; };
-      if (method === "child") return (value) => { target._children.push(value); return builder; };
-      if (method === "children") return (values) => { target._children.push(...values); return builder; };
+      if (method === "child") return (value) => { attach(value); return builder; };
+      if (method === "children") return (values) => { for (const value of values ?? []) attach(value); return builder; };
       if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
       if (method === "on_click") return (callback) => { target.onClick = callback; return builder; };
       if (method === "toJSON") return undefined;

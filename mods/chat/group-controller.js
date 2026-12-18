@@ -104,11 +104,11 @@ export function planMemberSend({ target = null, body = "", images = [] } = {}) {
   return content ? { kind: "send" } : { kind: "noop" };
 }
 
-// The `@query` tail of a prompt that starts with one, as the mention menu
-// pre-filters it (the same shape `Composer.wanted()` returns at position 0).
+// The `@query` at the very start of a prompt, as the mention menu pre-filters
+// it. The rest of the prompt follows it (`"@cod review auth.js"` → `"cod"`).
 export function leadingQuery(text) {
-  const m = /^@([^\s@]*(?: +#\d*)?\s?)$/.exec(String(text ?? ""));
-  return m ? m[1].replace(/\s+$/, "") : "";
+  const m = /^@([^\s@]*)/.exec(String(text ?? ""));
+  return m ? m[1] : "";
 }
 
 // Folders that never answer "which file did I mean" and can dwarf a workspace.
@@ -292,6 +292,9 @@ export class GroupController {
   }
 
   async load() {
+    // The store keys history by its cwd; seed it from the pane's folder when the
+    // caller built the store without one.
+    if (this.store && !this.store.cwd && this.cwd) this.store.cwd = this.cwd;
     await this.store.load?.();
     this.limits ??= await loadGroupContextLimits(
       async (file) => (file && this.io?.readFile ? this.io.readFile(file) : null),
@@ -536,7 +539,11 @@ export class GroupController {
   async dispatch({ target = null, memberId = null, provider = null, text = "", images = [], mode = "auto" } = {}) {
     if (this.closed) throw new Error("This Group Chat is closing");
     const body = String(text ?? "");
-    const files = Array.isArray(images) ? images.map(String) : [];
+    // A caller may hand over plain paths or `{ name, path }` metadata; the host
+    // takes paths, the snapshot keeps `{ name, path }` (normalized by the store).
+    const files = (Array.isArray(images) ? images : [])
+      .map((image) => (typeof image === "string" ? image : typeof image?.path === "string" ? image.path : null))
+      .filter((image) => typeof image === "string" && image);
     if (!body.trim() && !files.length) throw new Error("Nothing to send");
     let member = memberId ? this.member(memberId) : target?.sessionId ? this.member(target.sessionId) : null;
     let brandNew = false;

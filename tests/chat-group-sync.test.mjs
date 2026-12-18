@@ -353,6 +353,24 @@ test("the envelope stays behind the body and the assembled send is clamped to 20
     "a prompt that leaves no room for the envelope sends its own text and no half-open marker");
 });
 
+test("a prompt's images persist as { name, path } and reach a peer as an attachment line", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex", "claude"] });
+  const codex = byProvider(controller, "codex");
+  const claude = byProvider(controller, "claude");
+  const image = { name: "chart.png", path: "/abs/chart.png" };
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "look at this", images: [image], mode: "auto" });
+  const host = hostFor(adapter, codex);
+  assert.deepEqual(host.sent[0].images, ["/abs/chart.png"], "the host receives the path, not an object");
+  host.updates({ status: "completed", result: "seen" }, turn.id);
+  await until(() => turnById(controller, turn.id).status === "completed", "the turn settles");
+
+  assert.deepEqual(turnById(controller, turn.id).images, [image], "the snapshot keeps { name, path }");
+  await controller.dispatch({ target: memberTarget(claude), text: "review it", mode: "auto" });
+  const text = latestSent(hostFor(adapter, claude)).text;
+  assert.match(text, /\[Attached image: chart\.png \(\/abs\/chart\.png\)\]/, "the peer sees a real attachment line");
+  assert.doesNotMatch(text, /\[object Object\]/);
+});
+
 test("settings.json overrides the context budget and invalid values fall back to the defaults", async () => {
   const { controller, adapter } = await makeGroup({
     seed: ["codex", "claude"],

@@ -284,6 +284,17 @@ test("a delegation prompt carries its Quote Chips and attached images", () => {
     "attached images are part of the prompt");
 });
 
+test("a Group Turn's { name, path } image renders by its real path, never [object Object]", () => {
+  const run = {
+    id: "run-gimg", provider: "codex", label: "codex #1", status: "running", text: "look",
+    images: [{ name: "chart.png", path: "/abs/chart.png" }],
+  };
+  const element = render(promptRow(run), context());
+  const node = allNodes(element).find((entry) => entry._id === "img-run-gimg-0");
+  assert.ok(node, "the object image still renders a thumbnail or chip");
+  assert.doesNotMatch(allText(element), /\[object Object\]/);
+});
+
 test("a delegation reply renders inline Markdown on a 2px rail that follows the run's state", () => {
   const railOf = (run) => {
     const el = render(replyRow(run), context());

@@ -205,6 +205,34 @@ test("Enter on a working member steers it: the superseded turn settles stopped a
   assert.equal(working.userBodySeq, steered.userBodySeq + 2,
     "the merged prompt takes its own reply cursor, so the answer never reads as its predecessor's");
   assert.equal(steered.replyBodySeq, null, "a merged turn owns no reply of its own");
+
+  // A terminal frame the host queued for the old run must not revive it.
+  host.updates({ status: "completed", result: "late answer" }, first.id);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [stillSteered] = controller.state().turns;
+  assert.equal(stillSteered.status, "stopped", "a late terminal frame cannot revive a steered turn");
+  assert.equal(stillSteered.steered, true);
+  assert.equal(stillSteered.result, null, "and never attaches an answer to it");
+  assert.equal(stillSteered.replyBodySeq, null);
+});
+
+test("a Stop then a late terminal frame keeps the turn stopped", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "work" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", streamText: "partial" }, turn.id);
+  await until(() => controller.state().turns[0].status === "running", "the turn works");
+
+  controller.stopMember(codex.id);
+  host.updates({ status: "stopped" }, turn.id);
+  await until(() => controller.state().turns[0].status === "stopped", "the turn stops");
+  host.updates({ status: "completed", result: "too late" }, turn.id);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const [stopped] = controller.state().turns;
+  assert.equal(stopped.status, "stopped", "a late frame never rolls a stopped turn back to completed");
+  assert.equal(stopped.result, null);
 });
 
 test("a queued Alt+Enter follow-up is never superseded by a steer", async () => {

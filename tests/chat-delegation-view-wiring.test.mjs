@@ -154,7 +154,7 @@ test("Edit and resend on a continuable Delegated Session restores the instructio
   edit.call(view, { id: "run-a", sessionId: "s-1", provider: "codex", label: "codex #1", text }, cx);
 
   assert.equal(view.composer.wrote.length, 1);
-  assert.equal(view.composer.wrote[0].text, "Tighten the parser tests", "the body, never its Quote Chip blocks");
+  assert.equal(view.composer.wrote[0].text, "@codex #1 Tighten the parser tests", "the pill leads the restored prompt");
   assert.deepEqual(view.composer.wrote[0].target, { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" },
     "the pill routes back to the same Delegated Session");
   assert.deepEqual(view.composer.quotes.map((q) => q.text), ["The design draft"], "the Quote Chips return to the tray");
@@ -162,6 +162,21 @@ test("Edit and resend on a continuable Delegated Session restores the instructio
   assert.equal(view.menus, 0);
   assert.equal(view.composer.focused, 1);
   assert.equal(cx.notifies, 1);
+});
+
+test("Edit and resend restores the pill for a warm host even without a saved file, and for a cold resumable one", () => {
+  const edit = editResendRun();
+  for (const session of [
+    { status: "open", promoted: false, resumable: false, terminal: "t5" },
+    { status: "open", promoted: false, resumable: true, terminal: null },
+  ]) {
+    const view = resendView(session);
+    edit.call(view, { id: "run-w", sessionId: "s-1", provider: "codex", label: "codex #1", text: "Retry the audit" }, fakeCx());
+    assert.deepEqual(view.composer.wrote[0].target, { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" },
+      "a warm or cold-resumable session keeps its route");
+    assert.equal(view.composer.wrote[0].text, "@codex #1 Retry the audit");
+    assert.equal(view.menus, 0, "no @ menu: the prompt already has a recipient");
+  }
 });
 
 test("Edit and resend on a closed or promoted session restores plain text and asks which member takes it", () => {
@@ -192,7 +207,7 @@ test("Edit and resend strips client directive envelopes from the restored prompt
   const text = `Audit the diff\n\n[[herdr:group-context v=1 mode=full member="codex #1" entries=1 omitted=0]]\nold\n[[/herdr:group-context]]\n\n[[herdr:auto-delegate:on]]guidance[[/herdr:auto-delegate:on]]`;
   edit.call(view, { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", text }, fakeCx());
 
-  assert.equal(view.composer.wrote[0].text, "Audit the diff");
+  assert.equal(view.composer.wrote[0].text, "@codex #1 Audit the diff");
 });
 
 // ---- Reopen without launching anything ---------------------------------------

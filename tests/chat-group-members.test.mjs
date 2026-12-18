@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { activeMembers, memberStatus, memberTarget, memberTurnPatch, planMemberSend } from "../mods/chat/group-controller.js";
+import { activeMembers, leadingQuery, memberStatus, memberTarget, memberTurnPatch, planMemberSend } from "../mods/chat/group-controller.js";
 
 // menus.js is a GPUI module: load its pure list builders with stub bindings.
 const menusSource = await readFile(new URL("../mods/chat/menus.js", import.meta.url), "utf8");
@@ -90,4 +90,11 @@ test("@ autocomplete in a Group Chat lists members in MRU order, then New member
 test("the Primary Chat's @ menu still mixes Delegated Sessions with workspace files", () => {
   const rows = mentionItems([{ kind: "session", id: "s-1", provider: "codex", label: "codex #1" }, "claude"], ["src/a.ts"], "", "codex");
   assert.deepEqual(rows.map((x) => (typeof x === "string" ? x : x.label)), ["codex #1", "Claude", "src/a.ts"]);
+});
+
+test("the @query prefilter reads only the leading token, keeping the prompt that follows", () => {
+  assert.equal(leadingQuery("@cod review auth.js"), "cod");
+  assert.equal(leadingQuery("@codex #2 run tests"), "codex");
+  assert.equal(leadingQuery("review auth.js"), "");
+  assert.deepEqual(planMemberSend({ target: null, body: "@cod review auth.js", images: [] }), { kind: "menu", query: "cod" });
 });

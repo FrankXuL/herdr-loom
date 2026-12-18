@@ -259,8 +259,10 @@ test("Group Chat opens a peer Chat tab in the focused folder and remembers the c
     spaces: () => [{ id: "space-1", folder: "/work/repo", machine: null }],
   });
 
+  const beforeOpen = tasks.length;
   view.open(view.visible().findIndex((c) => c.id === "group"), cx);
-  await tasks.at(-1)(cx);
+  assert.equal(tasks.length, beforeOpen + 1, "opening the Group Chat schedules one task");
+  await tasks[beforeOpen](cx);
 
   const tab = runCalls.find(([command]) => command === "tab.new");
   assert.equal(tab?.[1]?.name, "Group Chat", "the tab starts on the default title");
@@ -275,8 +277,10 @@ test("Group Chat Split right splits a peer Chat pane instead of a new tab", asyn
   const runCalls = [], groupSplits = [], splitCalls = [];
   const { view, cx, tasks } = await mountLauncher({ runCalls, groupSplits, splitCalls });
 
+  const beforeSplit = tasks.length;
   view.split(view.visible().findIndex((c) => c.id === "group"), cx);
-  await tasks.at(-1)(cx);
+  assert.equal(tasks.length, beforeSplit + 1, "splitting the Group Chat schedules one task");
+  await tasks[beforeSplit](cx);
 
   assert.equal(groupSplits.length, 1, "the split goes through the group's own split action");
   assert.deepEqual(splitCalls, [], "no primary Chat is launched beside it");

@@ -425,7 +425,7 @@ export default class HerdrChat extends View {
       this.composer.placeholder = "Message a @Group Member…";
       this.membersOpen = false;
       this.groupProviders = [];
-      this.groupPersist = new GroupStore({ dir: `${stateDir()}/groups`, groupId: this.groupId, io: groupIo() });
+      this.groupPersist = new GroupStore({ dir: `${stateDir()}/groups`, groupId: this.groupId, cwd: this.cwd, io: groupIo() });
       // The catalog the workbench draws this Group Chat from (its tab, the project
       // dot, the Agents sidebar) and the context bars of its warm members.
       this.groupCatalog = new GroupCatalog({ readShared: (key) => shared(key), setShared: (key, value) => setShared(key, value) });
@@ -1601,7 +1601,8 @@ export default class HerdrChat extends View {
   insertMemberPill(target, cx) {
     if (!target) return;
     if (this.composer.delegationPill()) this.composer.removeDelegation();
-    const rest = this.composer.value.trimStart();
+    // A raw `@query` prefix is replaced by the pill; plain text is kept whole.
+    const rest = this.composer.value.replace(/^@[^\s@]*\s*/, "").trimStart();
     const pill = target.kind === "session" ? `@${target.label}` : `@${target.provider}`;
     this.composer.set(`${pill}${rest ? ` ${rest}` : ""}`, target);
     this.composer.focus();
@@ -3171,22 +3172,17 @@ export default class HerdrChat extends View {
     const session = run.sessionId
       ? (this.groupMode ? this.group?.sessionState(run.sessionId) ?? null : this.delegation?.sessionState(run.sessionId) ?? null)
       : null;
-    // A Group Chat restores the member's own pill while it is still active;
-    // a closed or promoted member gets pure text and the @ menu instead.
-    const target = this.groupMode
-      ? (session?.status === "open" && !session.promoted
-        ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
-        : null)
-      : (session?.status === "open" && !session.promoted && session.resumable
-        ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
-        : null);
+    // A warm host (its own address) or a saved conversation can take the prompt
+    // again. A closed or promoted session gets pure text and the @ menu instead.
+    const target = session && session.status === "open" && !session.promoted && (session.terminal || session.resumable)
+      ? { kind: "session", sessionId: run.sessionId, provider: run.provider, label: run.label }
+      : null;
     for (const quote of parsed?.quotes ?? []) this.composer.addQuote(quote);
-    if (target && this.groupMode) {
-      // The member's pill leads the draft again: the same prompt, the same
-      // recipient as the turn it is resending.
+    if (target) {
+      // The pill leads the draft again: the same prompt, the same recipient as the
+      // turn it is resending. Quote Chips stay attached.
       this.composer.set(`@${target.label}${instruction ? ` ${instruction}` : ""}`, target);
-    } else if (target) this.composer.set(instruction, target);
-    else {
+    } else {
       // The `@` the person would type, caret right after it: the Composer's own
       // member menu opens, and picking one replaces that `@` with the pill. The
       // prompt therefore has no route to the Primary Agent by accident.

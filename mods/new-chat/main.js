@@ -31,7 +31,7 @@ import * as fs from "fs/promises";
 import { randomBytes, randomUUID } from "crypto";
 import os from "os";
 import { UpdateQuestion, checkHosts, checkRelease, checkRunning } from "./update.js";
-import { captureSplitOrigin, splitNewChat } from "./split-chat.js";
+import { captureSplitOrigin, splitNewChat, splitNewGroup } from "./split-chat.js";
 import { providerChoices, readProviderRegistry } from "./providers.js";
 import { GROUP_TITLE } from "./group-rules.js";
 
@@ -469,7 +469,7 @@ export default class NewChat extends View {
     this.done = true;
     const choice = list[i];
     const overlay = props()?.overlay;
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       const api = { panes, spaces, run, hexId, newGroupId, sleep: (ms) => cx.sleep(ms), rememberLast, win: WIN, exec, appHome, readTextFile, fs };
       try {
         if (choice.isGroup) await splitNewGroup(this.splitOrigin, api);

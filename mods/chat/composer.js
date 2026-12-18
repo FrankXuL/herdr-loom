@@ -367,8 +367,11 @@ export class Composer {
     if (!token) return;
     const m = this.menu;
     const start = m?.start ?? 0;
-    const end = start + 1 + (m?.query?.length ?? 0);
-    const hasFollowingSpace = /\s/.test(this.value[end] ?? "");
+    // A raw `@query` in the text is replaced whole. Plain text with no `@` gets
+    // the pill inserted before it — never deleting its first character.
+    const raw = this.value[start] === "@";
+    const end = raw ? start + 1 + (m?.query?.length ?? 0) : start;
+    const hasFollowingSpace = raw && /\s/.test(this.value[end] ?? "");
     this.ta.set_selected_range({ start, end });
     this.ta.replace_with_token(token);
     if (!hasFollowingSpace) this.ta.replace(" ");

@@ -146,13 +146,16 @@ export function item(it, c, footer, slot = true, speaker = false) {
 function images(paths, sizes, owner, c) {
   if (!paths?.length) return null;
   const maxW = Math.min(320, c.colW * 0.6);
-  return h_flex().gap(8).flex_wrap().children(paths.map((path, i) => {
+  return h_flex().gap(8).flex_wrap().children(paths.map((entry, i) => {
+    // A Group Turn keeps `{ name, path }`; an item's own images are plain paths.
+    const path = typeof entry === "string" ? entry : entry?.path;
+    if (!path) return null;
     const size = sizes?.[i] ?? null;
     const k = size && Math.min(1, maxW / size.w, 320 / size.h);
     const [w, h] = (size ? [size.w * k, size.h * k] : [maxW, (maxW * 10) / 16]).map((v) => Math.max(1, Math.round(v)));
     return thumbnail(`img-${owner}-${i}`, { path, size }, w, h, c)
       ?? fileChip(`img-${owner}-${i}`, baseName(path), c.t).cursor_pointer().on_click((_e, cx) => c.enlarge(path, size, cx));
-  }));
+  }).filter(Boolean));
 }
 
 // Under a message: when it was, copy, and (user) edit and resend. Fades in

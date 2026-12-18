@@ -71,10 +71,10 @@ function errorText(value) {
 function images(value) {
   const list = [];
   for (const entry of Array.isArray(value) ? value : []) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const file = optionalText(entry.path);
+    const file = typeof entry === "string" ? optionalText(entry) : optionalText(entry?.path);
     if (!file) continue;
-    list.push({ name: optionalText(entry.name) ?? String(file).split(/[\\/]/).pop(), path: file });
+    const name = typeof entry === "object" && entry ? optionalText(entry.name) : null;
+    list.push({ name: name ?? String(file).split(/[\\/]/).pop(), path: file });
   }
   return list;
 }
@@ -254,12 +254,13 @@ const isConflict = (err) => err?.conflict === true || err?.code === "ESTALE";
 // interleaves two snapshots, and the file is only created once the Group Chat
 // holds a real Member Turn (an empty draft leaves zero disk clutter).
 export class GroupStore {
-  constructor({ dir, groupId, io, now = Date.now }) {
+  constructor({ dir, groupId, cwd = "", io, now = Date.now }) {
     this.dir = dir;
     this.groupId = groupId;
+    this.cwd = String(cwd ?? "");
     this.io = io;
     this.now = now;
-    this.current = createGroupSnapshot({ id: groupId, cwd: "", now: this.now() });
+    this.current = createGroupSnapshot({ id: groupId, cwd: this.cwd, now: this.now() });
     this.problem = null;
     // The exact contents this store believes are on disk (null: no file yet).
     this.expected = null;
@@ -297,7 +298,7 @@ export class GroupStore {
     this.expected = typeof text === "string" ? text : null;
 
     if (typeof text !== "string" || !text.trim()) {
-      this.current = createGroupSnapshot({ id: this.groupId, cwd: "", now: this.now() });
+      this.current = createGroupSnapshot({ id: this.groupId, cwd: this.cwd, now: this.now() });
       return this.current;
     }
 
@@ -310,13 +311,15 @@ export class GroupStore {
       return this.current;
     }
 
+    // A snapshot written before the cwd was passed in adopts the tab's folder.
+    if (!snapshot.cwd && this.cwd) snapshot.cwd = this.cwd;
     this.current = snapshot;
     return this.current;
   }
 
   #fail(reason) {
     this.problem = { path: this.path(), reason };
-    this.current = createGroupSnapshot({ id: this.groupId, cwd: "", now: this.now() });
+    this.current = createGroupSnapshot({ id: this.groupId, cwd: this.cwd, now: this.now() });
   }
 
   // The person's own name for this Group Chat (spec #34 story 45), with the lock
@@ -425,6 +428,9 @@ export class GroupStore {
       settleTurn(turnId, patch = {}) {
         const turn = draft.turns.find((candidate) => candidate.id === turnId);
         if (!turn) return null;
+        // A settled turn is final: a late terminal frame for a steered/stopped
+        // run must never rewrite it (spec #34 P0-4).
+        if (TERMINAL.has(turn.status)) return turn;
         if (TURN_STATUS.has(patch.status)) turn.status = patch.status;
         if ("result" in patch) turn.result = typeof patch.result === "string" ? patch.result : null;
         if ("error" in patch) turn.error = errorText(patch.error);

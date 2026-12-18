@@ -215,6 +215,20 @@ test("selecting a provider creates a removable inline target pill while payload 
   assert.equal(composer.delegationTarget(), null, "the target can be removed without deleting the prompt");
 });
 
+test("picking a member after plain text or a raw @query never eats the prompt's first character", () => {
+  const plain = makeComposer();
+  plain.set("review auth.js");
+  plain.menu = { kind: "mentions", query: "", start: 0 };
+  plain.insertDelegation("codex", "Codex");
+  assert.equal(plain.value, "@codex review auth.js", "plain text keeps its first character");
+
+  const raw = makeComposer();
+  raw.set("@cod review auth.js");
+  raw.menu = { kind: "mentions", query: "cod", start: 0 };
+  raw.insertDelegation("codex", "Codex");
+  assert.equal(raw.value, "@codex review auth.js", "the raw @query prefix is replaced whole");
+});
+
 test("removing a target also removes its one following space", () => {
   const composer = makeComposer();
   composer.set("@codex  task", { provider: "codex", label: "Codex" });

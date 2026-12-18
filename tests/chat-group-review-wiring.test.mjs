@@ -142,11 +142,11 @@ test("Peek on a promoted member focuses its own tab instead of warming nothing",
   assert.deepEqual(calls.flashed, []);
 });
 
-test("Peek on a closed member reopens it cold and says so", async () => {
+test("Peek on a closed member never silently reopens it", async () => {
   const { view, calls } = peekView({ member: { id: "s-2", label: "claude #1", promoted: false, status: "closed" } });
   await peekMember().call(view, "s-2", fakeCx());
-  assert.deepEqual(calls.reopened, ["s-2"], "a closed member has no host to attach to: Reopen, never throw");
-  assert.deepEqual(calls.flashed, ["@claude #1 is closed · reopened cold"]);
+  assert.deepEqual(calls.reopened, [], "Peek is not a door back into a closed member");
+  assert.deepEqual(calls.flashed, ["@claude #1 is closed · use Reopen to bring it back"]);
   assert.deepEqual(calls.tabs, []);
 });
 

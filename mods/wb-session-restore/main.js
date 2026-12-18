@@ -3,6 +3,7 @@ import { h_flex } from "gpui-base";
 import { appHome, checking, exec, hc, machines, panes, readTextFile, run, setShared, shared, spaces, terminals, theme } from "herdr";
 import { captureInventory } from "./inventory.js";
 import { createSessionRestoreDriver, SNAPSHOT_INTERVAL_MS } from "./runtime.mjs";
+import * as fs from "fs/promises";
 
 const oneLine = (value, max = 180) => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -79,7 +80,7 @@ export default class SessionRestore extends View {
     const home = String(appHome()).replace(/\/+$/, "");
     const launchNode = runtimeNode(home);
     const launchHelper = `${home}/mods/wb-session-restore/launch-cwd.mjs`;
-    const inventoryApi = { appHome, spaces, panes, terminals, machines, readTextFile, hc, exec, node: launchNode, sleep: (ms) => cx.sleep(ms) };
+    const inventoryApi = { appHome, spaces, panes, terminals, machines, readTextFile, readFile: (file) => fs.readFile(file, "utf8"), hc, exec, node: launchNode, sleep: (ms) => cx.sleep(ms) };
     this.driver = createSessionRestoreDriver({
       appHome: home,
       captureInventory: (savedSnapshot, options) => captureInventory(inventoryApi, { savedSnapshot, ...options }),

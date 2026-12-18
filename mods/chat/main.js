@@ -389,7 +389,9 @@ export default class HerdrChat extends View {
       cx.notify();
     });
     this.composer = new Composer(cx, {
-      placeholder: `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
+      placeholder: p.mode === "group"
+        ? "Message a @Group Member…"
+        : `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
       onChange: (cx) => { this.updateMenu(cx); this.debug.mark(); cx.notify(); },
       onPasteOther: (cx) => this.pasteImage(cx),
       // req logs a failure. An older host has no detach_image: its chips aren't the chat's copies.
@@ -407,7 +409,6 @@ export default class HerdrChat extends View {
       this.groupId = this.chat;
       this.cwd = p.cwd || home();
       this.composer.groupMode = true;
-      this.composer.placeholder = "Message a @Group Member…";
       this.membersOpen = false;
       this.groupProviders = [];
       this.groupPersist = new GroupStore({ dir: `${stateDir()}/groups`, groupId: this.groupId, cwd: this.cwd, io: groupIo() });
@@ -1665,9 +1666,8 @@ export default class HerdrChat extends View {
         return cx.notify();
       }
       if (member.status !== "open") {
-        // Closed: nothing to attach to. Reopen it cold; the next @ wakes it.
-        this.group?.reopenMember(id);
-        this.flash(`@${member.label} is closed · reopened cold`, cx);
+        // Closed: never silently reopen from Peek; Reopen is the deliberate way back.
+        this.flash(`@${member.label} is closed · use Reopen to bring it back`, cx);
         this.debug.mark();
         return cx.notify();
       }
@@ -1764,6 +1764,14 @@ export default class HerdrChat extends View {
   }
 
   reopenMember(id, cx) {
+    const member = this.group?.member(id);
+    if (member && !member.sessionFile) {
+      // Nothing on disk to come back to: Reopen is not offered in the UI, and a
+      // direct call says why instead of waking an empty host.
+      this.flash(`@${member.label} has no saved conversation to reopen`, cx);
+      this.debug.mark();
+      return cx.notify();
+    }
     this.group?.reopenMember(id);
     this.debug.mark();
     cx.notify();

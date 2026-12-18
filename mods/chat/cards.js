@@ -855,10 +855,11 @@ export function delegationReply(r, c) {
   const foldable = !active && body.lines > REPLY_FOLD_LINES;
   const open = c.expanded.has(`reply:${run.id}`);
   const folded = foldable && !open;
+  const foldFade = folded ? fadeBar(c, `delegation-fold-fade-${run.id}`, 0)?.bottom(0) : null;
   const bodyBox = bodyEl
     ? div().relative().w_full().when(folded, (e) => e.max_h(REPLY_FOLD_H).overflow_hidden()).child(bodyEl)
+      .when(Boolean(foldFade), (e) => e.child(foldFade))
     : null;
-  const foldFade = folded ? fadeBar(c, `delegation-fold-fade-${run.id}`, 0)?.bottom(0) : null;
   const foldRow = foldable ? h_flex().id(`delegation-fold-${run.id}`).h(24).gap(4).items_center().rounded(6)
     .cursor_pointer().text_size(11.5).text_color(t.accent).hover((s) => s.bg(t.hover))
     .on_click((_e, cx) => c.toggle(`reply:${run.id}`, cx))
@@ -905,7 +906,6 @@ export function delegationReply(r, c) {
       .child(head)
       .when(Boolean(pulseLine), (e) => e.child(pulseLine))
       .when(Boolean(bodyBox), (e) => e.child(bodyBox))
-      .when(Boolean(foldFade), (e) => e.child(foldFade))
       .when(Boolean(errorLine), (e) => e.child(errorLine))
       .when(Boolean(approval), (e) => e.child(approval))
       .when(Boolean(waitingStrip), (e) => e.child(waitingStrip))

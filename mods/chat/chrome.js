@@ -442,8 +442,9 @@ export function memberSections({ members = [], providers = [] } = {}) {
       rows: history.map((entry) => ({
         id: entry.id, kind: "member", label: entry.label, state: entry.promoted ? "tab" : "closed",
         // Only a promoted member has a tab of its own to open: a closed one has
-        // no host, so Reopen (cold) is its one way back (spec #34 2C).
-        actions: entry.promoted ? ["tab"] : ["reopen"],
+        // no host, so Reopen (cold) is its one way back, and only with a saved
+        // conversation to reopen (spec #34 2C).
+        actions: entry.promoted ? ["tab"] : (entry.sessionFile ? ["reopen"] : []),
       })),
     },
   ].filter((section) => section.rows.length);
@@ -499,7 +500,7 @@ function membersPopover(v, t, roster) {
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(entry.label));
     el = entry.kind === "provider"
       ? el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("New member"))
-      : el.child(div().flex_none().text_size(10.5).text_color(memberStateColor(entry.state, t)).child(MEMBER_WORD[entry.state] ?? "Cold"));
+      : el.child(div().flex_none().text_size(10.5).text_color(memberStateColor(entry.state, t)).child(entry.state === "tab" ? "in a tab" : MEMBER_WORD[entry.state] ?? "Cold"));
     for (const action of entry.actions) el = el.child(button(entry, action));
     return el;
   };

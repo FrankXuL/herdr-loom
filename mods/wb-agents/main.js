@@ -307,8 +307,10 @@ export default class Agents extends View {
     // A Group Member's program is the chat host: the row shows the agent it is, not its host.
     const member = k.labels?.["herdr-chat.group"];
     const provider = k.labels?.["herdr-chat.provider"];
+    const providerRegistry = shared("quartz.providers.registry");
+    const providerRecord = Array.isArray(providerRegistry) ? providerRegistry.find((entry) => entry?.id === provider) : null;
     const pic = icon(k.program, 14, t.foreground)
-      ?? (member && provider ? icon({ icon: providerIconPath(provider, shared("quartz.providers.registry")), tint: false }, 14, t.foreground) : null);
+      ?? (member && provider ? icon({ icon: providerIconPath(provider, providerRegistry), tint: providerRecord?.tint !== false }, 14, t.foreground) : null);
     const on = k.address === shown;
     const context = this.contextForTerminal(k, contextStore);
     const meter = this.contextMeter(t, context, `sub-context-${k.address}`, s.lines.length * 13 + (pic ? 22 : 0));

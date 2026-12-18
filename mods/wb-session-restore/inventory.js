@@ -84,7 +84,12 @@ function referencedChats(layoutTabs) {
 
 async function readGroupSnapshot(api, appRoot, groupId) {
   if (!/^[A-Za-z0-9_-]+$/.test(groupId)) return null;
-  const text = await api.readTextFile(`${appRoot.replace(/[\\/]+$/, "")}/data/herdr-chat/groups/${groupFileName(groupId)}`);
+  const path = `${appRoot.replace(/[\\/]+$/, "")}/data/herdr-chat/groups/${groupFileName(groupId)}`;
+  // Prefer an injected uncapped reader (a long Group Chat outgrows the app's
+  // 1 MiB `readTextFile`); fall back to the plain app read.
+  const read = typeof api.readFile === "function" ? api.readFile : api.readTextFile;
+  let text = null;
+  try { text = await read(path); } catch { text = null; }
   if (text == null || text === "") return null;
   let entry;
   // A corrupt or future-versioned snapshot must not block restoring other panes.

@@ -16,7 +16,6 @@ import { permissionDialog, waitingDialog } from "./delegation.js";
 
 const WORKING = new Set(["starting", "running"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
-const MEMBER_STATUS = new Set(["open", "closed"]);
 
 // The @ targets: open, unpromoted Group Members, most recently addressed first.
 export function activeMembers(members = []) {

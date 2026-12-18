@@ -1680,6 +1680,13 @@ export default class HerdrChat extends View {
         this.debug.mark();
         return cx.notify();
       }
+      if (target.error) {
+        this.flash(target.error === "unresumable"
+          ? `@${member.label} has no saved conversation to open yet`
+          : `@${member.label} is closed · Reopen it before opening a tab`, cx);
+        this.debug.mark();
+        return cx.notify();
+      }
       // The promoted member is a Chat of its own now: its context bars are that
       // tab's to publish, and its host left the group's roster.
       this.memberContext?.release(id);
@@ -3901,6 +3908,12 @@ export default class HerdrChat extends View {
   // Open as tab: the chat in a tab of the parent's space (the one already open, if any). The host
   // stays paneless, under its parent: a tab closed (which ends its panes' terminals) leaves it running.
   openAsTab(cx) {
+    // A Group Member's Peek promotes through its controller (relabel + persist +
+    // a top-level Primary Chat), never as a `subagent` mirror of the group.
+    if (this.groupMode) {
+      const member = this.group?.memberByTerminal(this.sub);
+      if (member) return this.promoteMember(member.id, cx);
+    }
     const k = this.subTerm();
     const all = terminals();
     const parent = k?.parent ? all.find((t) => t.address === k.parent) : null;

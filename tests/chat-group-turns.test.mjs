@@ -34,14 +34,14 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     async startHost({ memberId, provider, label, onUpdate }) {
       if (gate) await gate.promise;
       const handle = {
-        memberId, provider, label, updates: onUpdate, sent: [], answers: [], stopped: 0, closed: false,
+        memberId, provider, label, address: `t-${memberId}`, updates: onUpdate, sent: [], answers: [], stopped: 0, closed: false,
         store: { state: { commands: [{ name: "compact" }], model: { name: "GPT-5" }, usage: { percent: 12 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: "started" }; },
         async answer(payload) { handle.answers.push(payload); },
         async stop() { handle.stopped += 1; },
         async shutdown() { handle.closed = true; },
-        close() { handle.closed = true; },
-        isAlive() { return !handle.closed; },
+        close() { handle.clientClosed = true; },
+        isAlive() { return !handle.closed && !handle.clientClosed; },
         async req() { return { files: [] }; },
       };
       started.push(handle);

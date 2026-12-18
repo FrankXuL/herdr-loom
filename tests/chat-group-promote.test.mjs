@@ -43,15 +43,15 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     async relabelHost(address) { relabeled.push(address); },
     async startHost({ memberId, provider, label, sessionFile = null, onUpdate }) {
       const handle = {
-        memberId, provider, label, sessionFile, updates: onUpdate, sent: [], closed: false,
+        memberId, provider, label, sessionFile, updates: onUpdate, sent: [], closed: false, clientClosed: false,
         address: `t-${memberId}`,
         store: { state: { commands: [], model: { name: "GPT-5" }, usage: { percent: 3 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: "queued" }; },
         async answer() {},
         async stop() {},
         async shutdown() { handle.closed = true; },
-        close() { handle.closed = true; },
-        isAlive() { return !handle.closed; },
+        close() { handle.clientClosed = true; },
+        isAlive() { return !handle.closed && !handle.clientClosed; },
         async req() { return { files: [] }; },
       };
       started.push(handle);
@@ -110,6 +110,7 @@ test("promoting a warm member hands its host over as a normal Chat and persists 
   assert.equal(promoted.warm, true, "the warm host is handed over, never killed with the group");
   assert.equal(promoted.terminal, host.address, "its Open tab focuses the existing host");
   assert.equal(host.closed, false, "Promote never ends the member's process");
+  assert.equal(host.clientClosed, true, "the group's client and timers are disconnected");
 
   const stored = controller.member(codex.id);
   assert.equal(stored.promoted, true, "the promote is durable before the tab opens");
@@ -233,8 +234,8 @@ test("a closed member cannot be promoted: Reopen is its only way back", async ()
   await until(() => controller.member(codex.id).status === "closed", "the member closes");
 
   const promoted = controller.promoteMember(codex.id);
-  assert.equal(promoted, null, "a closed member has no host to hand over");
-  assert.equal(controller.member(codex.id).promoted, false, "it must never claim a tab it cannot fill (spec #34 2C)");
+  assert.equal(promoted.error, "closed", "a closed member has no host to hand over");
+  assert.equal(promoted.promoted, false, "it must never claim a tab it cannot fill (spec #34 2C)");
   assert.deepEqual(adapter.relabeled, [], "and no host label is written");
   assert.deepEqual(controller.history().map((member) => [member.id, member.status, member.promoted]),
     [[codex.id, "closed", false]], "it stays in History, where Reopen reaches it");

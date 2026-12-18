@@ -47,7 +47,7 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
         throw error;
       }
       const handle = {
-        memberId, provider, label, updates: onUpdate, sent: [], stopped: 0, closed: false,
+        memberId, provider, label, address: `t-${memberId}`, updates: onUpdate, sent: [], stopped: 0, closed: false,
         disposition: "pending", rejectWith: null,
         store: {
           state: {
@@ -67,8 +67,8 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
         async answer() {},
         async stop() { handle.stopped += 1; },
         async shutdown() { handle.closed = true; },
-        close() { handle.closed = true; },
-        isAlive() { return !handle.closed; },
+        close() { handle.clientClosed = true; },
+        isAlive() { return !handle.closed && !handle.clientClosed; },
         async req() { return { files: [] }; },
       };
       started.push(handle);

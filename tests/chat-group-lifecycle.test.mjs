@@ -47,15 +47,15 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
         throw error;
       }
       const handle = {
-        memberId, provider, label, sessionFile, updates: onUpdate, sent: [], closed: false,
+        memberId, provider, label, address: `t-${memberId}`, sessionFile, updates: onUpdate, sent: [], closed: false,
         disposition: "queued",
         store: { state: { commands: [], model: { name: "GPT-5" }, usage: { percent: 3 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: handle.disposition }; },
         async answer() {},
         async stop() {},
         async shutdown() { handle.closed = true; },
-        close() { handle.closed = true; },
-        isAlive() { return !handle.closed; },
+        close() { handle.clientClosed = true; },
+        isAlive() { return !handle.closed && !handle.clientClosed; },
         async req() { return { files: [] }; },
       };
       started.push(handle);

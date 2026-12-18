@@ -985,17 +985,33 @@ export class GroupController {
   // warm host is handed over — relabeled a normal Chat host, never killed with
   // the group; a cold member opens its tab and starts its own host there, with no
   // intermediate Group Member launch.
+  // Which Group Member a terminal addresses (a Peek `Open as tab` arrives by
+  // terminal address, not by member id).
+  memberByTerminal(address) {
+    if (!address || typeof address !== "string") return null;
+    for (const [id, live] of this.runtime) {
+      if (live.host?.address === address) return this.member(id);
+    }
+    return null;
+  }
+
   promoteMember(id) {
     const member = this.member(id);
     if (!member) return null;
     const live = this.runtimeFor(id);
     // A member carries no terminal of its own: only its warm host does.
-    const terminal = live.host?.address ?? null;
+    const host = live.host;
+    const terminal = host?.address ?? null;
     if (member.promoted) return { ...member, warm: Boolean(terminal), terminal };
     // A closed member has left the Group Chat's live roster: it reopens cold
     // first, so a promote can never claim a host it does not have.
-    if (member.status !== "open") return null;
+    if (member.status !== "open") return { ...member, promoted: false, error: "closed" };
+    // A cold member with no native conversation has nothing a top-level Chat
+    // could resume: keep it unpromoted and say why.
+    if (!terminal && !member.sessionFile) return { ...member, promoted: false, error: "unresumable" };
     live.host = null;
+    // The group's client and timers end here; the process stays alive for the tab.
+    if (host) Promise.resolve(host.close?.()).catch(() => {});
     // The member leaves the shared body: its Peek turns stop flowing back and no
     // later delta reaches its own tab.
     for (const [runId, entry] of this.externalRuns) if (entry.memberId === id) this.externalRuns.delete(runId);

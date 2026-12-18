@@ -41,14 +41,14 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     installedProviders: async () => providers,
     async startHost({ memberId, provider, label, onUpdate }) {
       const handle = {
-        memberId, provider, label, updates: onUpdate, sent: [], closed: false,
+        memberId, provider, label, address: `t-${memberId}`, updates: onUpdate, sent: [], closed: false,
         store: { state: { model: { name: "GPT-5" }, usage: { percent: 12, contextTokens: 3000, contextWindow: 25000 } } },
         async send(payload) { handle.sent.push(payload); return { disposition: "queued" }; },
         async answer() {},
         async stop() {},
         async shutdown() { handle.closed = true; },
-        close() { handle.closed = true; },
-        isAlive() { return !handle.closed; },
+        close() { handle.clientClosed = true; },
+        isAlive() { return !handle.closed && !handle.clientClosed; },
         async req() { return { files: [] }; },
       };
       started.push(handle);

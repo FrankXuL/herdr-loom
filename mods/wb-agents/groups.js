@@ -71,6 +71,17 @@ export function agentOrder(list = []) {
 }
 
 /**
+ * The sidebar's grouped view follows the person's own space order, not the space ids' alphabetical
+ * order: agents of the first space come first. A space the caller did not hand over (a stale pane)
+ * sorts last; ties keep the caller's order, so agents() order survives inside one space.
+ */
+export function orderBySpace(list = [], spaces = []) {
+  const index = new Map((spaces ?? []).map((space, at) => [space?.id, at]));
+  const rank = (entry) => index.get(entry?.space) ?? Number.MAX_SAFE_INTEGER;
+  return [...(list ?? [])].sort((x, y) => rank(x) - rank(y));
+}
+
+/**
  * A Group Member's provider glyph, by the same rule wb-history's rows use: a registered provider's
  * own `icon` (a path, or a name under `mods/chat/icons/providers/`), an unregistered one's name,
  * and the terminal glyph for a provider that registered no glyph at all.
@@ -80,4 +91,14 @@ export function providerIconPath(provider, registry = null) {
   if (!details || !Object.hasOwn(details, "icon")) return `mods/chat/icons/providers/${provider}.svg`;
   if (!details.icon) return "mods/chat/icons/terminal.svg";
   return details.icon.startsWith("mods/") ? details.icon : `mods/chat/icons/providers/${details.icon}.svg`;
+}
+
+/**
+ * A Group Member row's icon descriptor: the provider's glyph, tinted only when the provider record
+ * opts in (`tint: true`). A record without the flag keeps its glyph's own colors.
+ */
+export function memberProviderIcon(provider, registry = null) {
+  if (!provider) return null;
+  const record = Array.isArray(registry) ? registry.find((item) => item?.id === provider) : null;
+  return { icon: providerIconPath(provider, registry), tint: record?.tint === true };
 }

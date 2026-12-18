@@ -55,6 +55,9 @@ function progressOf(store) {
   if (store.state.dialog) return "Waiting for approval";
   // The one-line pulse, kept orthogonal to the streamed Markdown body below it.
   const phase = store.state.phase;
+  // A provider that streams its reasoning as an item says it is thinking even
+  // before any phase reaches the snapshot.
+  if ([...store.items].reverse().find((item) => item.kind === "thinking" && item.streaming)) return "Thinking…";
   if (phase === "thinking" || store.state.thinking) return "Thinking…";
   if (phase === "compacting") return "Compacting…";
   return "Working…";
@@ -197,6 +200,7 @@ export class DelegatedHost {
       lastProgress: null,
       lastStream: null,
       completionPending: false,
+      startedAt: Date.now(),
     };
     this.onUpdate?.({ externalTurn: "start", runId, text: this.external.text, progress: progressOf(this.store) }, null);
   }
@@ -262,10 +266,21 @@ export class DelegatedHost {
       }
     }
     if (status === "completed") {
-      const finalItem = turn.finalText ? null : this.#finalAnswer(turn.baseIds);
+      // The finished reply's footer metadata (model, duration) and its rich
+      // blocks: the same fields a Delegation Run reports, so a Peek turn's card
+      // reads as fully as one the parent Chat dispatched.
+      const finalItem = this.#finalAnswer(turn.baseIds);
       const final = turn.finalText ?? finalItem?.text ?? null;
       const blocks = Array.isArray(finalItem?.blocks) && finalItem.blocks.length ? finalItem.blocks : null;
-      this.onUpdate?.({ status: "completed", result: final, ...(blocks ? { blocks } : {}) }, turn.runId);
+      const model = modelOf(this.store);
+      const durationMs = Number.isFinite(turn.startedAt) ? Math.max(0, Date.now() - turn.startedAt) : null;
+      this.onUpdate?.({
+        status: "completed",
+        result: final,
+        ...(blocks ? { blocks } : {}),
+        ...(model ? { model } : {}),
+        ...(durationMs == null ? {} : { durationMs }),
+      }, turn.runId);
     } else if (status === "failed") {
       this.onUpdate?.({ status: "failed", error: error ?? "The delegated agent failed during its turn" }, turn.runId);
     } else {

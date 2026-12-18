@@ -54,6 +54,32 @@ export function memberTarget(member) {
   return { kind: "session", sessionId: member.id, provider: member.provider, label: member.label };
 }
 
+// A Group Member's Peek is a separate view: it carries no `groupMode`, so its
+// `Open as tab` click arrives by terminal address (`this.sub`), never by member
+// id. Each Group Chat view registers the members it owns here; the Peek routes
+// the promote back to that view, which relabels the host and opens the
+// top-level Primary Chat (spec #34 2C).
+const memberOwners = new Map(); // memberId → { terminal, promote }
+
+export function registerGroupMember(memberId, { terminal = null, promote } = {}) {
+  if (!memberId || typeof promote !== "function") return false;
+  memberOwners.set(memberId, { terminal: terminal ?? null, promote });
+  return true;
+}
+
+export function unregisterGroupMember(memberId) {
+  return memberOwners.delete(memberId);
+}
+
+// The Group Chat that owns the member whose warm host is `terminal`, or null.
+export function groupMemberOwner(terminal) {
+  if (!terminal || typeof terminal !== "string") return null;
+  for (const [memberId, entry] of memberOwners) {
+    if (entry.terminal === terminal) return { memberId, promote: entry.promote };
+  }
+  return null;
+}
+
 // The tab a Promoted Group Member opens as (spec #34 2C): a standard top-level
 // Primary Chat on its own host and native session, with no `subagent` prop (so it
 // hides and runs like any other Chat) and no group `mode`.
@@ -521,9 +547,12 @@ export class GroupController {
   #settle(turnId, patch) {
     return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
       // The settled reply replaces the streamed body: a card never shows the
-      // half-streamed text of a finished turn.
+      // half-streamed text of a finished turn. A completed turn keeps its rich
+      // blocks while its host is warm, so the reply renders as it arrived.
       if (TERMINAL.has(patch?.status)) {
-        this.turnLive.delete(turnId);
+        const blocks = this.turnLive.get(turnId)?.blocks;
+        if (patch.status === "completed" && Array.isArray(blocks) && blocks.length) this.turnLive.set(turnId, { blocks });
+        else this.turnLive.delete(turnId);
         this.turnModes.delete(turnId);
       }
       if (patch?.status === "completed") this.unseenDone = true;
@@ -599,6 +628,10 @@ export class GroupController {
     try {
       const host = await this.#hostFor(member);
       if (this.closed) throw new Error("This Group Chat is closing");
+      // A Stop during the cold start wins: the turn is already settled, so the
+      // prompt that started the host is never sent to it (spec #34 P1).
+      const started = (this.state()?.turns ?? []).find((candidate) => candidate.id === turn.id);
+      if (started && TERMINAL.has(started.status)) return started;
       const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
       let accepted = null;
       await this.store.update((draft, api) => {

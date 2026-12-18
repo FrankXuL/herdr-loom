@@ -123,13 +123,15 @@ function allText(value) {
 }
 
 const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
+const richBlocks = [];
 const cards = new Function(
   "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
   "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
   "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
   "groupCards", "groupSummary", "latestAgentTool", "SPACE",
   "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
+  // cards.js imports `markdown` from rich.js; this shim keeps it self-contained.
+  `const markdown = (id, text) => { const el = div(); el.child("markdown:" + text); return el; };\n${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegationReply };`,
 )(
   fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (value) => value, String, (ms) => `${ms}ms`, fakeElement,
   (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`,
@@ -137,7 +139,8 @@ const cards = new Function(
   String, (value) => value, { codex: "Codex" },
   (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
   (provider, t) => t?.accent ?? null,
-  () => fakeElement(), () => fakeElement(), () => fakeElement(), () => fakeElement(),
+  (it) => { richBlocks.push(it); const el = fakeElement(); el.child(`rich-blocks:${it.id}`); return el; },
+  () => fakeElement(), () => fakeElement(), () => fakeElement(),
   (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
   cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool,
   { slot: 20, slotGap: 4, card: 6, lineH: 22 },
@@ -358,4 +361,36 @@ test("agent phase and step lists follow new tail items until the person scrolls 
   chat.pruneScrolls(chat.agentStepsScrolls, new Set());
   assert.ok(notified > 0, "scroll movement asks the view to redraw");
   assert.equal(chat.groupScrolls.size + chat.agentStepsScrolls.size, 0);
+});
+
+test("a finished Member Turn with rich blocks renders those blocks, not flat Markdown", () => {
+  richBlocks.length = 0;
+  const run = {
+    id: "t-rich", provider: "codex", label: "codex #1", status: "completed", ts: 1, result: "Done.",
+    blocks: [{ type: "markdown", text: "Done." }, { type: "code", lang: "js", code: "x()" }],
+  };
+  const c = {
+    t: { border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee", accent: "#00f", working: "#0a0", blocked: "#aa0", ansi1: "#f00" },
+    expanded: new Set(), now: 10, colW: 600,
+    delegationSession: () => null, copied: () => false, copy() {},
+  };
+  const rendered = cards.delegationReply({ run, latest: true }, c);
+
+  assert.deepEqual(richBlocks, [run], "the warm turn's own blocks are what the card draws");
+  assert.match(allText(rendered), /rich-blocks:t-rich/);
+  assert.doesNotMatch(allText(rendered), /markdown:/, "the flat Markdown path is not taken when blocks exist");
+});
+
+test("a saved reply with no blocks still renders as Markdown", () => {
+  richBlocks.length = 0;
+  const run = { id: "t-plain", provider: "codex", label: "codex #1", status: "completed", ts: 1, result: "Saved answer" };
+  const c = {
+    t: { border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee", accent: "#00f", working: "#0a0", blocked: "#aa0", ansi1: "#f00" },
+    expanded: new Set(), now: 10, colW: 600,
+    delegationSession: () => null, copied: () => false, copy() {},
+  };
+  const rendered = cards.delegationReply({ run, latest: true }, c);
+
+  assert.deepEqual(richBlocks, [], "no blocks means no rich render");
+  assert.match(allText(rendered), /markdown:Saved answer/);
 });

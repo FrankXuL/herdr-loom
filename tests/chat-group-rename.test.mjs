@@ -157,10 +157,10 @@ function fakeElement() {
   return builder;
 }
 
-const { membersPopover } = new Function(
+const { membersPopover, memberAction } = new Function(
   "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money", "providerIcon",
   "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "GROUP_TITLE", "MEMBER_WORD", "byRecentActivity",
-  `${chromeBody}\nreturn { membersPopover };`,
+  `${chromeBody}\nreturn { membersPopover, memberAction };`,
 )(fakeElement, fakeElement, fakeElement, fakeElement, { new: () => fakeElement() }, "chat", () => "", String,
   () => fakeElement(), String, () => fakeElement(), () => fakeElement(), () => "", () => ({}), (x) => x, () => fakeElement(), () => fakeElement(),
   GROUP_TITLE, MEMBER_WORD, byRecentActivity);
@@ -183,4 +183,19 @@ test("the Members popover no longer carries an in-page rename row (renaming live
 
   assert.equal(nodes(popover).some((node) => node._id === "group-rename-row"), false,
     "the Group Chat is renamed from its tab, not a popover row");
+});
+
+test("a promoted member's tab action says Open tab, not a second Promote", () => {
+  assert.deepEqual(memberAction({ state: "tab" }, "tab"),
+    { word: "Open tab", tip: "Focus the Chat tab that owns this Group Member" });
+  assert.deepEqual(memberAction({ state: "idle" }, "tab"),
+    { word: "↗ Tab", tip: "Promote this Group Member into a Primary Chat tab of its own" },
+    "an active member is still promoted, not opened");
+  assert.deepEqual(memberAction({ state: "closed" }, "reopen"), { word: "Reopen", tip: "Reopen this Group Member cold; its next @ wakes it" });
+
+  const view = { groupControl: () => {}, groupProviders: [] };
+  const popover = membersPopover(view, theme, [{ id: "s-4", provider: "codex", ordinal: 4, label: "codex #4", status: "open", promoted: true, state: "tab" }]);
+  const tabButton = nodes(popover).find((node) => node._id === "member-tab-s-4");
+  assert.ok(tabButton, "a promoted member's history row keeps its tab action");
+  assert.deepEqual(tabButton._props.tooltip, ["Focus the Chat tab that owns this Group Member"]);
 });

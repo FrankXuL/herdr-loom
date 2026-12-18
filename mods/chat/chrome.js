@@ -485,11 +485,14 @@ export function groupFooter(v, t, { width }) {
 
 function membersPopover(v, t, roster) {
   const sections = memberSections({ members: roster, providers: v.groupProviders ?? [] });
-  const button = (entry, action) => h_flex().id(`member-${action}-${entry.id}`).flex_none().h(24).px(8).items_center().rounded(6)
-    .cursor_pointer().text_size(11.5).text_color(action === "close" || action === "stop" ? t.ansi1 : action === "reopen" || action === "tab" ? t.accent : t.muted)
-    .hover((s) => s.bg(t.hover)).tooltip(MEMBER_ACTION_TIP[action] ?? action)
-    .on_click((_e, cx) => { cx.stop_propagation(); v.groupControl(`member:${action}:${entry.id}`, cx); })
-    .child(MEMBER_ACTION_WORD[action] ?? action);
+  const button = (entry, action) => {
+    const { word, tip } = memberAction(entry, action);
+    return h_flex().id(`member-${action}-${entry.id}`).flex_none().h(24).px(8).items_center().rounded(6)
+      .cursor_pointer().text_size(11.5).text_color(action === "close" || action === "stop" ? t.ansi1 : action === "reopen" || action === "tab" ? t.accent : t.muted)
+      .hover((s) => s.bg(t.hover)).tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); v.groupControl(`member:${action}:${entry.id}`, cx); })
+      .child(word);
+  };
   const row = (entry) => {
     let el = h_flex().id(`member-row-${entry.id}`).min_h(30).px(8).py(3).gap(8).items_center().rounded(7);
     if (entry.kind === "provider") {
@@ -521,6 +524,15 @@ const MEMBER_ACTION_TIP = {
 };
 const memberStateColor = (state, t) => state === "blocked" ? t.blocked : state === "working" ? t.working
   : state === "idle" ? t.ansi2 : t.dim;
+
+// A promoted member's action focuses the Chat tab it already owns, so its word
+// and tooltip match what that tab is, not the promote that made it.
+export function memberAction(entry, action) {
+  if (action === "tab" && entry?.state === "tab") {
+    return { word: "Open tab", tip: "Focus the Chat tab that owns this Group Member" };
+  }
+  return { word: MEMBER_ACTION_WORD[action] ?? action, tip: MEMBER_ACTION_TIP[action] ?? action };
+}
 
 // A new chat: the agent's name and the folder it runs in.
 export function emptyState(v, t) {

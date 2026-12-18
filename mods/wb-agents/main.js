@@ -4,7 +4,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking } from "herdr";
 import { routeSubagentClick } from "./chat-routing.js";
-import { GROUP_ICON, agentOrder, groupMembers, groupParents, providerIconPath } from "./groups.js";
+import { GROUP_ICON, agentOrder, groupMembers, groupParents, memberProviderIcon, orderBySpace } from "./groups.js";
 import { contextFor, contextPercent, contextPresentation, contextTerminals, supportedProviderForTerminal } from "./context.js";
 
 function find(node, id) {
@@ -304,13 +304,13 @@ export default class Agents extends View {
   subRow(t, s, shown, compact, contextStore) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    // A Group Member's program is the chat host: the row shows the agent it is, not its host.
+    // A Group Member's program is the chat host: the row shows the agent it is,
+    // not its host, and tints the glyph only when its provider record opts in.
     const member = k.labels?.["herdr-chat.group"];
     const provider = k.labels?.["herdr-chat.provider"];
     const providerRegistry = shared("quartz.providers.registry");
-    const providerRecord = Array.isArray(providerRegistry) ? providerRegistry.find((entry) => entry?.id === provider) : null;
     const pic = icon(k.program, 14, t.foreground)
-      ?? (member && provider ? icon({ icon: providerIconPath(provider, providerRegistry), tint: providerRecord?.tint !== false }, 14, t.foreground) : null);
+      ?? (member ? icon(memberProviderIcon(provider, providerRegistry), 14, t.foreground) : null);
     const on = k.address === shown;
     const context = this.contextForTerminal(k, contextStore);
     const meter = this.contextMeter(t, context, `sub-context-${k.address}`, s.lines.length * 13 + (pic ? 22 : 0));
@@ -380,7 +380,9 @@ export default class Agents extends View {
     const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    else list = [...list].sort((x, y) => String(x.space ?? "").localeCompare(String(y.space ?? "")));
+    // The grouped view follows the person's space order; neighbours then make a
+    // group below, in that same order.
+    else list = orderBySpace(list, spaces());
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];

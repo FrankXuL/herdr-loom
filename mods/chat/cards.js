@@ -848,9 +848,12 @@ export function delegationReply(r, c) {
     .child(spinner(10, blocked ? t.blocked : t.working))
     .child(div().min_w(0).truncate().child(pulse || "Working…"))
     .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(elapsed))) : null;
+  // A finished turn that kept its rich blocks (a warm host's last frame) renders
+  // them; a plain saved reply stays Markdown, exactly as it was persisted.
+  const rich = !active && Array.isArray(run.blocks) && run.blocks.length > 0;
   const bodyEl = body.text.trim()
     ? div().id(`delegation-body-${run.id}`).text_size(13.5).line_height("20px").text_color(t.foreground)
-      .child(markdown(`md-reply-${run.id}`, body.text, c))
+      .child(rich ? blocks(run, c) : markdown(`md-reply-${run.id}`, body.text, c))
     : null;
   const foldable = !active && body.lines > REPLY_FOLD_LINES;
   const open = c.expanded.has(`reply:${run.id}`);

@@ -7,9 +7,7 @@
 //
 // The chat runtime names a Group Chat, ranks its status and orders its roster by
 // recency; the tab strip, the project rail, the Agents sidebar and the Chat's own
-// footer must read those rules the same way. Mods can import across mod folds
-// (`wb-history/history-cli.mjs` reads `chat/groups.js`), so they come from here
-// rather than being repeated per surface.
+// footer must read those rules the same way.
 //
 // Pure: no herdr imports, no Node builtins.
 

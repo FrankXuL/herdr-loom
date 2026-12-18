@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { GROUP_ICON, agentOrder, groupMembers, groupParents, providerIconPath } from "../mods/wb-agents/groups.js";
+import { GROUP_ICON, agentOrder, groupMembers, groupParents, memberProviderIcon, orderBySpace, providerIconPath } from "../mods/wb-agents/groups.js";
 
 // A Group Member host: `hc run --no-parent`, labelled by the chat runtime (spec #34 2C).
 const member = (address, { groupId = "g-1a2b3c4d", status = "idle", state = "live", role = "group-member", provider = "codex", label = "codex #1" } = {}) => ({
@@ -87,4 +87,35 @@ test("a member row draws its provider's own icon", () => {
   assert.equal(providerIconPath("claude", registry), "mods/chat/icons/providers/claude.svg", "a full path stays as it is");
   assert.equal(providerIconPath("custom-acp", registry), "mods/chat/icons/terminal.svg", "a provider with no glyph gets the terminal's");
   assert.equal(providerIconPath("gone", registry), "mods/chat/icons/providers/gone.svg", "an unknown provider still names itself");
+});
+
+test("the grouped view follows the person's space order, not the space ids' order", () => {
+  const spaces = [space("space-z", "zeta", []), space("space-a", "alpha", [])];
+  const list = [
+    { address: "t-a1", space: "space-a" },
+    { address: "t-z1", space: "space-z" },
+    { address: "t-a2", space: "space-a" },
+    { address: "t-ghost", space: "space-gone" },
+  ];
+
+  assert.deepEqual(orderBySpace(list, spaces).map((entry) => entry.address),
+    ["t-z1", "t-a1", "t-a2", "t-ghost"],
+    "the first space the person made comes first, its agents keeping their own order; a stale space sorts last");
+  assert.deepEqual(list.map((entry) => entry.address), ["t-a1", "t-z1", "t-a2", "t-ghost"], "the caller's list is not mutated");
+});
+
+test("a Group Member's glyph is tinted only when its provider record opts in", () => {
+  const registry = [
+    { id: "codex", icon: "codex", tint: true },
+    { id: "claude", icon: "claude" },
+    { id: "plain", icon: "plain", tint: false },
+  ];
+
+  assert.deepEqual(memberProviderIcon("codex", registry), { icon: "mods/chat/icons/providers/codex.svg", tint: true });
+  assert.deepEqual(memberProviderIcon("claude", registry), { icon: "mods/chat/icons/providers/claude.svg", tint: false },
+    "an unflagged glyph keeps its own colors");
+  assert.deepEqual(memberProviderIcon("plain", registry), { icon: "mods/chat/icons/providers/plain.svg", tint: false });
+  assert.deepEqual(memberProviderIcon("gone", registry), { icon: "mods/chat/icons/providers/gone.svg", tint: false },
+    "an unknown provider names itself and is not tinted");
+  assert.equal(memberProviderIcon(null, registry), null);
 });

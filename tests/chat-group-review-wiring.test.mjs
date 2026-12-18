@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { groupMemberOwner, registerGroupMember, unregisterGroupMember } from "../mods/chat/group-controller.js";
+import { buildRows } from "../mods/chat/rows.js";
+
 // The view's Group Chat wiring, run for real: each method's brace-balanced body
 // is lifted out of main.js and called with fake Herdr bindings, so the branches
 // (not a source regex) are what the assertions see.
@@ -211,41 +214,83 @@ test("a slash after a member pill completes the member's builtins, not skills on
   assert.equal(typed.composer.menu.skillsOnly, true);
 });
 
-// ---- A3: the rename commits through the controller and republishes ------------
+// ---- A3: a manual tab rename persists, and a second one is not blocked --------
 
-test("committing a rename asks the controller and republishes the group", async () => {
-  const commit = extract("  commitGroupRename(cx) {", "cx");
+test("every manual tab rename is persisted, including one that changes a locked title again", async () => {
+  const world = { tab: "First instruction", title: "First instruction", titleLocked: false };
   const renamed = [];
-  const flashed = [];
   const published = [];
+  const syncGroupTitle = extract("  syncGroupTitle() {", "", {
+    spaces: () => [{ id: "space-1", tabs: [{ id: "tab-1", name: world.tab }] }],
+    GROUP_TITLE: "Group Chat",
+  });
   const view = {
-    groupRename: { open: true, input: { value: () => "  Design review  " } },
-    group: { rename: async (title) => { renamed.push(title); return { title, titleLocked: true }; } },
+    groupMode: true,
+    place: { space: "space-1", tab: "tab-1" },
+    group: { state: () => ({ title: world.title, titleLocked: world.titleLocked }) },
+    groupPersist: {
+      rename: async (name) => {
+        renamed.push(name);
+        world.title = name;
+        world.titleLocked = true;
+        return { title: name, titleLocked: true };
+      },
+    },
     publishGroups: () => published.push(true),
-    flash: (text) => flashed.push(text),
-    composer: { focus() {} },
-    debug: { mark() {} },
   };
-  await commit.call(view, fakeCx());
 
-  assert.deepEqual(renamed, ["Design review"], "the name is trimmed before it is stored");
-  assert.deepEqual(published, [true], "the catalog publishes the locked title at once");
-  assert.deepEqual(flashed, ["Renamed to Design review"]);
-  assert.equal(view.groupRename.open, false);
+  assert.equal(syncGroupTitle.call(view), false, "the first tick only remembers the tab's name");
+
+  world.tab = "Design review";
+  assert.equal(syncGroupTitle.call(view), true, "the first hand rename persists");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(renamed, ["Design review"]);
+
+  world.tab = "Second design";
+  assert.equal(syncGroupTitle.call(view), true,
+    "the first rename's lock is not a gate: renaming again is the same act");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(renamed, ["Design review", "Second design"]);
+  assert.equal(published.length, 2, "each rename republishes the catalog");
 });
 
-test("a blank rename closes the field without touching the auto title", async () => {
-  const commit = extract("  commitGroupRename(cx) {", "cx");
-  const renamed = [];
-  const view = {
-    groupRename: { open: true, input: { value: () => "   " } },
-    group: { rename: async (title) => { renamed.push(title); } },
-    closeGroupRename: () => {},
-    composer: { focus() {} },
-    debug: { mark() {} },
-  };
-  await commit.call(view, fakeCx());
-  assert.deepEqual(renamed, [], "an empty name is not a rename");
+// ---- a Group Member's Peek routes its promote back to the Group Chat -----------
+
+test("the Group Member registry maps a Peek's terminal back to its owner", () => {
+  const promote = () => {};
+  try {
+    assert.equal(registerGroupMember("s-1", { terminal: "t-member", promote }), true);
+    assert.deepEqual(groupMemberOwner("t-member"), { memberId: "s-1", promote });
+    assert.equal(groupMemberOwner("t-other"), null);
+    assert.equal(groupMemberOwner(null), null);
+  } finally {
+    unregisterGroupMember("s-1");
+  }
+  assert.equal(groupMemberOwner("t-member"), null, "unregistering leaves no stale owner");
+  assert.equal(registerGroupMember("s-2", { terminal: "t-2" }), false, "a member is only registered with a promote");
+});
+
+test("Open as tab in a Group Member's Peek promotes through the owning Group Chat", () => {
+  let promoteArgs = null;
+  registerGroupMember("s-1", { terminal: "t-member", promote: (...args) => { promoteArgs = args; } });
+  try {
+    const openAsTab = extract("  openAsTab(cx) {", "cx", { groupMemberOwner });
+    let closed = 0;
+    const view = { groupMode: false, peekMode: true, sub: "t-member", closePeek: () => { closed++; } };
+    const cx = fakeCx();
+
+    openAsTab.call(view, cx);
+
+    assert.equal(promoteArgs?.[0], "s-1", "the member is promoted by the Group Chat that owns it");
+    assert.equal(promoteArgs?.[1], cx, "with the click's own context");
+    assert.equal(closed, 0, "the Peek stays until the owner's promote settles");
+    promoteArgs[2]();
+    assert.equal(closed, 1, "then the Peek closes over the tab that replaced it");
+  } finally {
+    unregisterGroupMember("s-1");
+  }
 });
 
 // ---- A2: a recall whose member is gone returns the words and opens @ ----------
@@ -311,7 +356,7 @@ test("a closed session's card header says to use Reopen instead of reopening sil
 // ---- B2: a promote the controller refuses says why, and opens nothing --------
 
 test("promoting a closed member explains itself instead of opening an empty tab", () => {
-  const promoteMember = extract("  promoteMember(id, cx) {", "id, cx");
+  const promoteMember = extract("  promoteMember(id, cx, done = null) {", "id, cx, done");
   const flashed = [];
   const opened = [];
   const view = {
@@ -328,7 +373,7 @@ test("promoting a closed member explains itself instead of opening an empty tab"
 // ---- Promote and the debug dump ----------------------------------------------
 
 test("Promote opens the member's tab exactly once, from the view", async () => {
-  const promoteMember = extract("  promoteMember(id, cx) {", "id, cx");
+  const promoteMember = extract("  promoteMember(id, cx, done = null) {", "id, cx, done", { unregisterGroupMember });
   const opened = [];
   const released = [];
   const view = {
@@ -368,4 +413,71 @@ test("the group dump names each Member Turn's member with the field runs() publi
   assert.deepEqual(dump.call(view).turns,
     [{ id: "t-1", memberId: "s-1", provider: "codex", label: "codex #1", status: "completed", result: "ok", error: null }],
     "a dump that says undefined hides which member answered");
+});
+
+// ---- Edit and resend names a Group Member, never a Delegated Session -----------
+
+test("Edit and resend on a Group Member flash says Group Member, not Delegated Session", () => {
+  const editResendRun = extract("  editResendRun(run, cx) {", "run, cx", {
+    envelopeText: (text) => String(text ?? ""), QUOTE_HEADER: "\u0000QUOTE\u0000", parseQuotedMessage: () => null,
+  });
+  const flashed = [];
+  const makeView = (groupMode) => ({
+    groupMode,
+    group: { sessionState: () => ({ status: "closed", promoted: false, resumable: false, terminal: null }) },
+    delegation: { sessionState: () => ({ status: "closed", promoted: false, resumable: false, terminal: null }) },
+    composer: { set() {}, cursor: 0, ta: { set_selected_range() {} }, focus() {} },
+    updateMenu() {},
+    flash: (text) => flashed.push(text),
+    debug: { mark() {} },
+  });
+  const run = { text: "review the diff", sessionId: "s-1", provider: null, label: null };
+
+  editResendRun.call(makeView(true), run, fakeCx());
+  assert.deepEqual(flashed, ["That Group Member can't take this prompt · @ the member to resend"]);
+
+  flashed.length = 0;
+  editResendRun.call(makeView(false), run, fakeCx());
+  assert.deepEqual(flashed, ["That Delegated Session can't take this prompt · @ the member to resend"]);
+});
+
+// ---- a Group Chat reads the same timeline for its jump pill and its rows --------
+
+function jumpFunctions() {
+  const jumpKind = new Function(`return function jumpKind(run) {${bodyOf("function jumpKind(run) {")}};`)();
+  const jumpNotice = new Function("jumpKind", "JUMP_ORDER", `return function jumpNotice(runs, state, { sticky, visible }) {${bodyOf("function jumpNotice(runs, state, { sticky, visible }) {")}};`)
+    (jumpKind, { blocked: 0, error: 1, done: 2 });
+  return { jumpNotice };
+}
+
+test("a Group Chat's finished Member Turn raises the off-screen jump pill", () => {
+  const { jumpNotice } = jumpFunctions();
+  const updateJump = extract("  updateJump() {", "", { jumpNotice });
+  const view = {
+    timelineRuns: () => [{ id: "t-1", label: "codex #1", status: "completed", result: "ok" }],
+    delegation: { runs: [] },
+    jumpState: { seen: new Map(), arrived: new Set() },
+    timeline: { sticky: false },
+    rowVisible: () => false,
+  };
+
+  const jump = updateJump.call(view);
+  assert.equal(jump?.kind, "done", "the Group Chat's own runs feed the pill, not the absent Delegation controller");
+  assert.equal(jump.rowId, "reply-t-1", "it points at the reply row the timeline draws");
+});
+
+test("a Group Chat's rows and jump pill come from the same timelineRuns()", () => {
+  const chatRows = extract("  chatRows() {", "", { buildRows, space: (rows) => rows });
+  const view = {
+    groupMode: true,
+    // A real Group Chat has no Primary host: its own host items are empty.
+    timelineItems: () => [],
+    store: { state: { phase: "idle", dialog: null } },
+    timelineRuns: () => [{ id: "t-1", label: "codex #1", provider: "codex", status: "completed", result: "ok", ts: 10 }],
+    group: { runs: () => assert.fail("chatRows must reuse timelineRuns(), not group.runs()") },
+  };
+
+  const rows = chatRows.call(view);
+  assert.deepEqual(rows.map((row) => row.id), ["t-1", "reply-t-1"],
+    "the Member Turn's prompt and reply are the rows the jump pill targets");
 });

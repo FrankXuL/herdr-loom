@@ -43,7 +43,7 @@ import { stripGroupContext } from "./group-context.js";
 import { GROUP_TITLE, groupTitleText as clampGroupTitle } from "./group-rules.js";
 import { GroupStore } from "./groups.js";
 import { createGroupIo } from "./group-io.js";
-import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps } from "./group-controller.js";
+import { GroupController, groupMemberOwner, memberOrphanReason, planMemberSend, promotedTabProps, registerGroupMember, unregisterGroupMember } from "./group-controller.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -1521,6 +1521,25 @@ export default class HerdrChat extends View {
     for (const id of [...this.memberContext.views.keys()]) if (!live.has(id)) this.memberContext.release(id);
   }
 
+  // A Group Member's Peek is a separate view, so its `Open as tab` names a
+  // terminal, not a member id. Register every live member with this view (the
+  // one that owns its Group snapshot) and drop the members that left the
+  // roster; the Peek routes its promote back here (spec #34 2C).
+  syncGroupMemberOwners() {
+    if (!this.groupMode || !this.group) return;
+    const live = new Set();
+    for (const member of this.group.roster()) {
+      if (!member.promoted && member.status === "open") {
+        live.add(member.id);
+        registerGroupMember(member.id, {
+          terminal: this.group.sessionState(member.id)?.terminal ?? null,
+          promote: (id, cx, done) => this.promoteMember(id, cx, done),
+        });
+      }
+    }
+    for (const member of this.group.members()) if (!live.has(member.id)) unregisterGroupMember(member.id);
+  }
+
   // The Group Chat's 400 ms path: nothing to heal, nothing to hide. Its place,
   // its published state, its members' context bars and the flash line.
   groupTick(cx) {
@@ -1532,6 +1551,7 @@ export default class HerdrChat extends View {
     if (me && focused()?.tab === me.tab && this.group?.seen()) changed = true;
     if (this.syncGroupTitle()) changed = true;
     if (this.publishGroups()) changed = true;
+    this.syncGroupMemberOwners();
     this.publishGroupContext();
     if (Date.now() - (this.groupGitAt ?? 0) > 5000) this.refreshGroupBranch(cx);
     if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
@@ -1541,7 +1561,8 @@ export default class HerdrChat extends View {
   }
 
   // A manual tab rename (the strip's double-click) is the person's name: persist
-  // it and lock the auto title, so the strip and the snapshot agree (spec #34 P1-12).
+  // it and lock the auto title, so the strip and the snapshot agree (spec #34
+  // P1-12). The lock is no gate: renaming a second time is the same act.
   syncGroupTitle() {
     if (!this.groupMode || !this.group || !this.place) return false;
     const tab = spaces().find((space) => space.id === this.place.space)?.tabs.find((entry) => entry.id === this.place.tab);
@@ -1551,7 +1572,7 @@ export default class HerdrChat extends View {
     if (name === this.lastGroupTabName) return false;
     this.lastGroupTabName = name;
     const snapshot = this.group.state();
-    if (snapshot?.titleLocked === true || name === snapshot?.title || name === GROUP_TITLE) return false;
+    if (name === snapshot?.title || name === GROUP_TITLE) return false;
     void this.groupPersist?.rename(name).then(() => this.publishGroups());
     return true;
   }
@@ -1674,6 +1695,9 @@ export default class HerdrChat extends View {
       try {
         const host = await this.group.warmMember(id);
         if (!host) throw new Error("its host did not start");
+        // The Peek is a separate view: register the member it is attached to so
+        // its `Open as tab` routes back to this Group Chat's promote.
+        this.syncGroupMemberOwners();
         openOverlay({ mod: MOD, kind: "dialog", width: 0.85, height: 0.85, props: { chat: id, peek: host.address ?? null } });
       } catch (error) {
         this.flash(`@${member.label}: ${message(error)}`, cx);
@@ -1685,29 +1709,36 @@ export default class HerdrChat extends View {
 
   // ↗ Tab: the member becomes a Primary Chat of its own, detached from the
   // Group Chat (the group never kills it again).
-  promoteMember(id, cx) {
+  promoteMember(id, cx, done = null) {
     const member = this.group?.member(id);
-    if (!member) return;
+    if (!member) { done?.(); return; }
     cx.spawn(async (cx) => {
-      const target = this.group.promoteMember(id);
-      if (!target) {
-        this.flash(`@${member.label} is closed · Reopen it before opening a tab`, cx);
+      try {
+        const target = this.group.promoteMember(id);
+        if (!target) {
+          this.flash(`@${member.label} is closed · Reopen it before opening a tab`, cx);
+          this.debug.mark();
+          return cx.notify();
+        }
+        if (target.error) {
+          this.flash(target.error === "unresumable"
+            ? `@${member.label} has no saved conversation to open yet`
+            : `@${member.label} is closed · Reopen it before opening a tab`, cx);
+          this.debug.mark();
+          return cx.notify();
+        }
+        // The promoted member is a Chat of its own now: its context bars are that
+        // tab's to publish, and its host left the group's roster.
+        unregisterGroupMember(id);
+        this.memberContext?.release(id);
+        await this.openMemberTab(target);
         this.debug.mark();
         return cx.notify();
+      } finally {
+        // A Peek that asked for this promote closes once the tab is open (or the
+        // promote refused): its own view has nothing left to show.
+        done?.();
       }
-      if (target.error) {
-        this.flash(target.error === "unresumable"
-          ? `@${member.label} has no saved conversation to open yet`
-          : `@${member.label} is closed · Reopen it before opening a tab`, cx);
-        this.debug.mark();
-        return cx.notify();
-      }
-      // The promoted member is a Chat of its own now: its context bars are that
-      // tab's to publish, and its host left the group's roster.
-      this.memberContext?.release(id);
-      await this.openMemberTab(target);
-      this.debug.mark();
-      cx.notify();
     });
   }
 
@@ -1781,71 +1812,6 @@ export default class HerdrChat extends View {
   // first, else the title the runtime derived from the first instruction.
   groupTitleText() {
     return this.group?.entry?.()?.title || GROUP_TITLE;
-  }
-
-  // The person's name for this Group Chat (spec #34 story 45): an input over the
-  // timeline. Enter saves it and locks the title; Esc leaves the auto title alone.
-  openGroupRename(cx) {
-    const state = (this.groupRename ??= { open: false, input: null });
-    if (!state.input) {
-      state.input = InputState.new({ placeholder: "Group Chat name", value: this.group?.entry?.()?.title ?? "" });
-      state.input.on("change", (_e, cx) => cx.notify());
-      state.input.on("submit", (_e, cx) => this.commitGroupRename(cx));
-    }
-    state.open = true;
-    state.input.focus();
-    this.debug.mark();
-    cx.notify();
-  }
-
-  closeGroupRename(cx) {
-    if (!this.groupRename?.open) return;
-    this.groupRename.open = false;
-    this.composer.focus();
-    this.debug.mark();
-    cx.notify();
-  }
-
-  commitGroupRename(cx) {
-    const name = this.groupRename?.input?.value?.() ?? "";
-    this.groupRename && (this.groupRename.open = false);
-    const title = String(name ?? "").trim();
-    if (!title || !this.group) return this.closeGroupRename(cx);
-    cx.spawn(async (cx) => {
-      try {
-        await this.group.rename(title);
-        this.publishGroups();
-        this.flash(`Renamed to ${title}`, cx);
-      } catch (error) {
-        this.flash(`Rename: ${message(error)}`, cx);
-      }
-      this.composer.focus();
-      this.debug.mark();
-      cx.notify();
-    });
-  }
-
-  // The rename field, floating over the timeline like the in-page find bar.
-  groupRenameBar(t) {
-    const state = this.groupRename;
-    return div().id("group-rename-overlay").key_context("HerdrChatRename").absolute().top(8).left(0).right(0).flex().justify_center()
-      .on_key_down((e, cx) => {
-        if (e.key !== "escape") return;
-        this.closeGroupRename(cx);
-        cx.stop_propagation();
-      })
-      .child(this.column(h_flex().id("group-rename-bar").w_full().h(40).px(8).gap(7).items_center().rounded(9)
-        .border_1().border_color(t.input).bg(t.popover).text_color(t.foreground).shadow_md()
-        .child(div().flex_none().text_size(11.5).text_color(t.dim).child("Group Chat name"))
-        .child(div().id("group-rename-input").flex_1().min_w(0).h(28).px(7).flex().items_center().rounded(5).bg(t.background)
-          .child(Input.new(state.input).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
-        .child(div().id("group-rename-save").h(24).px(9).flex().items_center().rounded(6).cursor_pointer()
-          .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).text_size(11.5)
-          .hover((e) => e.opacity(0.88)).tooltip("Save the name (Enter)").child("Rename")
-          .on_click((_e, cx) => this.commitGroupRename(cx)))
-        .child(div().id("group-rename-cancel").size(24).flex().items_center().justify_center().rounded(5).cursor_pointer()
-          .text_color(t.dim).hover((e) => e.bg(t.hover).text_color(t.foreground)).tooltip("Cancel (Esc)")
-          .on_click((_e, cx) => this.closeGroupRename(cx)).child(icon("x", 12)))));
   }
 
   // A Group Chat's read-only banner: a snapshot this build cannot read is never
@@ -3212,7 +3178,8 @@ export default class HerdrChat extends View {
       this.composer.cursor = 1;
       this.composer.ta?.set_selected_range?.({ start: 1, end: 1 });
       this.updateMenu(cx);
-      this.flash(`${run.label ?? run.provider ?? "That Delegated Session"} can't take this prompt · @ the member to resend`, cx);
+      const what = run.label ?? run.provider ?? (this.groupMode ? "That Group Member" : "That Delegated Session");
+      this.flash(`${what} can't take this prompt · @ the member to resend`, cx);
     }
     this.composer.focus();
     this.debug.mark();
@@ -3495,8 +3462,9 @@ export default class HerdrChat extends View {
   }
 
   chatRows() {
-    if (this.groupMode) return space(buildRows([], this.store.state, this.group?.runs() ?? []));
-    return space(buildRows(this.timelineItems(), this.store.state, this.timelineRuns()));
+    // The same runs the jump pill and Edit and resend read: one timeline for a
+    // Chat, a Delegated Session or a Group Chat (spec #34 2A).
+    return space(buildRows(this.groupMode ? [] : this.timelineItems(), this.store.state, this.timelineRuns()));
   }
 
   // The opt-in surface for this view: null on Peek overlays and promoted Chat
@@ -3626,7 +3594,7 @@ export default class HerdrChat extends View {
   // while the person read further up (jumpNotice). It only ever appears; the
   // timeline moves when its click does.
   updateJump() {
-    this.jump = jumpNotice(this.delegation?.runs ?? [], this.jumpState, {
+    this.jump = jumpNotice(this.timelineRuns(), this.jumpState, {
       sticky: this.timeline.sticky,
       visible: (rowId) => this.rowVisible(rowId),
     });
@@ -3881,6 +3849,7 @@ export default class HerdrChat extends View {
       // Closing the tab hibernates every unpromoted member (their host ends, the
       // conversation stays on disk), unregisters the group from the workbench at
       // once, and flushes the snapshot.
+      for (const member of this.group?.members() ?? []) unregisterGroupMember(member.id);
       owners.delete(this.uid);
       this.groupCatalog?.close();
       this.memberContext?.close();
@@ -3937,6 +3906,11 @@ export default class HerdrChat extends View {
       const member = this.group?.memberByTerminal(this.sub);
       if (member) return this.promoteMember(member.id, cx);
     }
+    // A Peek dialog is its own view (`groupMode` is false), so a Group Member's
+    // `Open as tab` arrives by terminal address: route it back to the Group Chat
+    // that owns the member, and close this Peek with the tab it opens.
+    const owner = this.peekMode ? groupMemberOwner(this.sub) : null;
+    if (owner) return owner.promote(owner.memberId, cx, () => this.closePeek());
     const k = this.subTerm();
     const all = terminals();
     const parent = k?.parent ? all.find((t) => t.address === k.parent) : null;

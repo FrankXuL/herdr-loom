@@ -109,6 +109,24 @@ test("a member's own host finishes a turn: the Member Turn records the reply", a
   assert.equal(controller.status(codex.id), "idle", "a warm host with nothing running is idle");
 });
 
+test("a completed Member Turn keeps its rich blocks while its host is warm", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "draw it" });
+  const host = adapter.started[0];
+  const blocks = [{ type: "markdown", text: "Here it is" }, { type: "code", lang: "js", code: "x()" }];
+
+  host.updates({ status: "completed", result: "Here it is", blocks }, turn.id);
+  await until(() => controller.state().turns[0].status === "completed", "the turn settles");
+
+  const [run] = controller.runs();
+  assert.deepEqual(run.blocks, blocks, "the finished reply still draws its own blocks");
+  assert.equal(run.streamText, null, "the streamed body is gone; only the blocks stay");
+
+  host.updates({ status: "stopped" }, turn.id);
+  await until(() => controller.state().turns[0].status === "completed", "a settled turn is never rewritten");
+});
+
 test("a blocked member's approval rides its running Member Turn and answers through its host", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();
@@ -514,4 +532,6 @@ test("Stop during a cold start settles the turn and never revives it", async () 
   const turn = controller.state().turns[0];
   assert.equal(turn.status, "stopped", "the awaited start never revives a stopped turn");
   assert.equal(turn.result, null);
+  assert.equal(adapter.started[0].sent.length, 0,
+    "the prompt a Stop cancelled during the cold start is never sent to the host it woke");
 });

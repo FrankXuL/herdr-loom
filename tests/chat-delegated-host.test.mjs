@@ -64,7 +64,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
     "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
-    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig };`,
+    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf };`,
   )(
     () => appHome,
     async (args) => {
@@ -1130,6 +1130,40 @@ test("a turn started from the Peek dialog is announced as a new Delegation Run",
   assert.equal(runtime.link.sent.some((record) => record.t === "req" && record.op === "send"), false,
     "a Peek turn is not sent through the delegated controller again");
   host.close();
+});
+
+test("a Peek turn's completion reports the model, its duration and its rich blocks", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working", model: { provider: "codex", id: "gpt-5" } }, [
+    { id: "user-rich", kind: "user", source: "composer", text: "Give me the answer", ts: 10 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to announce");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+
+  const blocks = [{ type: "markdown", text: "The answer", }, { type: "code", lang: "js", code: "x()" }];
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "assistant-rich", kind: "assistant", text: "The answer", blocks, streaming: false, ts: 12 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status === "completed"), "the Peek turn to settle");
+
+  const completed = updates.find(([id, update]) => id === runId && update.status === "completed")[1];
+  assert.equal(completed.result, "The answer");
+  assert.deepEqual(completed.blocks, blocks, "a finished Peek turn keeps the answer's rich blocks");
+  assert.equal(completed.model, "codex/gpt-5", "the model that answered rides the completion");
+  assert.ok(Number.isFinite(completed.durationMs) && completed.durationMs >= 0, "so does the turn's own duration");
+  host.close();
+});
+
+test("progressOf says Thinking… while a thinking item streams", () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }) });
+  assert.equal(runtime.progressOf({ state: { phase: "working" }, items: [{ id: "th", kind: "thinking", streaming: true }] }), "Thinking…");
+  assert.equal(runtime.progressOf({ state: { phase: "working" }, items: [{ id: "th", kind: "thinking", streaming: false }] }), "Working…",
+    "a settled thinking item is not a pulse");
+  assert.equal(runtime.progressOf({ state: { phase: "working" }, items: [{ id: "tool", kind: "tool", status: "running", title: "Read" }] }),
+    "Read", "a live tool still outranks thinking");
 });
 
 test("an older registry entry without a terminal is accepted only when it is fresh", async () => {

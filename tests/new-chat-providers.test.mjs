@@ -117,17 +117,20 @@ test("Registry provider ids open the matching Chat and split actions", async () 
     const { view, cx, tasks, splitCalls } = await mountLauncher({ runCalls });
     const index = view.visible().findIndex((choice) => choice.id === provider);
 
+    const before = tasks.length;
     view.open(index, cx);
-    await tasks.at(-1)(cx);
+    await tasks[before](cx);
     const tab = runCalls.find(([command]) => command === "tab.new");
     assert.equal(tab?.[1]?.props?.provider, provider, `${provider} opens a Chat with its Registry id`);
 
     const splitRunCalls = [];
     const splitLauncher = await mountLauncher({ runCalls: splitRunCalls, splitCalls });
     const splitIndex = splitLauncher.view.visible().findIndex((choice) => choice.id === provider);
+    const splitBefore = splitLauncher.tasks.length;
+    const callsBefore = splitCalls.length;
     splitLauncher.view.split(splitIndex, splitLauncher.cx);
-    await splitLauncher.tasks.at(-1)(splitLauncher.cx);
-    assert.equal(splitCalls.at(-1), provider, `${provider} reaches the right-split action`);
+    await splitLauncher.tasks[splitBefore](splitLauncher.cx);
+    assert.equal(splitCalls[callsBefore], provider, `${provider} reaches the right-split action`);
   }
 });
 
@@ -260,6 +263,7 @@ test("Group Chat opens a peer Chat tab in the focused folder and remembers the c
   });
 
   const beforeOpen = tasks.length;
+  const beforeWrites = writes.length;
   view.open(view.visible().findIndex((c) => c.id === "group"), cx);
   assert.equal(tasks.length, beforeOpen + 1, "opening the Group Chat schedules one task");
   await tasks[beforeOpen](cx);
@@ -270,7 +274,7 @@ test("Group Chat opens a peer Chat tab in the focused folder and remembers the c
   assert.match(tab?.[1]?.props?.chat ?? "", /^g-[0-9a-f]{8}$/, "a new group id, minted like the Group Chat store's");
   assert.equal(tab?.[1]?.props?.mode, "group", "and it says it is not a Primary Chat");
   assert.equal(tab?.[1]?.props?.cwd, "/work/repo");
-  assert.deepEqual(JSON.parse(writes.at(-1)?.[1] ?? "{}"), { last: "group" }, "the launcher remembers the choice");
+  assert.deepEqual(JSON.parse(writes[beforeWrites]?.[1] ?? "{}"), { last: "group" }, "the launcher remembers the choice");
 });
 
 test("Group Chat Split right splits a peer Chat pane instead of a new tab", async () => {

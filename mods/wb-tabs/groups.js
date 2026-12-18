@@ -74,7 +74,10 @@ export function groupTabTitle(name, entry) {
 export function groupTabStatus(entries = [], unseen = new Set()) {
   let top = "idle";
   for (const entry of entries ?? []) {
-    const status = entry?.status === "done" && !unseen?.has?.(entry.groupId) ? "idle" : entry?.status;
+    // Only a Group Chat's own finished status is gated by "unseen"; a native
+    // agent tab in the same split keeps its done.
+    const gated = entry?.groupId != null && entry.status === "done" && !unseen?.has?.(entry.groupId);
+    const status = gated ? "idle" : entry?.status;
     if (statusRank(status) > statusRank(top)) top = status;
   }
   return top;

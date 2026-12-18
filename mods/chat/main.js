@@ -1529,6 +1529,7 @@ export default class HerdrChat extends View {
     // clears a finished reply's `done` (spec #34 2D-2).
     const me = this.myPane();
     if (me && focused()?.tab === me.tab && this.group?.seen()) changed = true;
+    if (this.syncGroupTitle()) changed = true;
     if (this.publishGroups()) changed = true;
     this.publishGroupContext();
     if (Date.now() - (this.groupGitAt ?? 0) > 5000) this.refreshGroupBranch(cx);
@@ -1536,6 +1537,22 @@ export default class HerdrChat extends View {
     if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
     if (changed) { this.debug.mark(); cx.notify(); }
+  }
+
+  // A manual tab rename (the strip's double-click) is the person's name: persist
+  // it and lock the auto title, so the strip and the snapshot agree (spec #34 P1-12).
+  syncGroupTitle() {
+    if (!this.groupMode || !this.group || !this.place) return false;
+    const tab = spaces().find((space) => space.id === this.place.space)?.tabs.find((entry) => entry.id === this.place.tab);
+    const name = tab?.name;
+    if (!name) return false;
+    if (this.lastGroupTabName === undefined) { this.lastGroupTabName = name; return false; }
+    if (name === this.lastGroupTabName) return false;
+    this.lastGroupTabName = name;
+    const snapshot = this.group.state();
+    if (snapshot?.titleLocked === true || name === snapshot?.title || name === GROUP_TITLE) return false;
+    void this.groupPersist?.rename(name).then(() => this.publishGroups());
+    return true;
   }
 
   // Enter / ⌥↩ in a Group Chat: exactly one addressed Group Member, or nothing.
@@ -1630,8 +1647,6 @@ export default class HerdrChat extends View {
     if (name.startsWith("member:stop:")) return this.stopMember(name.slice("member:stop:".length), cx);
     if (name.startsWith("member:close:")) return this.closeMember(name.slice("member:close:".length), cx);
     if (name.startsWith("member:reopen:")) return this.reopenMember(name.slice("member:reopen:".length), cx);
-    if (name === "rename") return this.openGroupRename(cx);
-    if (name === "rename:cancel") return this.closeGroupRename(cx);
     this.log(`unknown control ${name}`);
   }
 
@@ -4349,6 +4364,7 @@ export default class HerdrChat extends View {
       jumpToTurn: (rowId, cx) => this.jumpToTurn(rowId, cx),
       promoteDelegation: (id, cx) => (this.groupMode ? this.promoteMember(id, cx) : this.promoteDelegation(id, cx)),
       // No Quote Chips in a Group Chat (spec #34 2A): the actions do not exist.
+      groupMode: this.groupMode,
       quoteReply: this.groupMode ? null : (it, cx) => this.quoteReply(it, cx), quoteDelegation: this.groupMode ? null : (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       groupWell: (id) => this.wellState(this.groupScrolls, id),
@@ -4405,7 +4421,6 @@ export default class HerdrChat extends View {
     const activeFind = this.chatFind.open ? this.chatFind.matches[this.chatFind.at] ?? null : null;
     const timelineRows = activeFind ? space(projectFindRows(rows, this.children, activeFind)) : rows;
     const findBar = this.chatFind.open ? this.chatFindBar(t) : null;
-    const renameBar = this.groupMode && this.groupRename?.open ? this.groupRenameBar(t) : null;
     const empty = this.isEmpty();
     const banner = this.banner(t);
     const widgets = s.capabilities?.extensionUi === false ? [] : s.widgets;
@@ -4462,8 +4477,6 @@ export default class HerdrChat extends View {
       const groupHead = this.groupMode
         ? v_flex().items_center().gap(6).pb(20)
           .child(h_flex().id("group-title").gap(10).items_center().text_color(t.foreground).rounded(8).px(6).py(2)
-            .cursor_pointer().hover((e) => e.bg(t.hover)).tooltip("Click to rename this Group Chat")
-            .on_click((_e, cx) => this.groupControl("rename", cx))
             .child(icon("bot", 26)).child(div().text_size(28).font_semibold().child(this.groupTitleText())))
           .child(div().text_size(12.5).text_color(t.dim).child((groupEmptyStateText({ cwd: this.cwd, members: this.group?.members() ?? [] }) ?? "").replace(/^Group Chat · /, "")))
         : emptyState(this, t);
@@ -4475,7 +4488,6 @@ export default class HerdrChat extends View {
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
       let emptyRoot = root.child(emptyView).children(this.columnWidthHandles(t));
       if (findBar) emptyRoot = emptyRoot.child(findBar);
-      if (renameBar) emptyRoot = emptyRoot.child(renameBar);
       return this.hud(emptyRoot);
     }
     const projectionContext = activeFind ? { ...c, expanded: new Set([...this.expanded].filter((key) => !key.startsWith("kids:"))) } : c;
@@ -4518,7 +4530,6 @@ export default class HerdrChat extends View {
       .when(Boolean(jumpPill), (e) => e.child(h_flex().id("chat-jump-bar").w_full().pb(6).flex().justify_center().child(jumpPill)))
       .child(bottomFrame).children(this.columnWidthHandles(t));
     if (findBar) chatRoot = chatRoot.child(findBar);
-    if (renameBar) chatRoot = chatRoot.child(renameBar);
     return this.hud(chatRoot);
   }
 

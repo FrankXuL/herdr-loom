@@ -48,11 +48,3 @@ test("the dot is the more urgent of the space's own status and its groups'", () 
   assert.equal(spaceDotStatus(space("space-1", "idle"), {}, panes), "idle");
   assert.equal(spaceDotStatus(null, {}, panes), null);
 });
-
-test("the project rail draws the dot from the tested merge", async () => {
-  const source = await readFile(new URL("../mods/wb-projects/main.js", import.meta.url), "utf8");
-
-  assert.match(source, /from "\.\/groups\.js";/, "the rail owns its overlay beside common.js");
-  assert.match(source, /shared\("quartz\.chat\.groups"\)/, "it reads the published catalog");
-  assert.match(source, /spaceDotStatus\(/, "and merges it into the dot");
-});

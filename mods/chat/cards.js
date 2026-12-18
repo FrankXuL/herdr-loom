@@ -770,6 +770,8 @@ export function delegationPrompt(r, c) {
 function sessionLifecycle(run, session, c, latest) {
   if (!latest || !session) return null;
   const t = c.t;
+  const memberWord = c.groupMode ? "Group Member" : "Delegated Session";
+  const runWord = c.groupMode ? "Member Turn" : "Delegation Run";
   const active = run.status === "starting" || run.status === "running";
   const btn = (id, label, color, tip, fn) => h_flex().id(id).flex_none().h(22).px(7).items_center().rounded(6)
     .cursor_pointer().text_size(11.5).text_color(color).hover((s) => s.bg(t.hover)).tooltip(tip)
@@ -777,23 +779,23 @@ function sessionLifecycle(run, session, c, latest) {
   if (session.promoted) {
     return h_flex().gap(6).items_center()
       .child(tag("in a tab", t.dim, t))
-      .child(btn(`delegation-tab-${run.id}`, "Open tab", t.dim, "Focus the Chat tab that owns this Delegated Session",
+      .child(btn(`delegation-tab-${run.id}`, "Open tab", t.dim, `Focus the Chat tab that owns this ${memberWord}`,
         (cx) => c.peekDelegation?.(run.sessionId, cx)));
   }
   if (session.status === "closed") {
     return h_flex().gap(6).items_center()
       .child(tag("Closed", t.dim, t))
       .when(Boolean(session.reopenable), (e) => e.child(btn(`delegation-reopen-${run.id}`, "Reopen", t.accent,
-        "Reopen this Delegated Session on its saved conversation", (cx) => c.reopenDelegation?.(run.sessionId, cx))));
+        `Reopen this ${memberWord} on its saved conversation`, (cx) => c.reopenDelegation?.(run.sessionId, cx))));
   }
   const peekable = Boolean(run.sessionId) && !run.sessionClosed;
-  const stop = active ? btn(`delegation-stop-${run.id}`, "Stop", t.ansi1, "Stop this Delegation Run", (cx) => c.stopDelegation?.(run.id, cx)) : null;
-  const openPeek = peekable ? btn(`delegation-peek-${run.id}`, "Peek", t.dim, "Open this Delegated Session's history in Peek",
+  const stop = active ? btn(`delegation-stop-${run.id}`, "Stop", t.ansi1, `Stop this ${runWord}`, (cx) => c.stopDelegation?.(run.id, cx)) : null;
+  const openPeek = peekable ? btn(`delegation-peek-${run.id}`, "Peek", t.dim, `Open this ${memberWord}'s history in Peek`,
     (cx) => c.peekDelegation?.(run.sessionId, cx)) : null;
   const promote = peekable && (Boolean(session.terminal) || Boolean(session.resumable))
-    ? btn(`delegation-tab-${run.id}`, "↗ Tab", t.dim, "Promote this Delegated Session into its own Chat tab",
+    ? btn(`delegation-tab-${run.id}`, "↗ Tab", t.dim, `Promote this ${memberWord} into its own Chat tab`,
       (cx) => c.promoteDelegation?.(run.sessionId, cx)) : null;
-  const close = peekable ? btn(`delegation-close-${run.id}`, "Close", t.dim, "Close this Delegated Session",
+  const close = peekable ? btn(`delegation-close-${run.id}`, "Close", t.dim, `Close this ${memberWord}`,
     (cx) => c.closeDelegation?.(run.sessionId, cx)) : null;
   if (c.colW < REPLY_WIDE) {
     const openMore = c.expanded.has(`delegation-actions:${run.id}`);

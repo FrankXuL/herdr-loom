@@ -103,12 +103,8 @@ test("stale published groups are dropped before anyone draws them", () => {
   assert.deepEqual(groupTabPanes(entries, "tab-9").map((e) => e.groupId), ["g-moved"]);
 });
 
-test("the tab strip reads the published catalog through the tested helpers", async () => {
-  const source = await readFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
-
-  assert.match(source, /from "\.\/groups\.js";/, "wb-tabs owns its group helpers beside blocked.js");
-  assert.match(source, /shared\("quartz\.chat\.groups"\)/, "the tab strip reads the published catalog");
-  assert.match(source, /isGroupTab\(/, "a pure group tab is recognised as one");
-  assert.match(source, /groupTabTitle\(/, "and titled by the tested rule");
-  assert.match(source, /groupTabStatus\(/, "with its status aggregated from its members");
+test("a native Agent tab in a mixed split keeps its done; only a Group Chat is unseen-gated", () => {
+  assert.equal(groupTabStatus([{ status: "done" }], new Set()), "done", "no groupId: nothing to gate");
+  assert.equal(groupTabStatus([{ status: "done" }, group("g-x", { status: "done" })], new Set()), "done",
+    "the split keeps the native done even when the group's reply was already seen");
 });

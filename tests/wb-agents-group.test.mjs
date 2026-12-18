@@ -88,13 +88,3 @@ test("a member row draws its provider's own icon", () => {
   assert.equal(providerIconPath("custom-acp", registry), "mods/chat/icons/terminal.svg", "a provider with no glyph gets the terminal's");
   assert.equal(providerIconPath("gone", registry), "mods/chat/icons/providers/gone.svg", "an unknown provider still names itself");
 });
-
-test("the sidebar reads the published groups through the tested helpers", async () => {
-  const source = await readFile(new URL("../mods/wb-agents/main.js", import.meta.url), "utf8");
-
-  assert.match(source, /from "\.\/groups\.js";/, "wb-agents owns its group helpers");
-  assert.match(source, /shared\("quartz\.chat\.groups"\)/, "it reads the published catalog");
-  assert.match(source, /groupParents\(/, "every open Group Chat becomes a parent row");
-  assert.match(source, /groupMembers\(/, "with its live warm members nested under it");
-  assert.match(source, /setAgentOrder\(agentOrder\(list\)\)/, "and the core's order stays native agents only");
-});

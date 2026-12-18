@@ -104,13 +104,12 @@ test("the group's branch control copies the branch its folder is on", () => {
   assert.equal(bare.lastCopy, null, "no branch, nothing copied");
 });
 
-test("the group's rename control opens the rename field", () => {
+test("the in-page rename control is removed (renaming lives on the tab)", () => {
   const groupControl = extract("  groupControl(name, cx) {", "name, cx", { PROVIDER_NAMES: {} });
   const opened = [];
-  const view = { openGroupRename: () => opened.push("open"), closeGroupRename: () => opened.push("close"), debug: { mark() {} } };
+  const view = { openGroupRename: () => opened.push("open"), log: () => {}, debug: { mark() {} } };
   groupControl.call(view, "rename", fakeCx());
-  groupControl.call(view, "rename:cancel", fakeCx());
-  assert.deepEqual(opened, ["open", "close"], "the popover row and the header title reach the same field");
+  assert.deepEqual(opened, [], "groupControl no longer opens an in-page rename field");
 });
 
 // ---- C3: Peek routes a promoted member to its tab, a closed one to Reopen ------

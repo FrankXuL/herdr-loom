@@ -177,13 +177,10 @@ const nodes = (value, out = []) => {
   return out;
 };
 
-test("the Members popover always offers a way to name the Group Chat", () => {
-  const controls = [];
-  const view = { groupControl: (name) => controls.push(name), groupProviders: [] };
+test("the Members popover no longer carries an in-page rename row (renaming lives on the tab)", () => {
+  const view = { groupControl: () => {}, groupProviders: [] };
   const popover = membersPopover(view, theme, [{ id: "s-1", provider: "codex", ordinal: 1, label: "codex #1", status: "open", promoted: false, state: "idle" }]);
 
-  const row = nodes(popover).find((node) => node._id === "group-rename-row");
-  assert.ok(row, "the popover carries a rename row, so a locked title is reachable even after messages");
-  row.onClick({}, { stop_propagation() {} });
-  assert.deepEqual(controls, ["rename"], "it opens the same rename field the header title opens");
+  assert.equal(nodes(popover).some((node) => node._id === "group-rename-row"), false,
+    "the Group Chat is renamed from its tab, not a popover row");
 });

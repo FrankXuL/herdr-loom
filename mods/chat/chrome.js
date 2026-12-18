@@ -507,11 +507,6 @@ function membersPopover(v, t, roster) {
     .child(div().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child(part.title))
     .children(part.rows.map(row));
   return surface(t).w(340).max_h(420)
-    .child(h_flex().id("group-rename-row").min_h(28).px(8).py(3).gap(8).items_center().rounded(7)
-      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Give this Group Chat its own name")
-      .on_click((_e, cx) => { cx.stop_propagation(); v.groupControl("rename", cx); })
-      .child(icon("pencil", 12).text_color(t.dim))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child("Rename this Group Chat")))
     .children(sections.map(section));
 }
 

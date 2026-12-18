@@ -447,7 +447,8 @@ test("a card's Allow / Deny reaches the Group Member's own dialog answer", async
 });
 
 test("editing a Member Turn restores its pill only while the member can still take it", () => {
-  const editResendRun = method("editResendRun(run, cx)", { names: ["readableRunText", "parseQuotedMessage", "QUOTE_HEADER"], values: [readableRunText, parseQuotedMessage, QUOTE_HEADER], params: "run, cx" });
+  const envelopeText = (text) => stripGroupContext(stripClientEnvelopes(text));
+  const editResendRun = method("editResendRun(run, cx)", { names: ["readableRunText", "envelopeText", "parseQuotedMessage", "QUOTE_HEADER"], values: [readableRunText, envelopeText, parseQuotedMessage, QUOTE_HEADER], params: "run, cx" });
   const run = { text: "please retry", provider: "codex", label: "codex #1", sessionId: "s-1" };
   const open = {
     groupMode: true, flashed: [], composer: makeComposer(), debug: { mark() {} }, notify() {}, updateMenu() {}, closePeek() {},

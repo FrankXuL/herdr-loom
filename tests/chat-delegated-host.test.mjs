@@ -369,7 +369,7 @@ test("Connection applies a host patch before its res and reports the live tool a
   const startedReq = request(startedRuntime.link, "send");
   startedRuntime.link.respond(startedReq.id, { disposition: "started" });
   assert.deepEqual(await startedSend, { disposition: "started" });
-  assert.deepEqual(startedUpdates, [{ status: "running", progress: "Working" }], "a started acknowledgement reports running exactly once even without a provider patch");
+  assert.deepEqual(startedUpdates, [{ status: "running", progress: "Working…" }], "a started acknowledgement reports running exactly once even without a provider patch");
   startedHost.close();
 });
 
@@ -1114,7 +1114,7 @@ test("a turn started from the Peek dialog is announced as a new Delegation Run",
     "the Peek-started turn to be announced");
   const start = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1];
   assert.equal(start.text, "Continue from Peek");
-  assert.equal(start.progress, "Working");
+  assert.equal(start.progress, "Working…");
   const runId = start.runId;
 
   runtime.link.patch(2, { phase: "working" }, [
@@ -1290,6 +1290,8 @@ test("the live streaming answer travels as a throttled streamText update, separa
     "the first streaming frame is published at once for the run it belongs to");
   assert.equal(updates.some(([, update]) => Object.hasOwn(update, "streamText") && Object.hasOwn(update, "progress")), false,
     "the streaming body and the activity pulse are separate updates");
+  assert.equal(updates.some(([, update]) => update.progress === "Hel" || update.progress === "Hello"), false,
+    "the streamed Markdown never doubles as the one-line pulse");
 
   host.record({ t: "patch", seq: 2, state: { phase: "working" }, upsert: [
     { id: "tool-stream", kind: "tool", title: "Read src/main.js", status: "running", ts: 3 },

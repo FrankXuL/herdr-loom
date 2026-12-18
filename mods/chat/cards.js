@@ -891,7 +891,7 @@ export function delegationReply(r, c) {
   const meta = [];
   if (run.model) meta.push(c.modelName(run.model));
   if (run.durationMs) meta.push(duration(run.durationMs));
-  const quotable = !active && [run.result, run.error].some((value) => detailText(value).trim());
+  const quotable = !active && typeof c.quoteDelegation === "function" && [run.result, run.error].some((value) => detailText(value).trim());
   const slot = h_flex().id(`delegation-slot-${run.id}`).h(SPACE.slot).gap(8).items_center().text_size(11).text_color(t.dim)
     .when(meta.length > 0, (e) => e.child(div().flex_none().child(meta.join(" · "))))
     .when(Boolean(body.text.trim()), (e) => e.child(copyButton(`reply:${run.id}`, body.text, c, { label: "Copy" })))

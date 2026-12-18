@@ -301,6 +301,11 @@ test("a Peek turn flows back at the latest timeline position and settles there",
   assert.equal(external.external, true);
   assert.ok(external.userBodySeq > 0, "an accepted Peek turn takes a shared cursor");
 
+  codexHost.updates({ status: "running", streamText: "partial" }, "x-peek-1");
+  await until(() => turnById(controller, external.id).status === "running", "the Peek turn works");
+  assert.equal(controller.runs().find((run) => run.id === external.id)?.streamText, "partial",
+    "streamed text follows the Member Turn, not the Peek runId");
+
   codexHost.updates({ status: "completed", result: "peek answer" }, "x-peek-1");
   await until(() => turnById(controller, external.id).status === "completed", "the Peek turn settles");
   const settled = turnById(controller, external.id);
@@ -369,6 +374,31 @@ test("a prompt's images persist as { name, path } and reach a peer as an attachm
   const text = latestSent(hostFor(adapter, claude)).text;
   assert.match(text, /\[Attached image: chart\.png \(\/abs\/chart\.png\)\]/, "the peer sees a real attachment line");
   assert.doesNotMatch(text, /\[object Object\]/);
+});
+
+test("builtin state switches and unreached drafts never enter another member's shared body", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex", "claude"] });
+  const codex = byProvider(controller, "codex");
+  const claude = byProvider(controller, "claude");
+
+  const command = await controller.dispatch({ target: memberTarget(codex), text: "/compact", mode: "auto" });
+  assert.equal(turnById(controller, command.id).userBodySeq, null, "an imageless host command takes no shared cursor");
+  hostFor(adapter, codex).updates({ status: "completed", result: "compacted" }, command.id);
+  await until(() => turnById(controller, command.id).status === "completed", "the command settles");
+  assert.equal(turnById(controller, command.id).replyBodySeq, null, "and allocates no reply cursor");
+
+  adapter.failNextStart(new Error("host did not start"));
+  await assert.rejects(controller.dispatch({ target: memberTarget(claude), text: "never sent" }), /did not start/);
+  const draft = controller.state().turns.find((turn) => turn.text === "never sent");
+  assert.ok(draft);
+  assert.equal(draft.userBodySeq, null, "an unreached draft pollutes no peer");
+  assert.equal(draft.replyBodySeq, null);
+
+  await controller.dispatch({ target: memberTarget(codex), text: "real question", mode: "auto" });
+  const text = latestSent(hostFor(adapter, codex)).text;
+  assert.doesNotMatch(text, /\/compact/, "the state switch is not conversation");
+  assert.doesNotMatch(text, /never sent/, "the failed draft is not conversation");
+  assert.match(text, /real question/);
 });
 
 test("settings.json overrides the context budget and invalid values fall back to the defaults", async () => {

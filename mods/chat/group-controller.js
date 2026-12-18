@@ -77,6 +77,7 @@ export function memberTurnPatch(update = {}) {
   const live = {};
   if (Object.hasOwn(update, "progress")) live.progress = update.progress ?? null;
   if (Object.hasOwn(update, "streamText")) live.streamText = typeof update.streamText === "string" ? update.streamText : null;
+  if (Object.hasOwn(update, "blocks")) live.blocks = Array.isArray(update.blocks) && update.blocks.length ? update.blocks : null;
   if (!TERMINAL.has(status) && status !== "running") return Object.keys(live).length ? live : null;
   if (status === "running") return { status, ...live };
   return {
@@ -448,12 +449,16 @@ export class GroupController {
       pending.text = readableMemberText(update.text);
       if (pending.text.trim()) this.#recordExternal(runId);
     }
+    // A Peek run names its own runId; its live half belongs to the Member Turn it
+    // became, so read and keep it under that turn id.
+    const targetId = (runId && this.externalRuns.get(runId)?.turnId) ?? runId;
     let patch = memberTurnPatch(update);
-    if (patch && runId) patch = this.#keepLive(runId, patch);
+    if (patch && targetId) patch = this.#keepLive(targetId, patch);
     if (runId && this.externalRuns.has(runId)) {
       const entry = this.externalRuns.get(runId);
       if (patch?.status) {
-        this.externalRuns.delete(runId);
+        // A non-terminal frame keeps the mapping: only the final frame detaches.
+        if (TERMINAL.has(patch.status)) this.externalRuns.delete(runId);
         this.#settle(entry.turnId, durablePatch(patch));
       }
     } else {
@@ -472,6 +477,7 @@ export class GroupController {
     const live = this.turnLive.get(runId) ?? {};
     if ("streamText" in patch) live.streamText = patch.streamText;
     if ("progress" in patch) live.progress = patch.progress;
+    if ("blocks" in patch) live.blocks = patch.blocks;
     this.turnLive.set(runId, live);
     return durablePatch(patch);
   }
@@ -583,7 +589,10 @@ export class GroupController {
     // state and neither can swallow the other's turn.
     const current = this.member(member.id) ?? member;
     const builtin = hostBuiltin(body, this.commands(member.id));
-    const envelope = encodeGroupContext({
+    // An imageless host `/builtin` is a state switch, not a conversation turn: it
+    // carries no envelope and never takes a shared cursor (spec #34 P1-4).
+    const stateOnly = builtin && !files.length;
+    const envelope = stateOnly ? null : encodeGroupContext({
       snapshot: this.state(), member: current, limits: this.limits ?? {}, builtin, images: files,
     });
     const outbound = composeGroupMessage(body, envelope?.text ?? null);
@@ -594,13 +603,15 @@ export class GroupController {
       const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
       let accepted = null;
       await this.store.update((draft, api) => {
-        accepted = api.acceptTurn(turn.id);
+        accepted = stateOnly
+          ? (draft.turns.find((candidate) => candidate.id === turn.id) ?? null)
+          : api.acceptTurn(turn.id);
         if (accepted && accepted.status === "starting" && data?.disposition !== "queued") accepted.status = "running";
-        // The cursor moves only now that the host took the prompt, and only as
-        // far as this envelope actually carried.
+        // A session switch resets the cursor even as a bare state command; an
+        // envelope only advances it when the host took real conversation.
         const command = commandName(body);
         if (isSessionReset(command)) api.updateMember(member.id, { syncedBodySeq: 0 });
-        else if (envelope) api.updateMember(member.id, { syncedBodySeq: Math.max(current.syncedBodySeq ?? 0, envelope.snapshotBodySeq) });
+        else if (!stateOnly && envelope) api.updateMember(member.id, { syncedBodySeq: Math.max(current.syncedBodySeq ?? 0, envelope.snapshotBodySeq) });
       });
       this.onChange();
       return accepted ?? turn;
@@ -783,6 +794,7 @@ export class GroupController {
         waiting,
         streamText: this.turnLive.get(turn.id)?.streamText ?? null,
         progress: this.turnLive.get(turn.id)?.progress ?? null,
+        blocks: this.turnLive.get(turn.id)?.blocks ?? null,
       };
     });
   }

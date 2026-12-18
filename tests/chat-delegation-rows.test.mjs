@@ -483,3 +483,13 @@ test("a warm or promoted session's speaker header still jumps to it", () => {
   assert.equal(Object.hasOwn(allNodes(inTab).find((node) => node._id === "delegation-run-w") ?? {}, "onClick"), true,
     "a promoted session's header focuses its tab");
 });
+
+test("a Group Chat reply has no Quote back control; a Primary Chat reply does", () => {
+  const run = { id: "run-gq", provider: "codex", label: "codex #1", status: "completed", result: "Done" };
+  const group = render(replyRow(run), context({ quoteDelegation: null }));
+  assert.equal(allNodes(group).some((node) => node._id === "delegation-quote-run-gq"), false,
+    "no Quote back button in a Group Chat");
+
+  const primary = render(replyRow(run), context());
+  assert.equal(allNodes(primary).some((node) => node._id === "delegation-quote-run-gq"), true);
+});

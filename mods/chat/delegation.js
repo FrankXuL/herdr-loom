@@ -685,6 +685,8 @@ export class DelegationController {
     // A promoted session's Peek turns belong to its own tab, which mirrors
     // nothing back into the Chat it was delegated from.
     if (session.promoted) return null;
+    // A host state switch typed in Peek is not a conversation turn.
+    if (/^\/(?:compact|new|clear|reset|resume|init)\b/i.test(String(update.text ?? "").trim())) return null;
     const id = typeof update.runId === "string" && update.runId ? update.runId : `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
     const existing = this.runById.get(id);
     if (existing) return existing;
@@ -695,7 +697,7 @@ export class DelegationController {
       // The turn lands where the person is reading now (see #externalAnchor).
       anchorItemId: this.#externalAnchor(session),
       terminal: session.host?.address ?? null, dialog: null, waiting: null, sessionClosed: false,
-      external: true, steered: false, streamText: null, model: null, durationMs: null,
+      external: true, steered: false, streamText: null, blocks: null, model: null, durationMs: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -804,6 +806,15 @@ export class DelegationController {
       const text = typeof update.streamText === "string" ? update.streamText : null;
       if (run.streamText !== text) {
         run.streamText = text;
+        changed = true;
+      }
+    }
+    // Rich warm blocks (syntax-highlighted code, Mermaid) for a finished reply,
+    // kept in memory only: a cold restore reads Markdown instead.
+    if (Object.hasOwn(update, "blocks")) {
+      const blocks = Array.isArray(update.blocks) && update.blocks.length ? update.blocks : null;
+      if (run.blocks !== blocks) {
+        run.blocks = blocks;
         changed = true;
       }
     }

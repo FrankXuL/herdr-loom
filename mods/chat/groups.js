@@ -450,7 +450,7 @@ export class GroupStore {
         if (turn.status === "stopped") turn.result = null;
         // Out-of-order completions take a higher cursor upon finalization, which is
         // how peers can tell a late reply from the prompt it belongs to.
-        if (TERMINAL.has(turn.status) && turn.replyBodySeq == null && turn.steered !== true) {
+        if (TERMINAL.has(turn.status) && turn.userBodySeq != null && turn.replyBodySeq == null && turn.steered !== true) {
           turn.replyBodySeq = api.nextBodySeq();
         }
         const member = draft.members.find((candidate) => candidate.id === turn.memberId);

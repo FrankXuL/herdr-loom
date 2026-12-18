@@ -123,13 +123,16 @@ test("the controller is built with the view's latest anchor, so Peek backflow la
 
 // ---- Edit and resend ---------------------------------------------------------
 
-const readableRunText = new Function("stripClientEnvelopes", "stripGroupContext",
-  `return function readableRunText(text) {${bodyOf("function readableRunText(text) {")}};`)(stripClientEnvelopes, stripGroupContext);
+const envelopeText = new Function("stripClientEnvelopes", "stripGroupContext",
+  `return function envelopeText(text) {${bodyOf("function envelopeText(text) {")}};`)(stripClientEnvelopes, stripGroupContext);
+
+const readableRunText = new Function("envelopeText", "QUOTE_HEADER", "parseQuotedMessage",
+  `return function readableRunText(text) {${bodyOf("function readableRunText(text) {")}};`)(envelopeText, QUOTE_HEADER, parseQuotedMessage);
 
 function editResendRun() {
   const readable = readableRunText;
-  return method("  editResendRun(run, cx) {", ["readableRunText", "QUOTE_HEADER", "parseQuotedMessage", "message"], "run, cx")
-    (readable, QUOTE_HEADER, parseQuotedMessage, (e) => String(e?.message ?? e));
+  return method("  editResendRun(run, cx) {", ["readableRunText", "envelopeText", "QUOTE_HEADER", "parseQuotedMessage", "message"], "run, cx")
+    (readable, envelopeText, QUOTE_HEADER, parseQuotedMessage, (e) => String(e?.message ?? e));
 }
 
 function resendView(session) {
@@ -208,6 +211,23 @@ test("Edit and resend strips client directive envelopes from the restored prompt
   edit.call(view, { id: "run-c", sessionId: "s-1", provider: "codex", label: "codex #1", text }, fakeCx());
 
   assert.equal(view.composer.wrote[0].text, "@codex #1 Audit the diff");
+});
+
+test("a search hit never matches the serialized Quote protocol header", () => {
+  const text = composeOutgoingMessage("Tighten the parser", [{ id: "q-1", source: "Primary Agent", label: "reply", text: "draft" }]);
+  const plain = readableRunText(text);
+  assert.equal(plain, "Tighten the parser");
+  assert.equal(plain.includes(QUOTE_HEADER), false, "the protocol header is not searchable text");
+});
+
+test("Group Chat find reads the Group members' own runs, not the Primary delegation list", () => {
+  const timelineRuns = method("  timelineRuns() {", ["readableRunText"], "")(readableRunText);
+  const runs = [{ id: "a", text: "hello" }];
+  const groupView = { groupMode: true, group: { runs: () => runs }, delegation: { runs: [] } };
+  assert.deepEqual(timelineRuns.call(groupView).map((run) => run.id), ["a"]);
+
+  const primaryView = { groupMode: false, group: null, delegation: { runs } };
+  assert.deepEqual(timelineRuns.call(primaryView).map((run) => run.id), ["a"]);
 });
 
 // ---- Reopen without launching anything ---------------------------------------

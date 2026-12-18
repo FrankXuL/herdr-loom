@@ -42,7 +42,8 @@ import { AutonomousDelegation, AUTONOMOUS_SKILL_RELATIVE, stripClientEnvelopes }
 import { stripGroupContext } from "./group-context.js";
 import { GROUP_TITLE, groupTitleText as clampGroupTitle } from "./group-rules.js";
 import { GroupStore } from "./groups.js";
-import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps, readableMemberText } from "./group-controller.js";
+import { createGroupIo } from "./group-io.js";
+import { GroupController, memberOrphanReason, planMemberSend, promotedTabProps } from "./group-controller.js";
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
@@ -137,31 +138,8 @@ function autonomousIo() {
 // The Group snapshot's file access (spec #34 2C): the same atomic discipline as
 // the sidecar, but reads are uncapped (`fs.readFile`) because a long Group Chat
 // outgrows the app's 1 MiB `readTextFile`, and a write is a compare-and-swap on
-// the exact contents the store last saw.
-function groupIo() {
-  const conflict = (path) => Object.assign(new Error(`${path} changed on disk`), { conflict: true });
-  return {
-    readFile: async (path) => {
-      try { return await fs.readFile(path, "utf8"); } catch { return null; }
-    },
-    write: async (path, text, prev) => {
-      const dir = path.slice(0, path.lastIndexOf("/"));
-      if (dir) await fs.mkdir(dir, { recursive: true });
-      if (prev === null) {
-        try {
-          await fs.writeFile(path, text, { flag: "wx" });
-        } catch (error) {
-          if (error?.code === "EEXIST") throw conflict(path);
-          throw error;
-        }
-        return;
-      }
-      const current = await fs.readFile(path, "utf8").catch(() => null);
-      if (current !== prev) throw conflict(path);
-      await fs.writeFile(path, text);
-    },
-  };
-}
+// the exact contents the store last saw (group-io.js).
+const groupIo = () => createGroupIo({ fs, writeTextFile });
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -225,8 +203,15 @@ function findRowTop(rows, id, timeline) {
 // A Delegation Run's prompt as the person wrote it: the Chat's own directive
 // envelopes (autonomous delegation guidance, Group Chat context) are plumbing,
 // never part of the turn a card, a search hit or Edit and resend sees.
-function readableRunText(text) {
+function envelopeText(text) {
   return stripGroupContext(stripClientEnvelopes(text));
+}
+
+function readableRunText(text) {
+  const plain = envelopeText(text);
+  if (!plain.includes(QUOTE_HEADER)) return plain;
+  // A search hit must not match the serialized Quote protocol header.
+  return parseQuotedMessage(plain)?.instruction ?? plain;
 }
 
 // What a Delegation Run can ask the person to look at, in the order the jump
@@ -3166,7 +3151,7 @@ export default class HerdrChat extends View {
   // Primary Agent and never wakes a session they closed.
   editResendRun(run, cx) {
     if (!run) return;
-    const prompt = readableRunText(run.text);
+    const prompt = envelopeText(run.text);
     const parsed = prompt.includes(QUOTE_HEADER) ? parseQuotedMessage(prompt) : null;
     const instruction = parsed?.quotes.length ? parsed.instruction : prompt;
     const session = run.sessionId
@@ -3465,7 +3450,8 @@ export default class HerdrChat extends View {
   // The Delegation Runs as the timeline, the find bar and Edit and resend read
   // them: their prompts with the Chat's own directive envelopes stripped.
   timelineRuns() {
-    return (this.delegation?.runs ?? []).map((run) => {
+    const runs = this.groupMode ? (this.group?.runs() ?? []) : (this.delegation?.runs ?? []);
+    return runs.map((run) => {
       const text = readableRunText(run.text);
       return text === run.text ? run : { ...run, text };
     });
@@ -4343,7 +4329,7 @@ export default class HerdrChat extends View {
       jumpToTurn: (rowId, cx) => this.jumpToTurn(rowId, cx),
       promoteDelegation: (id, cx) => (this.groupMode ? this.promoteMember(id, cx) : this.promoteDelegation(id, cx)),
       // No Quote Chips in a Group Chat (spec #34 2A): the actions do not exist.
-      quoteReply: (it, cx) => { if (!this.groupMode) this.quoteReply(it, cx); }, quoteDelegation: (run, cx) => { if (!this.groupMode) this.quoteDelegation(run, cx); },
+      quoteReply: this.groupMode ? null : (it, cx) => this.quoteReply(it, cx), quoteDelegation: this.groupMode ? null : (run, cx) => this.quoteDelegation(run, cx),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       groupWell: (id) => this.wellState(this.groupScrolls, id),
       groupWellMeasured: (id, pt, maxH, cx) => this.wellMeasured(this.groupScrolls, id, pt, maxH, cx, { onGroup: id }),

@@ -53,9 +53,18 @@ function progressOf(store) {
   const liveTool = [...store.items].reverse().find((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending"));
   if (liveTool) return liveTool.title || liveTool.name || "Running a tool";
   if (store.state.dialog) return "Waiting for approval";
-  const assistant = [...store.items].reverse().find((item) => item.kind === "assistant" && item.streaming);
-  if (assistant?.text?.trim()) return assistant.text;
-  return store.state.phase === "compacting" ? "Compacting" : "Working";
+  // The one-line pulse, kept orthogonal to the streamed Markdown body below it.
+  const phase = store.state.phase;
+  if (phase === "thinking" || store.state.thinking) return "Thinking…";
+  if (phase === "compacting") return "Compacting…";
+  return "Working…";
+}
+
+// Host builtins that switch session state, not a conversation turn: a Peek
+// `/compact` must never become a `from Peek` card in the parent Chat.
+const STATE_COMMAND = /^\/(?:compact|new|clear|reset|resume|init)\b/i;
+function isStateCommand(text) {
+  return STATE_COMMAND.test(String(text ?? "").trim());
 }
 
 // The live answer body may change on every host frame. It reaches the timeline
@@ -169,6 +178,9 @@ export class DelegatedHost {
     if (this.external || !this.isAlive() || this.shutdownRequested || this.#activeRun()) return;
     const user = fresh.find((item) => item.kind === "user" && ["composer", "external", "queued"].includes(item.source));
     if (!user && !becameBusy) return;
+    // A Peek state switch (or a compaction with no real prompt) is not a turn.
+    if (isStateCommand(user?.text)) return;
+    if (!user && this.store.state.phase === "compacting") return;
     this.externalSeq = (this.externalSeq ?? 0) + 1;
     const runId = `x-${Date.now().toString(36)}-${this.externalSeq}`;
     this.external = {
@@ -250,8 +262,10 @@ export class DelegatedHost {
       }
     }
     if (status === "completed") {
-      const final = turn.finalText ?? this.#finalAnswer(turn.baseIds)?.text ?? null;
-      this.onUpdate?.({ status: "completed", result: final }, turn.runId);
+      const finalItem = turn.finalText ? null : this.#finalAnswer(turn.baseIds);
+      const final = turn.finalText ?? finalItem?.text ?? null;
+      const blocks = Array.isArray(finalItem?.blocks) && finalItem.blocks.length ? finalItem.blocks : null;
+      this.onUpdate?.({ status: "completed", result: final, ...(blocks ? { blocks } : {}) }, turn.runId);
     } else if (status === "failed") {
       this.onUpdate?.({ status: "failed", error: error ?? "The delegated agent failed during its turn" }, turn.runId);
     } else {
@@ -625,9 +639,13 @@ export class DelegatedHost {
       // answered and the turn's own duration, each only when it is known.
       const model = modelOf(this.store);
       const durationMs = Number.isFinite(run.startedAt) ? Math.max(0, Date.now() - run.startedAt) : null;
+      const finalItem = [...this.store.items].reverse()
+        .find((item) => item.kind === "assistant" && !item.streaming && !run.baseIds?.has(item.id));
+      const blocks = Array.isArray(finalItem?.blocks) && finalItem.blocks.length ? finalItem.blocks : null;
       this.#emit(run, {
         status,
         result: value,
+        ...(blocks ? { blocks } : {}),
         ...(model ? { model } : {}),
         ...(durationMs == null ? {} : { durationMs }),
       });

@@ -21,7 +21,7 @@ test("a tab that is only a Group Chat wears the group glyph; a mixed split keeps
     "a group split beside an agent is a mixed tab: its agent keeps the icon");
   assert.equal(isGroupTab("tab-1", [], [{ pane: "pane-term", tab: "tab-1" }]), false, "a plain terminal tab is nobody's group");
   assert.equal(isGroupTab("tab-2", [only], panesOf(only)), false, "another tab's group never leaks in");
-  assert.equal(GROUP_ICON, "mods/wb-tabs/group.svg");
+  assert.equal(GROUP_ICON, "mods/chat/icons/providers/group.svg");
 });
 
 test("a group tab shows the store's title, clamped to what a tab strip can carry", () => {

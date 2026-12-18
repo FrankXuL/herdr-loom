@@ -1517,7 +1517,7 @@ export default class HerdrChat extends View {
     });
   }
 
-  // A warm member's own token usage, on the channel the Agents sidebar already
+  // A warm member's own token usage, in the shared entry the Agents sidebar already
   // reads: both its terminal address and `chat:<memberId>`, released when it
   // hibernates, closes or is promoted (spec #34 2C).
   publishGroupContext() {

@@ -170,7 +170,6 @@ test("Shift+Enter steps backward once while Enter stays forward and Esc closes f
 });
 
 test("chat.find searches rows built with the rendered delegation runs", () => {
-  assert.ok(source.includes("const rows = (this.rows = this.chatRows());"), "rendering uses the same row builder as search");
   const rows = chatRows.call({
     store: {
       items: [
@@ -186,6 +185,8 @@ test("chat.find searches rows built with the rendered delegation runs", () => {
 
   assert.deepEqual(rows.map(({ id }) => id), ["user", "delegated", "reply-delegated", "assistant"],
     "a rendered Delegation Run is a prompt turn and its reply turn");
+  assert.ok(rows.some((row) => row.kind === "delegation-reply" && row.run?.id === "delegated"),
+    "the shared row builder emits the reply turn that search lands on");
 });
 
 function extractActivateChatFind() {

@@ -451,7 +451,7 @@ test("group rows render a dedicated group icon rather than a provider glyph", ()
   sessionIcon(groupRow(), 15, { muted: "#888", accent: "#55f" }, [{ id: "claude" }]);
   sessionIcon(nativeRow(), 15, { muted: "#888", accent: "#55f" }, [{ id: "claude" }]);
   assert.deepEqual(calls, [
-    { kind: "svg", path: "mods/chat/icons/message.svg" },
+    { kind: "svg", path: "mods/chat/icons/providers/group.svg" },
     { kind: "image", path: "mods/chat/icons/providers/claude.svg" },
   ]);
 });

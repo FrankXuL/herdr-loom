@@ -14,7 +14,9 @@
 
 import { GROUP_TITLE, groupTitleText, statusRank } from "./group-rules.js";
 
-export const GROUP_ICON = "mods/wb-tabs/group.svg";
+// The dedicated group glyph lives in the always-installed chat mod, so the launcher,
+// tab strip, sidebar and history all draw the same file.
+export const GROUP_ICON = "mods/chat/icons/providers/group.svg";
 export { GROUP_TITLE };
 
 /**

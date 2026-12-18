@@ -162,10 +162,15 @@ export function checkGpuiFile(relPath, source) {
   const failures = [];
   const normalized = relPath.replaceAll("\\", "/");
 
-  for (const { body } of extractMethodBodies(source, "render")) {
+  // Every view builder named `render*` must respect the same rule, not just `render()`.
+  const renderMethods = [...new Set([
+    "render",
+    ...[...source.matchAll(/^\s*(?:async\s+)?(render[A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{/gm)].map((match) => match[1]),
+  ])];
+  for (const { name, body } of extractMethodBodies(source, renderMethods)) {
     const code = stripCommentsAndStrings(body);
     if (/\b(?:VirtualList)?ScrollHandle\.new\s*\(/.test(code)) {
-      failures.push(`${normalized}: allocates ScrollHandle inside render()`);
+      failures.push(`${normalized}: allocates ScrollHandle inside ${name}()`);
     }
   }
 
@@ -221,10 +226,20 @@ export function runStaticChecks({ root = REPO_ROOT, staged = false, env = proces
   const failures = [];
 
   if (env.ALLOW_UPSTREAM_HOST_MAIN !== "1") {
-    const changed = new Set([
-      ...gitLines(root, ["diff", "--name-only", "--", "runtime/herdr-chat/host/main.js"]),
-      ...gitLines(root, ["diff", "--cached", "--name-only", "--", "runtime/herdr-chat/host/main.js"]),
-    ]);
+    const hostPath = "runtime/herdr-chat/host/main.js";
+    const diffs = [
+      ["diff", "--name-only", "--", hostPath],
+      ["diff", "--cached", "--name-only", "--", hostPath],
+    ];
+    // A clean checkout has the change committed, which the working-tree diffs above miss.
+    // Compare against the branch's base when a local main ref exists.
+    for (const ref of ["origin/main", "main"]) {
+      if (gitLines(root, ["rev-parse", "--verify", "--quiet", ref]).length) {
+        diffs.push(["diff", "--name-only", `${ref}...HEAD`, "--", hostPath]);
+        break;
+      }
+    }
+    const changed = new Set(diffs.flatMap((args) => gitLines(root, args)));
     if (changed.size > 0) {
       failures.push("runtime/herdr-chat/host/main.js: bundled upstream artifact must remain unmodified (ADR-0001; set ALLOW_UPSTREAM_HOST_MAIN=1 to override intentionally)");
     }

@@ -59,6 +59,15 @@ test("checkGpuiFile flags ScrollHandle allocation inside render() and async GPUI
   `);
   assert.deepEqual(validInit, []);
 
+  const secondaryRenderViolation = checkGpuiFile("mods/example/main.js", `
+    export default class Example extends View {
+      render() { return div(); }
+      renderChat(cx) { const s = ScrollHandle.new(); return div(); }
+    }
+  `);
+  assert.equal(secondaryRenderViolation.length, 1);
+  assert.match(secondaryRenderViolation[0], /inside renderChat\(\)/);
+
   const asyncClick = checkGpuiFile("mods/example/main.js", `
     div().on_click(async (_e, cx) => { await something(); cx.notify(); });
   `);

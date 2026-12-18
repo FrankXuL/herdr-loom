@@ -33,7 +33,7 @@ test("every open Group Chat becomes a sidebar parent, titled and ranked like an 
     address: "g-1", group: true, title: "Design the store", pane: "pane-g-1", tab: "tab-1",
     space: "space-1", space_name: "herdr-loom", status: "blocked", seq: 9, pinned: false, program: null,
   }, "a parent carries what a row and the Priority/grouped views read from an agent");
-  assert.equal(GROUP_ICON, "mods/wb-tabs/group.svg");
+  assert.equal(GROUP_ICON, "mods/chat/icons/providers/group.svg", "every surface draws the one glyph in the always-installed chat mod");
 });
 
 test("a parent takes its place from the live pane, not the stale payload", () => {

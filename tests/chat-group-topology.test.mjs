@@ -158,7 +158,7 @@ test("the shared catalog merges one entry per group, drops a closed one, and nev
   const catalog = new GroupCatalog({ readShared, setShared });
   const entry = { groupId: "g-1", title: "A", tab: "t1", pane: "p1", space: "s1", cwd: "/w", status: "idle", blockedCount: 0, members: [], updatedAt: 1 };
 
-  assert.equal(catalog.publish(entry), true, "the first publish writes the channel");
+  assert.equal(catalog.publish(entry), true, "the first publish writes the published catalog");
   assert.equal(writes.length, 1);
   assert.equal(writes[0], GROUPS_SHARED);
   assert.equal(GROUPS_SHARED, "quartz.chat.groups");
@@ -177,6 +177,25 @@ test("the shared catalog merges one entry per group, drops a closed one, and nev
 
   catalog.close();
   assert.deepEqual(cache.get(GROUPS_SHARED), {}, "closing the view leaves no stale entry behind");
+});
+
+test("closing one window never deletes a peer window's entry for the same Group Chat", () => {
+  const cache = new Map();
+  const readShared = (key) => cache.get(key);
+  const setShared = (key, value) => { cache.set(key, value); };
+  const first = new GroupCatalog({ readShared, setShared });
+  const second = new GroupCatalog({ readShared, setShared });
+  const base = { groupId: "g-1", tab: "t1", pane: "p1", space: "s1", cwd: "/w", status: "idle", blockedCount: 0, members: [], updatedAt: 1 };
+
+  first.publish({ ...base, title: "first window" });
+  second.publish({ ...base, title: "second window", updatedAt: 2 });
+  assert.equal(cache.get(GROUPS_SHARED)["g-1"].title, "second window");
+
+  assert.equal(first.unpublish("g-1"), false, "the stale writer leaves the peer's newer entry alone");
+  assert.equal(cache.get(GROUPS_SHARED)["g-1"].title, "second window");
+
+  assert.equal(second.close(), true, "the window that owns the current entry still removes it");
+  assert.deepEqual(cache.get(GROUPS_SHARED), {});
 });
 
 test("a warm member's context metrics publish under both its terminal and its chat id, and go on release", () => {

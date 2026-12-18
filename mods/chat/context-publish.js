@@ -180,8 +180,12 @@ export class GroupCatalog {
 
   unpublish(groupId) {
     const base = isObject(this.readShared(GROUPS_SHARED)) ? this.readShared(GROUPS_SHARED) : {};
+    const mine = this.written.get(groupId);
     this.written.delete(groupId);
     if (!own(base, groupId)) return false;
+    // Two windows may show the same group. If another window has since published
+    // its own entry, closing this one must not delete theirs.
+    if (!mine || !sameValue(base[groupId], mine)) return false;
     const next = { ...base };
     delete next[groupId];
     this.setShared(GROUPS_SHARED, next);

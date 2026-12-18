@@ -245,7 +245,7 @@ test("Group Chat sits between the installed providers and Terminal, on its own g
   assert.equal(group.label, "Group Chat");
   assert.equal(group.letter, "g", "the launcher's free shortcut letter");
   assert.equal(group.installed, undefined, "a Group Chat needs no installed agent: any member can be added later");
-  assert.equal(choiceIcon(group), "mods/wb-tabs/group.svg", "the group glyph, not an agent's icon");
+  assert.equal(choiceIcon(group), "mods/chat/icons/providers/group.svg", "the group glyph, not an agent's icon");
   assert.equal(choiceIcon({ isTerminal: true }), "mods/chat/icons/terminal.svg");
   assert.equal(choiceIcon({ icon: "codex" }), "mods/chat/icons/providers/codex.svg");
 });

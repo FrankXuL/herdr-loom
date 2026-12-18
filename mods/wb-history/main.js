@@ -32,7 +32,7 @@ const activeSpace = () => spaces().find((space) => space.active) ?? null;
 const workspaceFolder = (space) => space ? shared(ROOTS)?.[space.id]?.path ?? space.folder ?? null : null;
 const cliPath = () => `${appHome().replace(/\/+$/, "")}/mods/wb-history/history-cli.mjs`;
 const GROUP_FILTER = "groups";
-const GROUP_ICON = "mods/chat/icons/message.svg";
+const GROUP_ICON = "mods/chat/icons/providers/group.svg";
 const isGroup = (session) => session?.kind === "group";
 const sessionKey = (session) => `${session.provider}:${session.id ?? session.sessionRef}`;
 const oneLine = (value, max = 120) => {

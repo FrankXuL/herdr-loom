@@ -55,8 +55,9 @@ function hexId(n) {
 const newGroupId = () => `g-${hexId(8)}`;
 
 const TERMINAL = { id: "terminal", label: "Terminal", icon: "terminal", tint: true, letter: "t", isTerminal: true };
-// The Group Chat glyph (the tab strip, the sidebar and this row share it: mods can't import each other).
-const GROUP_ICON = "mods/wb-tabs/group.svg";
+// The Group Chat glyph (the tab strip, the sidebar, history and this row all draw the one file
+// in the always-installed chat mod).
+const GROUP_ICON = "mods/chat/icons/providers/group.svg";
 // A Group Chat is a peer Chat with no Primary Agent: no provider, no installed agent to wait for.
 const GROUP = { id: "group", label: GROUP_TITLE, icon: null, iconPath: GROUP_ICON, tint: true, letter: "g", isGroup: true };
 const FALLBACK_CHOICES = [GROUP, TERMINAL];

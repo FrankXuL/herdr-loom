@@ -14,7 +14,7 @@
 
 import { GROUP_TITLE, groupDisplayTitle } from "./group-rules.js";
 
-export const GROUP_ICON = "mods/wb-tabs/group.svg";
+export const GROUP_ICON = "mods/chat/icons/providers/group.svg";
 export { GROUP_TITLE };
 
 const titled = (title) => groupDisplayTitle(title);

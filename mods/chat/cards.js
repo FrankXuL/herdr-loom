@@ -3,6 +3,10 @@
 // work groups, notices, the turn footer, the hover action row and the live
 // activity line (visual-v2.md §2, §3, §5, §6).
 //
+// Every voice shares one left rail — a 28 px avatar and a 10 px gutter, then the
+// content column — with its identity line above the bubble; a turn's later rows
+// (`threadHead: false`, rows.js) indent to that column instead of repeating it.
+//
 // `c` is the render context from main.js: theme `t`, `mono`, sets/maps of
 // UI state (`expanded`, `full`), the column width `colW`, and the actions
 // (toggle, more, copy, copied, enlarge, svgSize, openFile, editResend,
@@ -113,27 +117,37 @@ export function row(r, c) {
   return div().pt(r.gap ?? 0).child(rowBody(r, c));
 }
 
+// One turn's output hangs off a single head: the first Primary Agent row after a
+// user turn, a Delegation Run / Member Turn or a notice draws the avatar and
+// identity line, and the tool group, thinking block, prose and footer after it
+// indent to that same content column instead of repeating it.
 function rowBody(r, c) {
-  if (r.kind === "group") return group(r, c);
+  const el = rowContent(r, c);
+  return r.threadHead === false ? div().pl(railIndent()).child(el) : el;
+}
+
+function rowContent(r, c) {
+  const head = r.threadHead === true;
+  if (r.kind === "group") return group(r, c, head);
   if (r.kind === "delegation-prompt") return delegationPrompt(r, c);
   if (r.kind === "delegation-reply") return delegationReply(r, c);
   if (r.kind === "footer") return actions(null, r.footer, c);
   if (r.kind === "activity") return activity(c);
-  return item(r.item, c, r.footer, r.slot, r.speaker);
+  return item(r.item, c, r.footer, r.slot, r.speaker, r.threadHead !== false);
 }
 
 // `slot`: an answer that ends its turn keeps its actions and footer in a row
 // under it (inside the turn gap); otherwise they show over its last line on hover.
 // `speaker`: the Chat has Delegation Runs, so the Primary Agent names itself.
-export function item(it, c, footer, slot = true, speaker = false) {
+export function item(it, c, footer, slot = true, speaker = false, head = true) {
   switch (it.kind) {
     case "user": return user(it, c);
-    case "assistant": return assistant(it, c, footer, slot, speaker);
-    case "thinking": return thinking(it, c);
-    case "tool": return tool(it, c);
+    case "assistant": return assistant(it, c, footer, slot, speaker, head);
+    case "thinking": return thinking(it, c, head);
+    case "tool": return tool(it, c, head);
     case "notice": return notice(it, c);
     case "custom": return custom(it, c);
-    case "plan": return plan(it, c);
+    case "plan": return plan(it, c, head);
     default: return div().text_color(c.t.dim).child(`(${it.kind})`);
   }
 }
@@ -160,13 +174,13 @@ function images(paths, sizes, owner, c) {
 
 // Under a message: when it was, copy, and (user) edit and resend. Fades in
 // on hover; the run's footer, when given, stays.
-function actions(it, footer, c, { align = "start", text, quote = false } = {}) {
+function actions(it, footer, c, { align = "start", text, quote = false, time = true } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
   const btn = (id, ic, tip, fn, hoverFg = t.foreground) => h_flex().id(id).h(22).w(24).items_center().justify_center().rounded(6).cursor_pointer()
     .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(hoverFg)).tooltip(tip).on_click(fn).child(icon(ic, 12.5));
   const acts = it ? h_flex().gap(2).items_center().opacity(on ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
-    .child(div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now)))
+    .when(time, (e) => e.child(div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now))))
     .when(on, (e) => e.child(copyButton(`msg:${it.id}`, text ?? it.text ?? "", c, { size: 12.5 }))
       .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx)))))
     : null;
@@ -193,37 +207,81 @@ function actions(it, footer, c, { align = "start", text, quote = false } = {}) {
 const DEFAULT_BUBBLE = { x: 14, y: 9, r: 16 };
 const bubbleSpec = () => SPACE.bubble ?? DEFAULT_BUBBLE;
 
-function userBubbleMaxW(colW) {
-  const w = Number.isFinite(colW) ? colW : 720;
-  if (w < 480) return Math.round(w * 0.92);
-  return Math.max(200, Math.min(Math.round(w * 0.78), 680));
+// The left rail every voice shares: a 28 px avatar slot and 10 px of air, then
+// one content column. User, Primary Agent and Delegated Session / Group Member
+// messages all start on that same axis (no left/right ping-pong).
+const AVATAR = 28;
+const AVATAR_GAP = 10;
+const railIndent = () => AVATAR + AVATAR_GAP;
+
+// The width a message body may take inside the rail: the whole column but the
+// avatar slot, so a long prompt, a table or a diff breathes instead of being
+// squeezed into a narrow right-hand box.
+function contentW(c) {
+  const w = Number.isFinite(c?.colW) ? c.colW : 720;
+  return Math.max(200, Math.round(w - railIndent()));
 }
 
-function agentBubbleMaxW(colW, wide = false) {
-  const w = Number.isFinite(colW) ? colW : 720;
-  if (w < 480) return Math.max(200, Math.round(w));
-  if (wide) return Math.max(240, Math.round(w * 0.92));
-  return Math.max(240, Math.min(Math.round(w * 0.88), 900));
-}
+const userBubbleMaxW = (colW) => contentW({ colW });
+const agentBubbleMaxW = (colW) => contentW({ colW });
 
 function styleUserBubble(el, t) {
   const b = bubbleSpec();
-  return el.px(b.x).py(b.y).rounded(b.r).rounded_br(5)
-    .bg(alpha(t.accent, 0.11)).border_1().border_color(alpha(t.accent, 0.22));
+  return el.px(b.x).py(b.y).rounded(b.r).rounded_tl(4)
+    .bg(alpha(t.accent, 0.08)).border_1().border_color(alpha(t.accent, 0.18));
 }
 
 function styleAgentBubble(el, t, { blocked = false, failed = false } = {}) {
   const b = bubbleSpec();
-  const bg = blocked ? alpha(t.blocked, 0.07) : failed ? alpha(t.ansi1, 0.055) : alpha(t.foreground, 0.04);
-  const border = blocked ? alpha(t.blocked, 0.36) : failed ? alpha(t.ansi1, 0.28) : alpha(t.foreground, 0.12);
-  return el.px(b.x).py(b.y).rounded(b.r).rounded_tl(5)
+  const bg = blocked ? alpha(t.blocked, 0.07) : failed ? alpha(t.ansi1, 0.055) : alpha(t.foreground, 0.035);
+  const border = blocked ? alpha(t.blocked, 0.36) : failed ? alpha(t.ansi1, 0.28) : alpha(t.foreground, 0.11);
+  return el.px(b.x).py(b.y).rounded(b.r).rounded_tl(4)
     .bg(bg).border_1().border_color(border);
 }
 
-function providerAvatar(id, provider, tint, size = 22) {
+function providerAvatar(id, provider, tint, size = AVATAR) {
   return h_flex().id(id).flex_none().size(size).rounded_full().items_center().justify_center()
     .bg(alpha(tint, 0.14)).border_1().border_color(alpha(tint, 0.28))
     .child(providerIcon(provider, Math.round(size * 0.58)));
+}
+
+// The person at the keyboard: a soft accent circle with their initial, else Y.
+function userAvatar(id, name, t) {
+  const initial = String(name ?? "").trim().charAt(0).toUpperCase() || "Y";
+  return h_flex().id(id).flex_none().size(AVATAR).rounded_full().items_center().justify_center()
+    .bg(alpha(t.accent, 0.16)).border_1().border_color(alpha(t.accent, 0.28))
+    .child(div().text_size(11.5).font_semibold().text_color(t.accent).child(initial));
+}
+
+// The Primary Agent's identity line for a turn that opens with a tool group,
+// a lone tool or a reasoning block: the avatar and name the following rows
+// share (an assistant row draws its own, with its role chip).
+function agentHead(key, ts, c) {
+  const t = c.t;
+  const tint = providerTint(c.provider, t) ?? t.accent;
+  return identityHead({
+    id: `thread-head-${key}`,
+    avatar: providerAvatar(`thread-avatar-${key}`, c.provider, tint, AVATAR),
+    name: c.providerLabel ?? PROVIDER_NAMES[c.provider] ?? "Primary Agent",
+    meta: relTime(ts, c.now) || null,
+    metaTip: ts ? absTime(ts) : null,
+    c,
+  });
+}
+
+// The row above a message: avatar, who, when, the turn's own quiet labels and
+// (only when given) its controls right beside them — never flung to the far
+// right edge of a 1400 px pane by a spacer.
+function identityHead({ id, avatar, name, meta = null, metaTip = null, tags = [], actions = null, c }) {
+  const t = c.t;
+  return h_flex().id(id).w_full().min_h(AVATAR).gap(8).items_center()
+    .child(avatar)
+    .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(name))
+    .when(Boolean(meta), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
+      .when(Boolean(metaTip), (x) => x.tooltip(metaTip)).child(meta)))
+    .children(tags.filter(Boolean))
+    .when(Boolean(actions), (e) => e.child(div().flex_none().pl(2).child(actions)))
+    .child(div().flex_1().min_w(0));
 }
 
 function renderQuoteChips(quotes, { chipId, keyId, mdId, textSize, lineH }, c) {
@@ -270,14 +328,13 @@ function user(it, c) {
     textSize: 12.5,
     lineH: "19px",
   }, c);
+  // Provenance and attachments live on the identity line, beside who and when:
+  // the bubble holds only what was said.
   const tags = [];
-  if (from) tags.push(h_flex().gap(4).items_center().child(icon("message", 11)).child(`from ${from}`));
-  else if (it.source === "external") tags.push(div().child("from outside"));
-  else if (it.source === "extension") tags.push(div().child("from an extension"));
-  else if (it.source === "queued") tags.push(div().child("queued"));
-  if (it.images) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
-  // The actions sit left of the bubble, on its last line: no extra height.
-  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(prose(`md-${it.id}${key}`, message || " ", c.openLink));
+  if (it.source === "external") tags.push(tag("from outside", t.dim, t));
+  else if (it.source === "extension") tags.push(tag("from an extension", t.dim, t));
+  else if (it.source === "queued") tags.push(tag("queued", t.dim, t));
+  if (it.images) tags.push(tag(plural(it.images, "image"), t.dim, t));
   const skills = skillsOf(it);
   // What the agent got for each skill opened, under the pills.
   const skillBody = skills.flatMap((s, i) => (s.body && c.expanded.has(skillKey(it, i))
@@ -286,19 +343,37 @@ function user(it, c) {
   // Skills: their pills, then the message: beside them when that is one short line,
   // else under them (as the bubble's own rows: a nested column sizes the text too narrow).
   const pills = () => h_flex().gap(6).flex_wrap().items_center().children(skills.map((s, i) => skillPill(it, s, i, c)));
+  const body = (key) => div().text_size(14).line_height(`${SPACE.lineH}px`).child(prose(`md-${it.id}${key}`, message || " ", c.openLink));
   let content;
   if (!skills.length) content = message || !quoteRow ? [body("")] : [];
   else if (!message) content = [pills(), ...skillBody];
   // One pill sits beside a short line; several wrap as a row of their own (beside the text, it can't size itself).
   else if (skills.length === 1 && !message.includes("\n") && message.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, skills[0], 0, c)).child(body("-i").min_w(0)), ...skillBody];
   else content = [pills(), ...skillBody, body("-s")];
-  if (quoteRow) content = [...content, quoteRow];
-  return hoverable(h_flex().gap(6).items_end().justify_end(), it, c)
-    .child(div().flex_none().pb(2).child(actions(it, null, c, { align: "end", text: typedText(it, message) })))
-    .child(styleUserBubble(v_flex().id(`user-bubble-${it.id}`).min_w(0).max_w(userBubbleMaxW(c.colW)).gap(6), t)
-      .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
-      .children(content)
-      .children([groupContextChip(it, c), images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)));
+  if (quoteRow) content = [quoteRow, ...content];
+  const name = c.userName ?? "You";
+  // A short line keeps the bubble as wide as its words; a long prompt, a quote a
+  // skill or an attachment fills the content column (there is no narrow 680 px
+  // right-hand box any more).
+  const long = content.length > 1
+    || (typeof message === "string" && (message.includes("\n") || message.length > 90));
+  const head = identityHead({
+    id: `user-head-${it.id}`,
+    avatar: userAvatar(`user-avatar-${it.id}`, name, t),
+    name,
+    meta: relTime(it.ts, c.now) || null,
+    metaTip: it.ts ? absTime(it.ts) : null,
+    tags,
+    actions: actions(it, null, c, { align: "start", text: typedText(it, message), time: false }),
+    c,
+  });
+  const bubble = styleUserBubble(v_flex().id(`user-bubble-${it.id}`).min_w(0).max_w(contentW(c)).gap(6), t)
+    .when(long, (e) => e.w_full())
+    .children(content)
+    .children([groupContextChip(it, c), images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean));
+  return hoverable(v_flex().w_full().gap(4), it, c)
+    .child(head)
+    .child(h_flex().w_full().items_start().child(bubble));
 }
 
 // The Group Chat context a member was sent, folded into one collapsed chip: the
@@ -367,21 +442,27 @@ function report(it, from, text, c) {
 // `slot`: the actions and footer in a row under the answer bubble (it ends its
 // turn: the row sits inside the turn gap); else, on hover, over its bottom edge.
 // `speaker`: a lightweight Primary Agent header, once the Chat has delegations.
-function assistant(it, c, footer, slot, speaker = false) {
+function assistant(it, c, footer, slot, speaker = false, head = true) {
   const t = c.t;
   const over = !slot && !it.streaming && c.hover === it.id;
   const hasError = it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error");
   const hasBody = Boolean(it.autonomous || it.text || it.stopReason === "aborted" || it.stopReason === "length" || hasError);
   const wide = Array.isArray(it.blocks) && it.blocks.some((b) => b.type === "code" || b.type === "mermaid");
-  const maxW = agentBubbleMaxW(c.colW, wide);
+  const maxW = agentBubbleMaxW(c.colW);
   const bubbleCtx = { ...c, colW: Math.max(200, maxW - 28) };
   const pTint = providerTint(c.provider, t) ?? t.accent;
-  const speakerHead = speaker
-    ? h_flex().id(`speaker-${it.id}`).h(24).gap(7).items_center().text_size(11.5).text_color(t.dim)
-      .child(providerAvatar(`speaker-avatar-${it.id}`, c.provider, pTint, 20))
-      .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child("Primary Agent"))
-      .child(div().flex_none().text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now)))
-    : null;
+  // Every voice sits on the same left rail and names itself; once Delegation
+  // Runs exist the Primary Agent adds a quiet role chip so the interleaving of
+  // several speakers stays unambiguous.
+  const identity = head ? identityHead({
+    id: `speaker-${it.id}`,
+    avatar: providerAvatar(`speaker-avatar-${it.id}`, c.provider, pTint, AVATAR),
+    name: c.providerLabel ?? PROVIDER_NAMES[c.provider] ?? "Primary Agent",
+    meta: relTime(it.ts, c.now) || null,
+    metaTip: it.ts ? absTime(it.ts) : null,
+    tags: speaker ? [chip("Primary", t.muted, t)] : [],
+    c,
+  }) : null;
   const errorInner = hasError ? h_flex().gap(7).items_start().text_size(13).line_height("20px").text_color(t.ansi1)
     .child(div().pt(3).child(icon("alert", 13)))
     .child(div().min_w(0).child(it.error ?? "The model returned an error")) : null;
@@ -402,22 +483,22 @@ function assistant(it, c, footer, slot, speaker = false) {
     )
     : null;
   const overlayBg = t.popover ?? t.surface ?? t.background;
-  return hoverable(v_flex().relative().gap(SPACE.slotGap), it, c)
-    .when(Boolean(speakerHead), (e) => e.child(speakerHead))
+  return hoverable(v_flex().relative().w_full().gap(SPACE.slotGap), it, c)
+    .when(Boolean(identity), (e) => e.child(identity))
     .when(Boolean(bubble), (e) => e.child(bubble))
-    .when(slot && !it.streaming, (e) => e.child(div().pl(4).child(actions(it, footer, c, { quote: true }))))
+    .when(slot && !it.streaming, (e) => e.child(div().pl(4).child(actions(it, footer, c, { quote: true, time: false }))))
     .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).px(4).rounded(8).bg(overlayBg)
-      .border_1().border_color(alpha(t.foreground, 0.12)).child(actions(it, null, c, { quote: true }))));
+      .border_1().border_color(alpha(t.foreground, 0.12)).child(actions(it, null, c, { quote: true, time: false }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
 // collapsed, the text in dim italic when opened.
-export function thinking(it, c) {
+export function thinking(it, c, head = false) {
   const t = c.t;
   const open = c.expanded.has(it.id);
   const secs = it.streaming ? secsSince(it.ts, c) : null;
   const label = it.streaming ? "Thinking…" : it.durationMs != null ? `Thought for ${duration(Math.max(1000, it.durationMs)).replace(/\.\d+s$/, "s")}` : "Thought";
-  return v_flex().flex_none()
+  const block = v_flex().flex_none()
     .child(h_flex().id(`think-${it.id}`).h(28).gap(6).items_center().rounded(6).px(4).cursor_pointer().text_size(12.5).text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.muted)).on_click((_e, cx) => c.toggle(it.id, cx))
       .child(icon(open ? "chevron-down" : "chevron-right", 12))
@@ -427,6 +508,8 @@ export function thinking(it, c) {
       .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`))))
     .when(open && Boolean(it.text?.trim()), (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).text_size(13).line_height("20px")
       .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text, c.openLink))));
+  // A turn that opens on reasoning still names its speaker once.
+  return head ? v_flex().w_full().gap(4).child(agentHead(`think-${it.id}`, it.ts, c)).child(block) : block;
 }
 
 const TOOL_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", generic: "wrench" };
@@ -516,7 +599,7 @@ export const toolIcon = (d) => TOOL_ICON[d?.type] ?? "wrench";
 
 // A tool, as a compact 24 px semantic row: no frame, no trophy when done. A
 // click still opens its body in a light tinted well; running keeps a short tail.
-export function tool(it, c) {
+export function tool(it, c, head = false) {
   const t = c.t;
   const d = it.detail ?? { type: "generic", tool: it.name };
   if (d.type === "agent") return agentCard(it, d, c);
@@ -527,7 +610,7 @@ export function tool(it, c) {
   const target = fileTarget(d);
   const added = target?.added ?? d.added ?? null, removed = target?.removed ?? d.removed ?? null;
   const title = breathe(div().flex_1().min_w(0).child(toolTitle(it, d, c)), running);
-  const head = h_flex().id(`tool-${it.id}`).h(24).px(2).gap(6).items_center().rounded(6).cursor_pointer()
+  const toolHead = h_flex().id(`tool-${it.id}`).h(24).px(2).gap(6).items_center().rounded(6).cursor_pointer()
     .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(it.id, cx))
     .child(icon(TOOL_ICON[d.type] ?? "wrench", 12).text_color(failed ? t.ansi1 : declined ? t.blocked : t.dim))
     .child(title)
@@ -544,11 +627,13 @@ export function tool(it, c) {
     body = div().pl(20).pt(2).pr(2).child(div().rounded(8).bg(t.surface).border_1().border_color(alpha(t.border, 0.5)).px(10).py(6)
       .child(outputBox(`${it.id}-tail`, lines, c, { color: t.dim })));
   }
-  return v_flex().flex_none().rounded(6)
+  const card = v_flex().flex_none().rounded(6)
     .when(failed || declined, (e) => e.bg(alpha(failed ? t.ansi1 : t.blocked, 0.06)))
-    .child(head).children(body ? [body] : [])
+    .child(toolHead).children(body ? [body] : [])
     .when(declined, (e) => e.child(div().pl(20).py(2).text_size(11).text_color(t.blocked).child("Declined: not run")))
     .children(it.images?.length ? [div().pl(20).pb(6).child(images(it.images, it.imageSizes, it.id, c))] : []);
+  // A turn that starts with one tool (a lone command) names its speaker above it.
+  return head ? v_flex().w_full().gap(4).child(agentHead(it.id, it.ts, c)).child(card) : card;
 }
 
 // A bash command in full, wrapped: "$ <command>" (a tool card's body, a permission card's command).
@@ -637,8 +722,8 @@ function groupPageControls(r, page, c) {
 // A work group: a semantic phase tile and a summary row; open, its cards hang
 // off a hairline rail, only a few px apart. The running group shows its live
 // card; a finished one is closed unless it failed.
-function group(r, c) {
-  if (r.agentPhase) return agentPhase(r, c);
+function group(r, c, threadHead = false) {
+  if (r.agentPhase) return agentPhase(r, c, threadHead);
   const t = c.t;
   const s = groupSummary(r.items);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
@@ -688,15 +773,18 @@ function group(r, c) {
       .transition("height", { duration: 160, easing: "ease-out" }).transition("opacity", { duration: 160, easing: "ease-out" }).child(body);
   }
   const pageBar = pageControls ? railBody(div().py(2).child(pageControls), c) : null;
-  return v_flex()
+  const cluster = v_flex()
     .child(head)
     .children([pageBar, body].filter(Boolean));
+  // A turn whose first output is a work group opens with the speaker's identity
+  // line instead of starting mid-air; following rows only indent to it.
+  return threadHead ? v_flex().w_full().gap(4).child(agentHead(r.id, r.items[0]?.ts, c)).child(cluster) : cluster;
 }
 
 // Active and failed agent cards stay outside a folded work group. The phase
 // stays visible behind a bot tile; a long set of parallel agents scrolls in
 // place, its edges fading under the live window.
-function agentPhase(r, c) {
+function agentPhase(r, c, threadHead = false) {
   const t = c.t;
   const active = r.items.filter((it) => it.status === "running" || it.status === "pending").length;
   const failed = r.items.some((it) => it.status === "error" || it.status === "declined");
@@ -721,7 +809,8 @@ function agentPhase(r, c) {
     content,
   });
   const body = railBody(div().pt(2).child(scroller), c);
-  return v_flex().child(head).child(body);
+  const cluster = v_flex().child(head).child(body);
+  return threadHead ? v_flex().w_full().gap(4).child(agentHead(r.id, r.items[0]?.ts, c)).child(cluster) : cluster;
 }
 
 // A blocked Delegated Session's approval buttons: Allow / Deny as the host
@@ -792,15 +881,16 @@ function replyBody(run) {
 
 const replyLabel = (run) => run.label || PROVIDER_NAMES[run.provider] || run.provider || "Agent";
 
-// A Delegation Run's prompt: the user's own turn, right-aligned in an
-// accent-tinted bubble with its leading @member pill (inline for short prompts),
-// the full instruction, Quote Chips, attached images, and `from Peek` when external.
+// A Delegation Run's prompt: the person's own turn on the left rail, under the
+// same identity line as every Chat message (their avatar, name and when), with
+// the addressed `@member` named beside it, the full instruction, Quote Chips,
+// attached images and `from Peek` when the turn started in the dialog.
 export function delegationPrompt(r, c) {
   const run = r.run;
   const t = c.t;
   const { instruction, quotes } = promptParts(run);
   const tint = providerTint(run.provider, t) ?? t.accent;
-  const memberPill = h_flex().flex_none().gap(5).items_center().rounded(6).px(7).py(2)
+  const memberPill = h_flex().id(`delegation-member-${run.id}`).flex_none().gap(5).items_center().rounded(6).px(7).py(2)
     .bg(alpha(t.background ?? t.surface, 0.75)).border_1().border_color(alpha(tint, 0.34))
     .text_color(tint).text_size(11.5).font_semibold()
     .child(providerIcon(run.provider, 12)).child(`@${replyLabel(run)}`);
@@ -812,34 +902,46 @@ export function delegationPrompt(r, c) {
     lineH: "18px",
   }, c);
   const trimmed = instruction.trim();
-  const inline = Boolean(trimmed) && !instruction.includes("\n") && instruction.length <= 80 && !run.external && !quoteRow;
   const promptBody = () => div().text_size(14).line_height(`${SPACE.lineH}px`)
     .child(prose(`md-prompt-${run.id}`, instruction || " ", c.openLink));
+  // The dispatching prompt's own actions fade in on the identity line, right
+  // beside the time — not under the bubble and not at the pane's far edge.
   const hovered = c.hover === `prompt-${run.id}`;
   const acts = h_flex().gap(2).items_center().opacity(hovered ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
-    .child(div().text_size(11).text_color(t.dim).tooltip(absTime(run.ts)).child(relTime(run.ts, c.now)))
     .child(copyButton(`prompt:${run.id}`, instruction, c, { size: 12.5 }))
     .when(typeof c.editResendRun === "function", (e) => e.child(h_flex().id(`delegation-edit-${run.id}`).h(22).w(24)
       .items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Edit and resend")
       .on_click((_e, cx) => c.editResendRun(run, cx)).child(icon("pencil", 12.5))));
-  const bubble = styleUserBubble(v_flex().id(`delegation-prompt-${run.id}`).min_w(0).max_w(userBubbleMaxW(c.colW)).gap(6), t);
-  if (inline) {
-    bubble.child(h_flex().gap(8).items_center().child(memberPill).child(promptBody().min_w(0)));
-  } else {
-    const badge = h_flex().gap(6).flex_wrap().items_center()
-      .child(memberPill)
-      .when(Boolean(run.external), (e) => e.child(tag("from Peek", t.dim, t)));
-    bubble.child(badge)
-      .when(Boolean(trimmed), (e) => e.child(promptBody()));
-  }
-  return h_flex().id(`delegation-prompt-row-${run.id}`).gap(6).items_end().justify_end()
+  const tags = [
+    h_flex().gap(3).items_center().child(div().flex_none().text_size(11).text_color(t.dim).child("→")).child(memberPill),
+    run.external ? tag("from Peek", t.dim, t) : null,
+    run.images?.length ? null : run.imageCount ? tag(plural(run.imageCount, "image"), t.dim, t) : null,
+  ].filter(Boolean);
+  const name = c.userName ?? "You";
+  // A short prompt keeps the bubble as wide as its words; a multi-line prompt,
+  // Quote Chips or images fill the content column (a long instructions is never
+  // clipped into a narrow box).
+  const long = instruction.includes("\n") || instruction.length > 90 || Boolean(quoteRow) || Boolean(run.images?.length);
+  const head = identityHead({
+    id: `delegation-prompt-head-${run.id}`,
+    avatar: userAvatar(`delegation-prompt-avatar-${run.id}`, name, t),
+    name,
+    meta: relTime(run.ts, c.now) || null,
+    metaTip: run.ts ? absTime(run.ts) : null,
+    tags,
+    actions: acts,
+    c,
+  });
+  const bubble = styleUserBubble(v_flex().id(`delegation-prompt-${run.id}`).min_w(0).max_w(contentW(c)).gap(6), t)
+    .when(long, (e) => e.w_full())
+    .when(Boolean(quoteRow), (e) => e.child(quoteRow))
+    .when(Boolean(trimmed), (e) => e.child(promptBody()))
+    .children([images(run.images, null, run.id, c)].filter(Boolean));
+  return v_flex().id(`delegation-prompt-row-${run.id}`).w_full().gap(4)
     .on_hover((h, cx) => c.setHover?.(`prompt-${run.id}`, h, cx))
-    .child(div().flex_none().pb(2).child(acts))
-    .child(bubble
-      .when(Boolean(quoteRow), (e) => e.child(quoteRow))
-      .children([images(run.images, null, run.id, c),
-        run.images?.length ? null : run.imageCount ? tag(plural(run.imageCount, "image"), t.dim, t) : null].filter(Boolean)));
+    .child(head)
+    .when(Boolean(trimmed) || Boolean(quoteRow) || Boolean(run.images?.length), (e) => e.child(h_flex().w_full().items_start().child(bubble)));
 }
 
 // The lifecycle controls of a Delegated Session, on its newest turn only:
@@ -909,17 +1011,20 @@ export function delegationReply(r, c) {
   // (spec #34 story 17).
   const jumpable = Boolean(session) && (session.promoted || (!run.sessionClosed && session.status !== "closed"));
   const controls = sessionLifecycle(run, session, c, Boolean(r.latest));
-  const speakerBtn = h_flex().id(`delegation-${run.id}`).flex_none().h(26).pl(2).pr(7).gap(6).items_center().rounded(8)
+  const speakerBtn = h_flex().id(`delegation-${run.id}`).flex_none().h(AVATAR).pl(2).pr(6).gap(6).items_center().rounded(8)
     .when(jumpable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => c.peekDelegation?.(run.sessionId, cx)))
-    .child(providerAvatar(`delegation-avatar-${run.id}`, run.provider, tint, 20))
+    .child(providerAvatar(`delegation-avatar-${run.id}`, run.provider, tint, AVATAR))
     .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(replyLabel(run)));
-  const head = h_flex().id(`delegation-head-${run.id}`).w_full().min_h(26).gap(6).items_center()
+  // Session controls sit right beside the turn's own metadata — a wide pane must
+  // not exile Stop / Peek / Close to its far right edge. The trailing spacer only
+  // keeps the row full width, never to push the controls away.
+  const head = h_flex().id(`delegation-head-${run.id}`).w_full().min_h(AVATAR).gap(8).items_center()
     .child(speakerBtn)
     .child(div().flex_none().text_size(11).text_color(t.dim).tooltip(absTime(run.ts)).child(relTime(run.ts, c.now)))
     .when(Boolean(pill), (e) => e.child(pill))
-    .child(div().flex_1())
-    .when(Boolean(controls), (e) => e.child(controls));
+    .when(Boolean(controls), (e) => e.child(controls))
+    .child(div().flex_1().min_w(0));
   // One line while the turn works: what it is doing now, and for how long.
   const pulse = progressText(run.progress);
   const elapsed = Number.isFinite(run.ts) ? duration(Math.max(0, c.now - run.ts)) : "";
@@ -1154,17 +1259,18 @@ function liveRow(k, c) {
 
 // A subagent's plan (item kind "plan"), replaced in place as it changes: a
 // Tasks bar with a capsule progress, then the steps in their own scroll well.
-function plan(it, c) {
+function plan(it, c, head = false) {
   const t = c.t;
   const { done, total } = planProgress(it);
   const complete = total > 0 && done === total;
-  return v_flex().rounded(10).border_1().border_color(alpha(t.border, 0.6)).bg(t.surface).overflow_hidden()
+  const card = v_flex().rounded(10).border_1().border_color(alpha(t.border, 0.6)).bg(t.surface).overflow_hidden()
     .child(h_flex().px(12).py(9).gap(8).items_center()
       .child(icon("list-checks", 13).text_color(t.accent))
       .child(div().flex_1().text_size(12.5).font_medium().text_color(t.foreground).child("Tasks"))
       .child(h_flex().flex_none().h(20).px(8).items_center().rounded_full()
         .bg(alpha(complete ? t.ansi2 : t.accent, 0.12)).text_size(11).text_color(complete ? t.ansi2 : t.muted).child(`${done}/${total}`)))
     .child(div().border_t_1().border_color(alpha(t.border, 0.6)).max_h(320).overflow_y_scroll().px(12).py(8).child(planSteps(it, t)));
+  return head ? v_flex().w_full().gap(4).child(agentHead(it.id, it.ts, c)).child(card) : card;
 }
 
 // A plan's progress (a subagent's card, or the strip's state.plan): how many

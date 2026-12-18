@@ -300,6 +300,32 @@ export function buildRows(items, state, runs = []) {
   flushAgentPhase();
   endRun(!working);
   if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
+  return markThreadHeads(rows);
+}
+
+// A turn's output is headed once: the first Primary Agent row after the person's
+// turn, a Delegation Run / Member Turn pair or a system notice draws the avatar
+// and identity line, and every row after it in the same turn only indents to
+// that content column (cards.js reads `threadHead`). A second avatar per tool
+// group would read as a second speaker.
+const TURN_BOUNDARY = new Set(["delegation-prompt", "delegation-reply"]);
+
+function markThreadHeads(rows) {
+  let open = false;
+  for (const row of rows) {
+    const kind = row.kind === "item" ? row.item.kind : row.kind;
+    if (kind === "user" || kind === "notice" || TURN_BOUNDARY.has(kind)) {
+      open = false;
+      continue;
+    }
+    if (row.kind === "activity") continue;
+    if (row.kind === "footer") {
+      row.threadHead = false;
+      continue;
+    }
+    row.threadHead = !open;
+    open = true;
+  }
   return rows;
 }
 

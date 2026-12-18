@@ -64,7 +64,7 @@ import { TermBar } from "./termbar.js";
 import { ContextPublisher, GroupCatalog, MemberContextPublisher } from "./context-publish.js";
 import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, baseName, hexId, homeRel, icon, message, monoFont, plural, relTime, spansText, skillsOf, uiScale, spinner, tildePath, typedText, unwrapHc } from "./util.js";
 
-const COL_MAX = 800;
+const COL_MAX = 960;
 const COL_WIDTH_KEY = "herdr-chat.column-width";
 const COL_WIDTH_MIN = 320;
 const COL_WIDTH_HANDLE = 8;
@@ -189,6 +189,9 @@ function projectFindRows(rows, children, match) {
     projected = projectItemRows(container.item, children, openAgents);
   }
   if (!projected) return rows;
+  // Keep the rail aligned while the hit is shown in place: the container's
+  // identity head moves onto its first card, the rest indent beneath it.
+  projected.forEach((row, i) => { row.threadHead = i === 0 ? Boolean(container.threadHead) : false; });
   return [...rows.slice(0, at), ...projected, ...rows.slice(at + 1)];
 }
 
@@ -2614,6 +2617,21 @@ export default class HerdrChat extends View {
     return this.store.state.providerName ?? PROVIDER_NAMES[this.providerId()] ?? "the agent";
   }
 
+  // Who the left rail names on a message: the person at the keyboard (their home
+  // folder's name, short and never a token) and the Primary Agent's provider.
+  userName() {
+    try {
+      const base = String(home?.() ?? "").split(/[\\/]/).filter(Boolean).pop();
+      return base || "You";
+    } catch {
+      return "You";
+    }
+  }
+
+  providerLabel() {
+    return PROVIDER_NAMES[this.providerId()] ?? this.providerName();
+  }
+
   // /resume: this folder's sessions, or every folder's (Tab, as in Pi's own picker),
   // every one, newest first. The host searches them (name, first message, folder) as
   // the filter changes, and is asked again while it's still reading them (`loading`).
@@ -4320,7 +4338,7 @@ export default class HerdrChat extends View {
   ctx(t) {
     return {
       t, mono: monoFont(), expanded: this.expanded, full: this.full, cwd: this.cwd, colW: this.colW(), now: Date.now(),
-      provider: this.providerId(),
+      provider: this.providerId(), providerLabel: this.providerLabel(), userName: this.userName(),
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
       codeView: (key) => this.codeViews.get(key)?.entity ?? null,
       toggle: (id, cx) => this.toggle(id, cx), more: (id, cx) => this.more(id, cx),

@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 const lines = source.split("\n");
+const columnMaxSource = /^const COL_MAX = (\d+);$/m.exec(source);
+assert.ok(columnMaxSource, "the Chat's default reading column is a single constant");
+const DEFAULT_COL_MAX = Number(columnMaxSource[1]);
 
 const constants = lines.filter((line) => line.startsWith("const COL_WIDTH_")).join("\n");
 const marker = lines.indexOf("  // quartz-chat-width-ui");
@@ -57,7 +60,7 @@ function createHarness({ initialWidth, initialZoom = 1, initialShared = {} } = {
   const alpha = (color, opacity) => ({ color, opacity });
   const div = () => new FakeElement();
 
-  const constantSource = `const COL_MAX = 800;\n${constants}`;
+  const constantSource = `const COL_MAX = ${DEFAULT_COL_MAX};\n${constants}`;
   const columnSource = `column(el) { ${columnReturn.trim()} }`;
   const colWSource = `colW() { ${colWReturn.trim()} }`;
   const Harness = new Function("shared", "setShared", "uiScale", "alpha", "div", `
@@ -92,32 +95,33 @@ function createHarness({ initialWidth, initialZoom = 1, initialShared = {} } = {
 }
 
 test("both width handles adjust the same centered transcript/composer width and persist it", () => {
+  assert.equal(DEFAULT_COL_MAX, 960, "the reading column is wide enough for a real prompt and a diff");
   const chat = createHarness({ initialWidth: 1200 });
   const [left, right] = chat.handles();
-  assert.equal(chat.view.columnMax(), 800);
-  assert.equal(chat.view.colW(), 752);
-  assert.equal(chat.view.column(new FakeElement()).children[0].maxWidth, 800);
-  assert.deepEqual([left.position.left, left.width], [216, 8]);
-  assert.deepEqual([1200 - right.position.right - right.width, right.width], [976, 8]);
+  assert.equal(chat.view.columnMax(), 960);
+  assert.equal(chat.view.colW(), 912);
+  assert.equal(chat.view.column(new FakeElement()).children[0].maxWidth, 960);
+  assert.deepEqual([left.position.left, left.width], [136, 8]);
+  assert.deepEqual([1200 - right.position.right - right.width, right.width], [1056, 8]);
 
   const target = left.children[0];
   target.mouseDown({ button: "left", position: { x: 220 } }, chat.cx);
   chat.root.windowMove({ position: { x: 210 }, pressed_button: "left" }, chat.cx);
-  assert.equal(chat.view.columnMax(), 820, "moving the left edge outward widens symmetrically by twice its delta");
-  assert.equal(chat.view.column(new FakeElement()).children[0].maxWidth, 820);
+  assert.equal(chat.view.columnMax(), 980, "moving the left edge outward widens symmetrically by twice its delta");
+  assert.equal(chat.view.column(new FakeElement()).children[0].maxWidth, 980);
   assert.deepEqual(chat.writes, [], "the preference is written when the drag ends");
   chat.root.windowUp({ button: "left" }, chat.cx);
-  assert.deepEqual(chat.writes, [["herdr-chat.column-width", 820]]);
+  assert.deepEqual(chat.writes, [["herdr-chat.column-width", 980]]);
 
   const reopened = createHarness({ initialWidth: 1600, initialShared: Object.fromEntries(chat.values) });
-  assert.equal(reopened.view.columnMax(), 820, "another chat restores the app-wide preference");
+  assert.equal(reopened.view.columnMax(), 980, "another chat restores the app-wide preference");
   const [, rightAgain] = reopened.handles();
   rightAgain.children[0].mouseDown({ button: "left", position: { x: 1190 } }, reopened.cx);
   reopened.setZoom(2);
   reopened.root.windowMove({ position: { x: 1200 }, pressed_button: "left" }, reopened.cx);
-  assert.equal(reopened.view.columnMax(), 830, "the right edge uses zoom-normalized symmetric movement");
+  assert.equal(reopened.view.columnMax(), 990, "the right edge uses zoom-normalized symmetric movement");
   reopened.root.windowUp({ button: "left" }, reopened.cx);
-  assert.equal(reopened.values.get("herdr-chat.column-width"), 830);
+  assert.equal(reopened.values.get("herdr-chat.column-width"), 990);
 });
 
 test("gutter targets stay in existing padding and leave the right scrollbar edge clear", () => {

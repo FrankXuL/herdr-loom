@@ -529,7 +529,7 @@ test("a Delegation Run's avatar carries its Provider's tint; amber blocked and r
   assert.equal(avatarBgOf({ ...base, id: "run-c", provider: "claude" }), `${theme.ansi5}/0.14`, "claude as its own");
   assert.equal(avatarBgOf({ ...base, id: "run-p", provider: "pi" }), `${theme.ansi6}/0.14`);
   assert.equal(avatarBgOf({ ...base, id: "run-u", provider: "custom" }), `${theme.accent}/0.14`, "an unknown Provider falls back to the accent");
-  assert.equal(bubbleBorderOf(base), `${theme.foreground}/0.12`, "a normal turn keeps a neutral bubble outline");
+  assert.equal(bubbleBorderOf(base), `${theme.foreground}/0.11`, "a normal turn keeps a neutral bubble outline");
 
   const blockedRun = {
     ...base, id: "run-b",

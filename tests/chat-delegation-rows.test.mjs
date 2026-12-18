@@ -261,10 +261,12 @@ const theme = {
 
 function context(overrides = {}) {
   return {
-    t: theme, mono: "mono", now: 10_000, colW: 720, expanded: new Set(),
+    t: theme, mono: "mono", now: 10_000, colW: 720, expanded: new Set(), line: theme.border,
     modelName: (m) => m, copied: () => false, copy() {}, toggle() {},
     stopDelegation() {}, closeDelegation() {}, quoteDelegation() {}, peekDelegation() {},
-    promoteDelegation() {}, delegationSession: () => null, ...overrides,
+    promoteDelegation() {}, delegationSession: () => null,
+    children: new Map(), groupOpen: () => undefined, groupHovered: () => false, setGroupHover() {},
+    groupAnim: () => null, groupMeasured() {}, groupWell: () => null, ...overrides,
   };
 }
 
@@ -275,31 +277,37 @@ function render(row, ctx) {
 const promptRow = (run, extra = {}) => ({ id: run.id, kind: "delegation-prompt", run, latest: true, ...extra });
 const replyRow = (run, extra = {}) => ({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true, ...extra });
 
-test("a delegation prompt is a right-aligned accent-tinted bubble with inline short prompts and stacked complex prompts", () => {
+test("a delegation prompt sits on the same left rail, its @member named on the identity line", () => {
   const stacked = {
     id: "run-a", ts: 9_000, provider: "codex", label: "codex #2", status: "running", external: true,
     text: "First line of the instruction\nSecond line, never clipped",
   };
   const stackedEl = render(promptRow(stacked), context());
 
+  const head = allNodes(stackedEl).find((node) => node._id === "delegation-prompt-head-run-a");
+  assert.ok(head, "the prompt owns an identity line, like every other voice");
+  assert.ok(allNodes(stackedEl).find((node) => node._id === "delegation-prompt-avatar-run-a"), "with the person's avatar");
+  assert.match(allText(head), /@codex #2/, "the addressed @member is named beside who and when");
+  assert.match(allText(head), /from Peek/, "a run started in Peek says so on the identity line");
+  assert.ok(allNodes(stackedEl).find((node) => node._id === "delegation-member-run-a"), "the member pill is its own compact capsule");
+
   const stackedBubble = allNodes(stackedEl).find((node) => node._id === "delegation-prompt-run-a");
   assert.ok(stackedBubble, "the bubble has its own element id");
-  assert.equal(stackedBubble._props.bg?.[0], `${theme.accent}/0.11`, "user prompt uses an accent-tinted bubble fill instead of invisible raised");
-  assert.equal(stackedBubble._props.border_color?.[0], `${theme.accent}/0.22`, "user prompt keeps a subtle accent border across themes");
-  assert.equal(stackedBubble._props.rounded_br?.[0], 5);
+  assert.equal(stackedBubble._props.bg?.[0], `${theme.accent}/0.08`, "user prompt uses a light accent bubble fill");
+  assert.equal(stackedBubble._props.border_color?.[0], `${theme.accent}/0.18`, "user prompt keeps a subtle accent border across themes");
+  assert.equal(stackedBubble._props.rounded_tl?.[0], 4, "the bubble tail points at the identity head above it");
   assert.match(allText(stackedEl), /provider-icon:codex/);
-  assert.match(allText(stackedEl), /@codex #2/, "the leading badge names the @member");
-  assert.match(allText(stackedEl), /from Peek/, "a run started in Peek says so");
   assert.match(allText(stackedEl), /First line of the instruction/);
   assert.match(allText(stackedEl), /Second line, never clipped/, "the instruction is never truncated");
-  assert.equal(stackedBubble._children.length >= 2, true, "multiline/external prompts stack badge and body");
+  assert.equal(allNodes(stackedEl).some((node) => node._id === "delegation-prompt-row-run-a"), true);
 
   const shortRun = { id: "run-s", ts: 9_000, provider: "codex", label: "codex #2", status: "running", text: "进度怎么样" };
   const shortEl = render(promptRow(shortRun), context());
   const shortBubble = allNodes(shortEl).find((node) => node._id === "delegation-prompt-run-s");
-  assert.equal(shortBubble._children.length, 1, "short single-line @member prompt places pill and instruction inline in one row");
-  assert.equal(shortBubble._children[0]._props.gap?.[0], 8);
-  assert.match(allText(shortBubble._children[0]), /@codex #2.*进度怎么样/);
+  assert.equal(shortBubble._children.length, 1, "a short prompt's bubble holds just the words");
+  assert.match(allText(shortBubble), /进度怎么样/);
+  assert.match(allText(allNodes(shortEl).find((node) => node._id === "delegation-prompt-head-run-s")), /@codex #2/,
+    "the member pill stays on the identity line, never squeezed into the bubble");
 });
 
 test("a delegation prompt carries its Quote Chips and attached images", () => {
@@ -342,7 +350,7 @@ test("a delegation reply renders inside a left-aligned rounded bubble with seman
   assert.equal(avatarBgOf(normal), `${theme.ansi4}/0.14`, "a normal avatar wears its Provider's tint");
   assert.equal(avatarBorderOf(normal), `${theme.ansi4}/0.28`);
   assert.equal(avatarBgOf(claude), `${theme.ansi5}/0.14`, "each Provider reads as itself");
-  assert.equal(bubbleBorderOf(normal), `${theme.foreground}/0.12`, "normal reply bubble uses a subtle neutral border");
+  assert.equal(bubbleBorderOf(normal), `${theme.foreground}/0.11`, "normal reply bubble uses a subtle neutral border");
   assert.equal(avatarBgOf(blocked), `${theme.blocked}/0.14`, "a blocked avatar turns amber");
   assert.equal(bubbleBorderOf(blocked), `${theme.blocked}/0.36`, "a blocked reply bubble wears an amber border");
   assert.equal(avatarBgOf(failed), `${theme.ansi1}/0.14`, "a failed avatar turns red");
@@ -359,7 +367,7 @@ test("a delegation reply renders inside a left-aligned rounded bubble with seman
 
   const element = render(replyRow(normal), context());
   const bubble = allNodes(element).find((node) => node._id === "delegation-bubble-run-n");
-  assert.equal(bubble?._props.rounded_tl?.[0], 5);
+  assert.equal(bubble?._props.rounded_tl?.[0], 4, "the reply tail points at its own avatar above");
   assert.match(allText(element), /provider-icon:codex/);
   assert.match(allText(element), /codex #1/);
   assert.match(allText(element), /Working/);
@@ -492,29 +500,35 @@ test("a permission stays inline with full details, while a complex question poin
   assert.equal(allNodes(question).some((node) => typeof node._id === "string" && node._id.startsWith("delegation-choice-")), false);
 });
 
-test("user and Primary Agent messages both render as rounded bubbles, with a speaker header only once delegations exist", () => {
+test("user and Primary Agent messages share one left rail, and only a multi-agent Chat names the Primary role", () => {
   const userEl = cardsModule.item({ id: "u1", kind: "user", ts: 400, text: "hello" }, { ...context(), provider: "codex" });
   const userBubble = allNodes(userEl).find((node) => node._id === "user-bubble-u1");
   assert.ok(userBubble, "ordinary user message renders inside an identifiable rounded bubble");
-  assert.equal(userBubble._props.bg?.[0], `${theme.accent}/0.11`);
-  assert.equal(userBubble._props.border_color?.[0], `${theme.accent}/0.22`);
-  assert.equal(userBubble._props.rounded_br?.[0], 5);
+  assert.equal(userBubble._props.bg?.[0], `${theme.accent}/0.08`);
+  assert.equal(userBubble._props.border_color?.[0], `${theme.accent}/0.18`);
+  assert.equal(userBubble._props.rounded_tl?.[0], 4, "the tail points up at the identity head");
+  const userHead = allNodes(userEl).find((node) => node._id === "user-head-u1");
+  assert.ok(userHead, "the person's own turn carries the same identity line as an agent's");
+  assert.ok(allNodes(userEl).find((node) => node._id === "user-avatar-u1"), "a 28 px avatar opens the rail");
+  assert.match(allText(userHead), /You/, "who is speaking, beside when");
 
   const item = { id: "a1", kind: "assistant", ts: 500, text: "answer" };
-  const element = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, true);
+  const element = cardsModule.item(item, { ...context(), provider: "codex", providerLabel: "Codex" }, null, true, true);
   const text = allText(element);
   assert.match(text, /provider-icon:codex/);
-  assert.match(text, /Primary Agent/);
+  assert.match(text, /Codex/, "the Primary Agent names its Provider");
+  assert.match(text, /Primary/, "once Delegation Runs exist, its role is named too");
   const multiBubble = allNodes(element).find((node) => node._id === "assistant-bubble-a1");
   assert.ok(multiBubble, "multi-agent Primary Agent reply renders in a rounded bubble");
-  assert.equal(multiBubble._props.border_color?.[0], `${theme.foreground}/0.12`);
-  assert.equal(multiBubble._props.rounded_tl?.[0], 5);
+  assert.equal(multiBubble._props.border_color?.[0], `${theme.foreground}/0.11`);
+  assert.equal(multiBubble._props.rounded_tl?.[0], 4);
 
-  const bare = cardsModule.item(item, { ...context(), provider: "codex" }, null, true, false);
-  assert.doesNotMatch(allText(bare), /Primary Agent/, "a pure Primary Chat stays headerless");
+  const bare = cardsModule.item(item, { ...context(), provider: "codex", providerLabel: "Codex" }, null, true, false);
+  assert.ok(allNodes(bare).find((node) => node._id === "speaker-a1"), "a pure Primary Chat still names its Provider");
+  assert.doesNotMatch(allText(bare), /Primary/, "but needs no role chip when it is the only voice");
   const bareBubble = allNodes(bare).find((node) => node._id === "assistant-bubble-a1");
   assert.ok(bareBubble, "a pure Primary Chat answer also renders in a left-aligned rounded bubble");
-  assert.equal(bareBubble._props.bg?.[0], `${theme.foreground}/0.04`);
+  assert.equal(bareBubble._props.bg?.[0], `${theme.foreground}/0.035`);
 });
 
 test("a closed Delegated Session's speaker header is not a door back into it", () => {
@@ -556,4 +570,104 @@ test("a Group Chat reply has no Quote back control; a Primary Chat reply does", 
 
   const primary = render(replyRow(run), context());
   assert.equal(allNodes(primary).some((node) => node._id === "delegation-quote-run-gq"), true);
+});
+
+// ---- one turn, one head: tool rows share the speaker's identity line ----------
+
+test("a turn's work group, prose and footer hang under its first row instead of a second avatar", () => {
+  const rows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2), tool("t2", 3),
+    { id: "a1", kind: "assistant", ts: 4, text: "answer", durationMs: 800, usage: { output: 2 } },
+  ], state());
+  assert.deepEqual(rows.map((row) => [row.id, row.threadHead ?? null]), [
+    ["u1", null], ["g-t1", true], ["a1", false],
+  ], "only the first Primary Agent row of the turn is the head");
+
+  const next = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2),
+    { id: "a1", kind: "assistant", ts: 3, text: "first" },
+    { id: "u2", kind: "user", ts: 4, text: "again" },
+    tool("t3", 5),
+    { id: "a2", kind: "assistant", ts: 6, text: "second" },
+  ], state());
+  assert.deepEqual(next.map((row) => [row.id, row.threadHead ?? null]), [
+    ["u1", null], ["t1", true], ["a1", false], ["u2", null], ["t3", true], ["a2", false],
+  ], "each new person's turn opens a fresh head");
+});
+
+test("a Delegation Run pair ends the Primary Agent's run of rows: what follows is a new turn", () => {
+  const rows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2),
+    { id: "a1", kind: "assistant", ts: 3, text: "before" },
+    { id: "a2", kind: "assistant", ts: 5, text: "after" },
+  ], state(), [
+    { id: "r1", ts: 4, sessionId: "s-1", provider: "codex", label: "codex #1", text: "check", status: "running" },
+  ]);
+  assert.deepEqual(rows.map((row) => [row.id, row.threadHead ?? null]), [
+    ["u1", null], ["t1", true], ["a1", false],
+    ["r1", null], ["reply-r1", null],
+    ["a2", true],
+  ], "a Primary Agent reply after a Delegation Run names itself again");
+});
+
+test("a tool row after the head indents to the same content column", () => {
+  const bash = { id: "t1", kind: "tool", ts: 2, title: "ls", status: "completed", detail: { type: "bash", command: "ls" } };
+  const lead = render({ id: "t1", kind: "item", item: bash, threadHead: true }, context());
+  const rest = render({ id: "t1", kind: "item", item: bash, threadHead: false }, context());
+  assert.equal(lead._children[0]._props.pl, undefined, "the head starts on the rail's own left edge");
+  assert.equal(rest._children[0]._props.pl?.[0], 38, "the rest of the turn indents past the 28 px avatar and its 10 px gap");
+});
+
+test("short messages shrink-wrap while long prompts, code and diffs take the content column", () => {
+  const short = cardsModule.item({ id: "u2", kind: "user", ts: 1, text: "hi" }, context({ colW: 900 }));
+  const shortBubble = allNodes(short).find((node) => node._id === "user-bubble-u2");
+  assert.equal(shortBubble._props.max_w?.[0], 862, "the bubble may use the whole rail's content column");
+  assert.equal(shortBubble._props.w_full, undefined, "but a short message stays as wide as its words");
+
+  const long = cardsModule.item({ id: "u3", kind: "user", ts: 1, text: "x".repeat(400) }, context({ colW: 900 }));
+  const longBubble = allNodes(long).find((node) => node._id === "user-bubble-u3");
+  assert.equal(longBubble._props.max_w?.[0], 862);
+  assert.ok(longBubble._props.w_full, "a long prompt uses the full content column, never a narrow right-hand box");
+
+  const reply = { id: "run-w", provider: "codex", label: "codex #1", status: "completed", result: "Done" };
+  const el = render(replyRow(reply), context({ colW: 900 }));
+  const bubble = allNodes(el).find((node) => node._id === "delegation-bubble-run-w");
+  assert.equal(bubble._props.max_w?.[0], 862, "an agent's prose shares the same 960 px-era column");
+});
+
+test("lifecycle controls sit beside the turn's metadata, never exiled to the pane's far edge", () => {
+  const run = { id: "run-x", sessionId: "s-1", provider: "codex", label: "codex #1", status: "running", streamText: "Working" };
+  const session = { status: "open", promoted: false, terminal: "t-1", resumable: true };
+  const el = render(replyRow(run), context({ colW: 1400, delegationSession: () => session }));
+  const head = allNodes(el).find((node) => node._id === "delegation-head-run-x");
+  const kids = head?._children ?? [];
+  const holds = (kid, id) => allNodes(kid).some((node) => node._id === id);
+  const controlsAt = kids.findIndex((kid) => holds(kid, "delegation-stop-run-x"));
+  const spacer = kids.findIndex((kid) => Boolean(kid?._props?.flex_1));
+  assert.ok(controlsAt > 0, "Stop / Peek follow the speaker pill and the time");
+  assert.ok(controlsAt < spacer, "no flex spacer pushes the controls away");
+  assert.equal(spacer, kids.length - 1, "the trailing spacer only closes the row");
+  const ids = allNodes(kids[controlsAt]).map((node) => node._id).filter((id) => typeof id === "string");
+  assert.deepEqual(ids, ["delegation-stop-run-x", "delegation-peek-run-x", "delegation-tab-run-x", "delegation-close-run-x"],
+    "the whole lifecycle stays one compact cluster beside the metadata");
+});
+
+test("a turn that opens with a work group draws one identity line, and the prose after it only indents", () => {
+  const rows = buildRows([
+    { id: "u1", kind: "user", ts: 1, text: "go" },
+    tool("t1", 2), tool("t2", 3),
+    { id: "a1", kind: "assistant", ts: 4, text: "done" },
+  ], state());
+  const lead = render(rows.find((row) => row.id === "g-t1"), context({ provider: "codex", providerLabel: "Codex" }));
+  assert.ok(allNodes(lead).find((node) => node._id === "thread-head-g-t1"), "the work group opens with the speaker's head");
+  assert.ok(allNodes(lead).find((node) => node._id === "thread-avatar-g-t1"), "avatar above the tool summary");
+  assert.match(allText(lead), /Codex/);
+
+  const rest = render(rows.find((row) => row.id === "a1"), context({ provider: "codex", providerLabel: "Codex" }));
+  assert.equal(allNodes(rest).some((node) => node._id === "speaker-a1"), false, "the prose in the same turn repeats no avatar");
+  assert.equal(allNodes(rest).some((node) => String(node._id).startsWith("thread-avatar-")), false);
+  assert.equal(rest._children[0]._props.pl?.[0], 38, "it only indents to that head's content column");
 });

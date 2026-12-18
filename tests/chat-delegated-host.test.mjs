@@ -16,7 +16,7 @@ const [connectionSource, storeSource, utilSource, delegationSource] = await Prom
 ]);
 const { DelegationController } = new Function("randomUUID", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID);
 
-function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null } = {}) {
+function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [] } = {}) {
   const files = new Map([
     [`${appHome}/mods/chat/config.json`, JSON.stringify(config)],
     [`${appHome}/data/herdr-chat/settings.json`, JSON.stringify(settings)],
@@ -34,8 +34,11 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     if (files.has(path)) return files.get(path);
     if (path.includes("/chats/")) {
       if (pendingEntries) return pendingEntries.length ? JSON.stringify(pendingEntries.shift()) : null;
+      const id = path.split("/").at(-1).replace(/\.json$/, "");
+      const custom = registryEntry?.(id, { address: lastAddress });
+      if (custom !== undefined) return custom == null ? null : JSON.stringify(custom);
       return JSON.stringify({
-        chat: path.split("/").at(-1).replace(/\.json$/, ""),
+        chat: id,
         pid: 41, port: 4171, token: "secret", terminal: lastAddress, startedAt: clock.value,
       });
     }
@@ -64,12 +67,13 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
     "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
-    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf };`,
+    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf, reattachTarget, squatterFor };`,
   )(
     () => appHome,
     async (args) => {
       started.push(args);
-      const result = hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
+      const result = hcResults?.length ? hcResults.shift()
+        : hcResult ?? { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" };
       try { lastAddress = JSON.parse(result.stdout).address ?? lastAddress; } catch {}
       return result;
     },
@@ -78,7 +82,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
       return typeof agents === "function" ? agents() : agents;
     },
     readTextFile,
-    () => [],
+    terminals,
     async () => { links.push(link); return link; },
     Store,
     util.DEFAULT_PROVIDER,
@@ -1368,4 +1372,150 @@ test("a finished turn reports the model that answered and how long its turn took
   assert.ok(Number.isFinite(done.durationMs) && done.durationMs >= 0,
     "the turn reports its duration from the moment it was sent");
   host.close();
+});
+
+// ---- reattach-first: a `--keep` host outlives a mod reload -------------------
+
+const LIVE_ID = "s-b0bb23a1";
+const liveHost = (overrides = {}) => ({
+  address: "t-live", name: LIVE_ID, state: "live", argv: ["herdr-chat-host"],
+  labels: { "herdr-chat.chat": LIVE_ID, "herdr-chat.role": "subagent", "herdr-chat.provider": "codex" },
+  ...overrides,
+});
+const liveEntry = (id, address = "t-live") => ({
+  chat: id, pid: 41, port: 4171, token: "secret", terminal: address, provider: "codex", startedAt: 1,
+});
+
+test("a reload reattaches the still live Delegated Session host instead of starting a second one", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: (id) => liveEntry(id),
+    terminals: () => [liveHost()],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-live", "the handle names the host that is already running");
+  assert.equal(runtime.started.filter((argv) => argv[0] === "run").length, 0,
+    "no `hc run --name` was issued, so no name_taken");
+  assert.equal(host.isAlive(), true);
+  await until(() => runtime.link.sent.some((record) => record.t === "hello"), "the reattached host's handshake");
+  assert.equal(typeof host.send, "function", "the reattached host takes the next Delegation Run");
+});
+
+test("a promoted host is never taken back, and its terminal is never killed", async () => {
+  const promoted = liveHost({
+    address: "t-tab", name: `tab-${LIVE_ID}`, labels: { "herdr-chat.chat": LIVE_ID, "herdr-chat.role": "host" },
+  });
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    // Stale registry entry still naming the promoted terminal: only the launch
+    // writes a new one.
+    registryEntry: (id, { address }) => liveEntry(id, address ?? "t-tab"),
+    terminals: () => [promoted],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-parent child", "a promoted host belongs to its tab: a new host starts instead");
+  assert.equal(runtime.started.some((argv) => argv[0] === "kill" && argv[1] === "t-tab"), false,
+    "the tab's host is never killed by the session it left");
+  assert.equal(runtime.started.filter((argv) => argv[0] === "run").length, 1);
+});
+
+test("a login shell left on the session's name is cleared before the host starts again", async () => {
+  const zombie = liveHost({ address: "t-zombie", name: LIVE_ID, argv: ["-zsh"] });
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    // The dead host's registry is gone; only the terminal is still there.
+    registryEntry: (id, { address }) => address ? liveEntry(id, address) : null,
+    terminals: () => [zombie],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  const ops = runtime.started.map((argv) => argv[0]).filter((op) => op === "kill" || op === "run");
+  assert.deepEqual(ops, ["kill", "run"], "the leftover shell goes first, then the host launches");
+  assert.equal(runtime.started[0][1], "t-zombie", "only the labelled terminal is killed");
+  const run = runtime.started.find((argv) => argv[0] === "run");
+  assert.equal(run[run.indexOf("--name") + 1], LIVE_ID, "`--name` is still the session id");
+  assert.equal(host.address, "t-parent child");
+});
+
+test("a killed squatter that races the launch is cleared once and the host retried", async () => {
+  const zombie = liveHost({ address: "t-zombie", name: LIVE_ID });
+  let calls = 0;
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: (id, { address }) => address ? liveEntry(id, address) : null,
+    // The pre-check sees nothing; the core still refuses the name once.
+    terminals: () => (++calls === 1 ? [] : [zombie]),
+    hcResults: [
+      { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named \\"s-b0bb23a1\\""}}' },
+      { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" },
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  const host = await adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} });
+
+  assert.deepEqual(runtime.started.map((argv) => argv[0]), ["run", "kill", "run"],
+    "one bounded cleanup and one retry, never a loop");
+  assert.equal(host.address, "t-parent child");
+});
+
+test("an unrelated terminal that shares the name is never killed, and the error says so", async () => {
+  const stranger = { address: "t-mine", name: LIVE_ID, state: "live", argv: ["-zsh"], labels: {} };
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: () => null,
+    terminals: () => [stranger],
+    hcResults: [
+      { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named s-b0bb23a1"}}' },
+    ],
+  });
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+
+  await assert.rejects(adapter.startHost({ id: LIVE_ID, provider: "codex", label: "Codex #1", onUpdate() {} }),
+    /name_taken/);
+  assert.equal(runtime.started.some((argv) => argv[0] === "kill"), false,
+    "a stranger's shell is never the session's to kill");
+  assert.equal(runtime.started.filter((argv) => argv[0] === "run").length, 1, "no blind retry over a stranger");
+});
+
+test("a reattached host's first snapshot is history, never a from Peek turn", () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const updates = [];
+  const connection = { status: "connected", connects: 1, error: null, req: async () => ({}), close() {}, resync() {} };
+  const host = new runtime.DelegatedHost({
+    cx: fakeCx(runtime.clock),
+    connection,
+    onUpdate: (update, runId) => updates.push([update, runId]),
+  });
+
+  // The host this client just joined is still answering a turn it served
+  // before the reload: its old user and assistant items are not a new turn.
+  host.record({
+    t: "snapshot", seq: 0, state: { phase: "working", editorText: null },
+    items: [
+      { id: "u-old", kind: "user", ts: 1, text: "sent before the reload", source: "composer" },
+      { id: "a-old", kind: "assistant", ts: 2, text: "still going", streaming: true },
+    ],
+  });
+  assert.deepEqual(updates, [], "no `from Peek` card is fabricated from the host's history");
+
+  // A prompt that arrives after the snapshot is a real Peek turn, as before.
+  host.record({
+    t: "patch", seq: 1, state: { phase: "working" },
+    upsert: [{ id: "u-peek", kind: "user", ts: 3, text: "typed in Peek", source: "composer" }],
+  });
+  assert.equal(updates[0]?.[0]?.externalTurn, "start", "a later Peek prompt still becomes its own card");
 });

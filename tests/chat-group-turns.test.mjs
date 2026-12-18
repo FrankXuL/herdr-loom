@@ -444,7 +444,12 @@ class FakeLink {
   }
 }
 
-function loadConnection({ config = {} } = {}) {
+const memberTerminal = (labels = {}) => ({
+  address: "t-member", name: "s-1", state: "live", argv: ["herdr-chat-host"],
+  labels: { "herdr-chat.chat": "s-1", ...labels },
+});
+
+function loadConnection({ config = {}, registryEntry = null, terminals = () => [memberTerminal()] } = {}) {
   const files = new Map([[`/app/mods/chat/config.json`, JSON.stringify(config)]]);
   const cache = new Map();
   const shared = (key) => cache.get(key);
@@ -473,9 +478,11 @@ function loadConnection({ config = {} } = {}) {
       if (!path.includes("/chats/")) return files.get(path) ?? null;
       const id = path.split("/").at(-1).replace(/\.json$/, "");
       const address = started.length ? "t-member" : null;
+      const custom = registryEntry?.(id, { address });
+      if (custom !== undefined) return custom == null ? null : JSON.stringify(custom);
       return JSON.stringify({ chat: id, pid: 7, port: 4171, token: "t", terminal: address, startedAt: 1 });
     },
-    () => [{ address: "t-member", state: "live", argv: ["herdr-chat-host"], labels: { "herdr-chat.chat": "s-1" } }],
+    terminals,
     async () => new FakeLink(),
     Store, util.DEFAULT_PROVIDER, util.MOD, util.PROVIDERS, util.hexId, util.message, util.typedText, util.providerFromAgentKey, util.providerRegistryReady,
     { now: () => 1_000 },
@@ -534,4 +541,43 @@ test("Stop during a cold start settles the turn and never revives it", async () 
   assert.equal(turn.result, null);
   assert.equal(adapter.started[0].sent.length, 0,
     "the prompt a Stop cancelled during the cold start is never sent to the host it woke");
+});
+
+// ---- a Group Member's warm host survives a reload too (spec #34 / ADR-0005) --
+
+const groupEntry = (id, terminal = "t-member") => ({
+  chat: id, pid: 7, port: 4171, token: "t", terminal, provider: "codex", startedAt: 1,
+});
+
+test("a reload reattaches the Group Member's warm host instead of starting a second one", async () => {
+  const runtime = loadConnection({
+    config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
+    registryEntry: (id) => groupEntry(id),
+    terminals: () => [memberTerminal({ "herdr-chat.role": "group-member", "herdr-chat.group": "g-1" })],
+  });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  const host = await adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-member", "the handle names the host that is already running");
+  assert.deepEqual(runtime.started, [], "no `hc run --name` is issued after a reload");
+  assert.equal(typeof host.req, "function", "the warm host still answers the Group Chat's `@file` menu");
+  assert.ok(host.store, "and its conversation state is read from it");
+});
+
+test("another Group Chat's member and a promoted member are never taken back or killed", async () => {
+  const otherGroup = memberTerminal({ "herdr-chat.chat": "s-1", "herdr-chat.role": "group-member", "herdr-chat.group": "g-2" });
+  const runtime = loadConnection({
+    config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
+    registryEntry: (id, { address }) => groupEntry(id, address ?? "t-member"),
+    terminals: () => [otherGroup],
+  });
+  const cx = { spawn: (fn) => Promise.resolve().then(() => fn(cx)), sleep: async () => {}, timer: { every() {}, after() {} } };
+  const adapter = runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-1" });
+
+  const host = await adapter.startHost({ memberId: "s-1", provider: "codex", label: "codex #1", onUpdate() {} });
+
+  assert.equal(host.address, "t-member", "a fresh member host starts instead of borrowing another group's");
+  assert.deepEqual(runtime.started.map((argv) => argv[0]), ["run"], "nothing is killed: the other host is not ours");
 });

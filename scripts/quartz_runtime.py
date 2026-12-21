@@ -1,13 +1,12 @@
-"""Provision Quartz's built-in Chat runtime/providers and optional Nvim runtime.
+"""Provision Quartz's built-in Chat runtime and shared provider registry.
 
 Chat is vendored directly inside this repository (`runtime/herdr-chat/` and
 `mods/{chat,new-chat,chat-menu}/`) so it installs offline without external
-tarballs or patches. Nvim remains an optional pinned upstream download.
+tarballs or patches.
 
-Public entry point: ``ensure_runtime(app_home, selected, repo_root=None)`` where
-``selected`` may contain ``"chat"`` and/or ``"nvim"``. Set ``QUARTZ_RUNTIME_CACHE``
-to a directory containing ``nvim/<archive>`` for offline Nvim installs. If the
-app has no supported stock menu, the pinned Herdr menu fallback is cached as
+Public entry point: ``ensure_runtime(app_home, selected=None, repo_root=None)``
+where ``selected`` defaults to ``{"chat"}`` (only ``"chat"`` is supported). If
+the app has no supported stock menu, the pinned Herdr menu fallback is cached as
 ``herdr-app/0.1.18/menu-main.js``. ``QUARTZ_RUNTIME_OFFLINE=1`` disables network
 fallback while accepting valid cache files.
 """
@@ -17,42 +16,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
-import shlex
 import subprocess
-import sys
-import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 
 CHAT_VERSION = "0.7.0"
-
-NVIM_VERSION = "1.3.1"
-NVIM_RELEASES = {
-    ("darwin", "aarch64"): (
-        "herdr-nvim-app-aarch64-apple-darwin.tar.gz",
-        "8789767c97dcaec15e040e78ad92703bc5a8b6083318f60b5f05e25356143880",
-    ),
-    ("darwin", "x86_64"): (
-        "herdr-nvim-app-x86_64-apple-darwin.tar.gz",
-        "4f93d9ad70377ac799ccf02ea49a631cb3c0af403e172799b2bd8d1c8b3ab309",
-    ),
-    ("linux", "aarch64"): (
-        "herdr-nvim-app-aarch64-unknown-linux-gnu.tar.gz",
-        "5b043b510c10d3f868885547e8a5bff6cea9e31694e0f3fdeef47b1e32cf5720",
-    ),
-    ("linux", "x86_64"): (
-        "herdr-nvim-app-x86_64-unknown-linux-gnu.tar.gz",
-        "561b97ab8299f9c27cc5e71445966075950d2327950208be5e659bf426aa10cf",
-    ),
-}
 
 MENU_BASE_VERSION = "0.1.18"
 MENU_BASE_URL = (
@@ -62,11 +37,8 @@ MENU_BASE_URL = (
 MENU_BASE_SHA256 = "2f3519ba1584cd316a7557c39e27c5be404647291b80b994994e927b00c27e1e"
 MAX_MENU_BASE_BYTES = 256 * 1024
 
-NVIM_MARK = "# Written by herdr-nvim's herdr-app/install.sh"
 CHAT_MARK = ".herdr-chat"
-NVIM_MOD_MARK = ".herdr-nvim"
 RUNTIME_MARK = ".quartz-runtime.json"
-MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 
 IGNORED_MOD_FILES = {"jsconfig.json", ".DS_Store", CHAT_MARK}
 IGNORED_MOD_SUFFIXES = (".d.ts", ".error")
@@ -74,14 +46,6 @@ IGNORED_MOD_SUFFIXES = (".d.ts", ".error")
 
 class RuntimeProvisionError(RuntimeError):
     """A runtime could not be verified or installed safely."""
-
-
-@dataclass(frozen=True)
-class Asset:
-    feature: str
-    filename: str
-    url: str
-    sha256: str
 
 
 @dataclass
@@ -94,39 +58,6 @@ class ModInstall:
 
 def _default_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
-
-
-def _arch_name() -> str:
-    machine = platform.machine().lower()
-    if machine in {"arm64", "aarch64"}:
-        return "aarch64"
-    if machine in {"amd64", "x86_64"}:
-        return "x86_64"
-    return machine
-
-
-def _nvim_asset() -> Asset:
-    system = sys.platform
-    if system.startswith("darwin"):
-        os_name = "darwin"
-    elif system.startswith("linux"):
-        os_name = "linux"
-    else:
-        raise RuntimeProvisionError(
-            f"herdr-nvim {NVIM_VERSION} has no desktop bundle for {system}; "
-            "choose none"
-        )
-    filename, digest = NVIM_RELEASES.get((os_name, _arch_name()), ("", ""))
-    if not filename:
-        raise RuntimeProvisionError(
-            f"herdr-nvim {NVIM_VERSION} has no desktop bundle for {system}/{_arch_name()}"
-        )
-    return Asset(
-        "nvim",
-        filename,
-        f"https://github.com/ChmaraX/herdr-nvim/releases/download/v{NVIM_VERSION}/{filename}",
-        digest,
-    )
 
 
 def _cache_root() -> Path:
@@ -149,111 +80,6 @@ def _digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
-
-
-def _asset_paths(cache: Path, asset: Asset) -> list[Path]:
-    return [cache / asset.feature / asset.filename, cache / asset.filename]
-
-
-def _download_asset(asset: Asset, cache: Path) -> Path:
-    paths = _asset_paths(cache, asset)
-    for path in paths:
-        if path.is_file() and _digest(path) == asset.sha256:
-            return path
-
-    bad = next((p for p in paths if p.exists()), None)
-    if _offline():
-        if bad:
-            raise RuntimeProvisionError(f"cached {bad} does not match its pinned SHA-256")
-        raise RuntimeProvisionError(
-            f"offline mode: no cached {asset.filename} at {paths[0]}"
-        )
-
-    destination = paths[0]
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary_name = tempfile.mkstemp(prefix=f".{asset.filename}.", suffix=".part", dir=destination.parent)
-        temporary = Path(temporary_name)
-        try:
-            h = hashlib.sha256()
-            with os.fdopen(fd, "wb") as output, urllib.request.urlopen(asset.url, timeout=60) as response:
-                length = response.headers.get("Content-Length")
-                if length and int(length) > MAX_ARCHIVE_BYTES:
-                    raise RuntimeProvisionError(f"{asset.filename} is unexpectedly large")
-                total = 0
-                while True:
-                    block = response.read(1024 * 1024)
-                    if not block:
-                        break
-                    total += len(block)
-                    if total > MAX_ARCHIVE_BYTES:
-                        raise RuntimeProvisionError(f"{asset.filename} is unexpectedly large")
-                    h.update(block)
-                    output.write(block)
-            if h.hexdigest() != asset.sha256:
-                raise RuntimeProvisionError(f"downloaded {asset.filename} failed its pinned SHA-256")
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
-    except RuntimeProvisionError:
-        raise
-    except (OSError, urllib.error.URLError, ValueError) as exc:
-        raise RuntimeProvisionError(f"could not download {asset.filename}: {exc}") from exc
-    return destination
-
-
-def _safe_extract(archive: Path, destination: Path) -> None:
-    """Extract regular files and directories only, rejecting unsafe tar paths."""
-    destination.mkdir(parents=True, exist_ok=True)
-    total = 0
-    try:
-        with tarfile.open(archive, "r:gz") as tar:
-            members = tar.getmembers()
-            for member in members:
-                name = member.name
-                pure = PurePosixPath(name)
-                if not name or pure.is_absolute() or ".." in pure.parts or "\\" in name:
-                    raise RuntimeProvisionError(f"unsafe path in {archive.name}: {name!r}")
-                if member.issym() or member.islnk() or not (member.isdir() or member.isfile()):
-                    raise RuntimeProvisionError(f"unsupported entry in {archive.name}: {name!r}")
-                if member.isfile():
-                    total += member.size
-                    if total > MAX_ARCHIVE_BYTES:
-                        raise RuntimeProvisionError(f"{archive.name} expands beyond the safe size limit")
-
-            for member in members:
-                parts = PurePosixPath(member.name).parts
-                if not parts or parts == (".",):
-                    continue
-                target = destination.joinpath(*parts)
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                if source is None:
-                    raise RuntimeProvisionError(f"could not read {member.name} from {archive.name}")
-                with source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
-                os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
-    except RuntimeProvisionError:
-        raise
-    except (OSError, tarfile.TarError) as exc:
-        raise RuntimeProvisionError(f"could not unpack {archive.name}: {exc}") from exc
-
-
-def _nvim_release_root(extracted: Path, asset: Asset) -> Path:
-    roots = [p for p in extracted.iterdir() if p.is_dir()]
-    if len(roots) != 1:
-        raise RuntimeProvisionError(f"{asset.filename} does not have one release root")
-    root = roots[0]
-    if not (root / "bin" / "herdr-nvim").is_file():
-        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim host binary")
-    if not (root / "lua").is_dir() or not (root / "plugin" / "herdr-nvim.lua").is_file():
-        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim runtime files")
-    if not (root / "herdr-app" / "mods" / "herdr-nvim" / "mod.json").is_file():
-        raise RuntimeProvisionError(f"{asset.filename} is missing the Nvim app mod")
-    return root
 
 
 def _same_tree(left: Path, right: Path, ignore: set[str] | None = None) -> bool:
@@ -412,41 +238,6 @@ def _install_provider_registry(source: Path, app_home: Path, node: str) -> tuple
     return destination, providers
 
 
-def _nvim_runtime(source: Path, data_home: Path) -> Path:
-    base = data_home / "herdr-nvim" / "app"
-    base.mkdir(parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=".quartz-runtime.", dir=base))
-    try:
-        (staged / "bin").mkdir()
-        shutil.copy2(source / "bin" / "herdr-nvim", staged / "bin" / "herdr-nvim")
-        shutil.copy2(source / "herdr-app" / "install-nvim.sh", staged / "bin" / "install-nvim.sh")
-        shutil.copytree(source / "lua", staged / "lua")
-        shutil.copytree(source / "plugin", staged / "plugin")
-        os.chmod(staged / "bin" / "herdr-nvim", 0o755)
-        os.chmod(staged / "bin" / "install-nvim.sh", 0o755)
-        stamp_hash = hashlib.sha256()
-        files = sorted(p for group in ("bin", "lua", "plugin") for p in (staged / group).rglob("*") if p.is_file())
-        for path in files:
-            rel = path.relative_to(staged).as_posix()
-            stamp_hash.update(_digest(path).encode("ascii"))
-            stamp_hash.update(b"  ")
-            stamp_hash.update(rel.encode("utf-8"))
-            stamp_hash.update(b"\n")
-        stamp = stamp_hash.hexdigest()[:16]
-        (staged / "runtime-stamp").write_text(stamp + "\n", encoding="ascii")
-        destination = base / stamp
-        if destination.exists():
-            if not _same_tree(destination, staged):
-                raise RuntimeProvisionError(f"existing Nvim runtime conflicts with {destination}; left untouched")
-            shutil.rmtree(staged)
-            return destination
-        staged.rename(destination)
-        return destination
-    except Exception:
-        shutil.rmtree(staged, ignore_errors=True)
-        raise
-
-
 def _find_command(env_name: str, command: str) -> str:
     configured = os.environ.get(env_name)
     path = configured or shutil.which(command)
@@ -488,18 +279,8 @@ def _check_mod(app: str, app_home: Path, folder: Path) -> None:
         raise RuntimeProvisionError(f"herdr-app check failed for {folder.name}: {detail or 'unknown error'}")
 
 
-def _is_owned_mod(path: Path, marker: str, feature: str) -> bool:
-    if path.is_symlink() or not path.is_dir():
-        return False
-    if feature == "chat":
-        return (path / CHAT_MARK).is_file()
-    if marker == "wrapper":
-        wrapper = path / "bin" / "herdr-nvim"
-        try:
-            return NVIM_MARK in wrapper.read_text(encoding="utf-8", errors="replace")[:256]
-        except OSError:
-            return False
-    return (path / NVIM_MOD_MARK).is_file()
+def _is_owned_mod(path: Path) -> bool:
+    return not path.is_symlink() and path.is_dir() and (path / CHAT_MARK).is_file()
 
 
 def _supported_menu_base(source: str) -> bool:
@@ -624,7 +405,7 @@ def _prepare_chat_mods(
         if not (source / "mod.json").is_file():
             raise RuntimeProvisionError(f"Quartz repo is missing bundled mods/{name}")
         destination = mods_root / name
-        if (destination.exists() or destination.is_symlink()) and not _is_owned_mod(destination, CHAT_MARK, "chat"):
+        if (destination.exists() or destination.is_symlink()) and not _is_owned_mod(destination):
             raise RuntimeProvisionError(f"{destination} is not marked as herdr-chat's; left untouched")
         extra_ignore = {"config.json"} if name == "chat" else {"menu-base.js"} if name == "chat-menu" else None
         staged = _stage_tree(source, staged_parent, f"{name}-chat", extra_ignore=extra_ignore)
@@ -635,46 +416,6 @@ def _prepare_chat_mods(
             (staged / "menu-base.js").write_text(menu_base, encoding="utf-8")
         _check_mod(app, app_home, staged)
         plan.append(ModInstall(name, staged, destination, CHAT_MARK))
-    return plan
-
-
-def _prepare_nvim_mods(
-    release: Path,
-    app_home: Path,
-    staged_parent: Path,
-    runtime: Path,
-    app: str,
-) -> list[ModInstall]:
-    app_mods = release / "herdr-app" / "mods"
-    mods_root = app_home / "mods"
-    plan: list[ModInstall] = []
-    for name in ("herdr-nvim",):
-        source = app_mods / name
-        if not (source / "mod.json").is_file():
-            raise RuntimeProvisionError(f"herdr-nvim {NVIM_VERSION} bundle is missing mods/{name}")
-        destination = mods_root / name
-        if (destination.exists() or destination.is_symlink()) and not _is_owned_mod(destination, "wrapper", "nvim"):
-            raise RuntimeProvisionError(f"{destination} is not marked as herdr-nvim's; left untouched")
-        staged = _stage_tree(source, staged_parent, f"{name}-nvim")
-        wrapper = staged / "bin" / "herdr-nvim"
-        wrapper.parent.mkdir(parents=True, exist_ok=True)
-        app_bin = _app_command()
-        lines = [
-            "#!/bin/sh",
-            NVIM_MARK,
-            "export HERDR_NVIM_HOST=app",
-            f"export HERDR_NVIM_SELF={shlex.quote(str(destination / 'bin' / 'herdr-nvim'))}",
-            f"export HERDR_NVIM_PLUGIN_ROOT={shlex.quote(str(runtime))}",
-            f"export HERDR_APP_BIN={shlex.quote(app_bin)}",
-            f"export HERDR_APP_HOME={shlex.quote(str(app_home))}",
-            f"exec {shlex.quote(str(runtime / 'bin' / 'herdr-nvim'))} \"$@\"",
-            "",
-        ]
-        wrapper.write_text("\n".join(lines), encoding="utf-8")
-        os.chmod(wrapper, 0o755)
-
-        _check_mod(app, app_home, staged)
-        plan.append(ModInstall(name, staged, destination, NVIM_MOD_MARK))
     return plan
 
 
@@ -734,31 +475,17 @@ def _install_chat(
     return plan
 
 
-def _install_nvim(
-    app_home: Path,
-    extracted: Path,
-    asset: Asset,
-    stage_parent: Path,
-    app: str,
-    data_home: Path,
-) -> list[ModInstall]:
-    release = _nvim_release_root(extracted, asset)
-    runtime = _nvim_runtime(release, data_home)
-    return _prepare_nvim_mods(release, app_home, stage_parent, runtime, app)
-
-
-def ensure_runtime(app_home: Path, selected: set[str], repo_root: Path | None = None) -> None:
-    """Install Quartz's built-in Chat runtime/mods and optional selected runtimes.
+def ensure_runtime(app_home: Path, selected: set[str] | None = None, repo_root: Path | None = None) -> None:
+    """Install Quartz's built-in Chat runtime and mods offline.
 
     Existing Quartz-owned copies are safely refreshed; unrelated mod folders,
-    layouts, keys, and user configuration are left alone. This function never
-    removes a runtime when an optional integration is not selected.
+    layouts, keys, and user configuration are left alone.
     """
-    selected = set(selected)
-    unknown = selected - {"chat", "nvim"}
+    chosen = {"chat"} if selected is None else set(selected)
+    unknown = chosen - {"chat"}
     if unknown:
         raise RuntimeProvisionError(f"unknown Quartz integrations: {', '.join(sorted(unknown))}")
-    if not selected:
+    if not chosen:
         return
 
     app_home = Path(app_home).expanduser().resolve()
@@ -768,23 +495,11 @@ def ensure_runtime(app_home: Path, selected: set[str], repo_root: Path | None = 
     app = _app_command()
     data_home = _data_home()
 
-    nvim_archive: Path | None = None
-    nvim_asset: Asset | None = None
-    if "nvim" in selected:
-        nvim_asset = _nvim_asset()
-        nvim_archive = _download_asset(nvim_asset, _cache_root())
-
     with tempfile.TemporaryDirectory(prefix=".quartz-runtime-stage-", dir=app_home) as temp_name:
-        temp = Path(temp_name)
-        staged_parent = temp
+        staged_parent = Path(temp_name)
         plan: list[ModInstall] = []
         try:
-            if "chat" in selected:
-                plan.extend(_install_chat(resolved_repo, app_home, staged_parent, app, data_home))
-            if "nvim" in selected and nvim_archive is not None and nvim_asset is not None:
-                extracted = temp / "nvim"
-                _safe_extract(nvim_archive, extracted)
-                plan.extend(_install_nvim(app_home, extracted, nvim_asset, staged_parent, app, data_home))
+            plan.extend(_install_chat(resolved_repo, app_home, staged_parent, app, data_home))
             _commit_mods(plan)
         finally:
             for item in plan:

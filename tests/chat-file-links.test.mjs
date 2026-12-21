@@ -156,3 +156,36 @@ test("vendored Chat source wires markdown and card clicks to the Quartz router",
   assert.match(cards, /c\.openLink\)/);
   assert.match(source, /openInExternalEditor\(/);
 });
+
+test("openFile outside Quartz launches $EDITOR directly without probing herdr-nvim", async () => {
+  const filesSource = await readTextFile(new URL("../mods/chat/files.js", import.meta.url), "utf8");
+  const stripped = filesSource
+    .replace(/^import .*$/gm, "")
+    .replace(/\bexport\s+/g, "");
+  const hcCalls = [];
+  const execCalls = [];
+  const { openFile } = new Function(
+    "appHome", "exec", "hc", "readTextFile", "PLATFORM",
+    `${stripped}\nreturn { openFile };`,
+  )(
+    () => { assert.fail("openFile should not call appHome() to probe herdr-nvim"); },
+    async (cmd, args) => {
+      execCalls.push([cmd, args]);
+      return { code: 0, stdout: "vim", stderr: "" };
+    },
+    async (args) => {
+      hcCalls.push(args);
+      return { code: 0, stdout: JSON.stringify({ address: "term-9" }), stderr: "" };
+    },
+    async () => { assert.fail("openFile should not call readTextFile() to probe herdr-nvim"); },
+    { mac: true, win: false },
+  );
+
+  const result = await openFile({ path: "/workspace/src/main.js", line: 12, cwd: "/workspace", tab: "tab-1", space: "space-1" });
+  assert.equal(result.how, "editor");
+  assert.equal(result.terminal, "term-9");
+  assert.deepEqual(result.argv, ["vim", "+12", "/workspace/src/main.js"]);
+  assert.equal(execCalls.length, 1);
+  assert.equal(hcCalls.length, 1);
+  assert.deepEqual(hcCalls[0].slice(-3), ["vim", "+12", "/workspace/src/main.js"]);
+});

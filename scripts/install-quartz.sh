@@ -3,7 +3,7 @@
 # mods and the editor mods it builds on (both added only when missing), layout, themes and keys.
 # The frame is Quartz's own (wb-*); the other mods remain upstream-owned.
 #
-#   scripts/install-quartz.sh [--integrations none|chat|nvim|both]
+#   scripts/install-quartz.sh
 #   HERDR_APP_HOME=... scripts/install-quartz.sh
 set -eu
 
@@ -13,20 +13,11 @@ NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-home wb-tab-menu wb-search wb-c
 SHARED="ide-explorer ide-editor ide-editor-menu ide-changes ide-fileops ide-outline ide-branches ide-worktrees ide-spaces"
 
 usage() {
-  echo "usage: $0 [--integrations none|chat|nvim|both]" >&2
+  echo "usage: $0" >&2
   exit 2
 }
 
-if [ "$#" -eq 0 ]; then
-  # An existing selection is sticky across ordinary reinstallations. A fresh
-  # install has no cache and starts with no optional integrations.
-  SELECTED="$(python3 "$REPO/scripts/configure-quartz.py" resolve "$APP")"
-elif [ "$#" -eq 2 ] && [ "$1" = "--integrations" ]; then
-  case "$2" in
-    none|chat|nvim|both) SELECTED="$2" ;;
-    *) usage ;;
-  esac
-else
+if [ "$#" -ne 0 ]; then
   usage
 fi
 
@@ -42,7 +33,7 @@ done
 STAGE="$(mktemp -d "$APP/.quartz-install.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 trap 'exit 1' HUP INT TERM
-python3 "$REPO/scripts/configure-quartz.py" prepare "$REPO" "$APP" "$SELECTED" "$STAGE"
+python3 "$REPO/scripts/configure-quartz.py" prepare "$REPO" "$APP" "$STAGE"
 
 # A mod folder must appear with its mod.json already in place, or Herdr docks it.
 # wb-* mods are this layout's own: always replaced. Bundled upstream mods and shared ide-*

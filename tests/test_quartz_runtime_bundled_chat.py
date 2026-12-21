@@ -71,6 +71,14 @@ class BundledChatRuntimeTests(unittest.TestCase):
             self.assertEqual(config["agy"], "agy")
             self.assertTrue((app_home / "mods" / "chat-menu" / "menu-base.js").is_file())
 
+    def test_ensure_runtime_rejects_removed_nvim_integration(self):
+        with tempfile.TemporaryDirectory(prefix="quartz-no-nvim-") as tmp:
+            app_home = Path(tmp) / "herdr-app"
+            app_home.mkdir()
+            with self.assertRaises(quartz_runtime.RuntimeProvisionError) as ctx:
+                quartz_runtime.ensure_runtime(app_home, {"nvim"}, repo_root=PROJECT_ROOT)
+            self.assertIn("nvim", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

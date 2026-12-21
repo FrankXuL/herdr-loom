@@ -55,7 +55,7 @@ function runConfigure(command, args) {
 }
 
 async function installKeys(fixture) {
-  runConfigure("prepare", [fixture.repo, fixture.app, "none", fixture.stage]);
+  runConfigure("prepare", [fixture.repo, fixture.app, fixture.stage]);
   runConfigure("commit", [fixture.app, fixture.stage]);
   return readJson(join(fixture.app, "keys.json"));
 }
@@ -222,20 +222,33 @@ test("non-object user mod scopes stay intact while Quartz defaults are installed
   }
 });
 
-test("a previously selected integration's old cmd-f overlay is replaced by the current Quartz default", async () => {
+test("legacy herdr-nvim defaults and stale integration state are removed while custom overrides stay", async () => {
   const fixture = await scratchConfig({
-    "layout:quartz": { "cmd-f": "terminal.search" },
+    "layout:quartz": {
+      "cmd-e": "mod.open:herdr-nvim",
+      "cmd-o": "herdr-nvim.pick",
+      "cmd-f": "terminal.search",
+    },
   });
   try {
-    await mkdir(join(fixture.repo, "integrations", "nvim"), { recursive: true });
-    await writeJson(join(fixture.repo, "integrations", "nvim", "keys.json"), {
-      "layout:quartz": { "cmd-f": "terminal.search" },
-    });
     await writeJson(join(fixture.app, "quartz-integrations.json"), { integrations: ["nvim"] });
 
     const keys = await installKeys(fixture);
-    assert.equal(keys["layout:quartz"]["cmd-f"], "wb-titlebar.noop");
-    assert.deepEqual(await readJson(join(fixture.app, "quartz-integrations.json")), { integrations: [] });
+    assert.equal(keys["layout:quartz"]["cmd-e"], undefined);
+    assert.equal(keys["layout:quartz"]["cmd-o"], undefined);
+    assert.equal(keys["layout:quartz"]["cmd-f"], "terminal.search");
+    await assert.rejects(readFile(join(fixture.app, "quartz-integrations.json"), "utf8"), { code: "ENOENT" });
+
+    // A user-customized command on cmd-e is preserved while legacy cmd-o is dropped.
+    await writeJson(join(fixture.app, "keys.json"), {
+      "layout:quartz": {
+        "cmd-e": "user.custom.editor",
+        "cmd-o": "herdr-nvim.pick",
+      },
+    });
+    const updated = await installKeys(fixture);
+    assert.equal(updated["layout:quartz"]["cmd-e"], "user.custom.editor");
+    assert.equal(updated["layout:quartz"]["cmd-o"], undefined);
   } finally {
     await dispose(fixture);
   }

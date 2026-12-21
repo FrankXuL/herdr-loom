@@ -1,22 +1,10 @@
-// Open a file a tool touched (visual-v2.md §6, "clickable file paths"):
-// 1. herdr-nvim installed (mods/herdr-nvim/bin/herdr-nvim, as gitview's
-//    nvim.js finds it): `herdr-nvim open --tab <tab> --space <space> <file>:<line>`;
-// 2. else $EDITOR (the login shell's; vi without one) in a terminal pane
-//    of the chat's tab (beside it, like the TUI hand-off), in the chat's folder.
+// Open a file a tool touched outside Quartz using $EDITOR (the login shell's;
+// vi without one) in a terminal pane of the chat's tab, in the chat's folder.
 
-import { appHome, exec, hc, readTextFile } from "herdr";
+import { exec, hc } from "herdr";
 import { PLATFORM } from "./platform.js";
 
 let editorCache = null;
-
-async function herdrNvim() {
-  const bin = `${appHome()}/mods/herdr-nvim/bin/herdr-nvim`;
-  try {
-    return (await readTextFile(bin)) !== null ? bin : null;
-  } catch {
-    return null;
-  }
-}
 
 async function editorArgv() {
   if (editorCache) return editorCache;
@@ -49,19 +37,11 @@ async function editorArgv() {
   return editorCache;
 }
 
-// {path (absolute), line, cwd, tab, space} → {how: "herdr-nvim" | "editor", terminal?}
+// {path (absolute), line, cwd, tab, space} → {how: "editor", terminal, argv}
 export async function openFile(o) {
   // Windows: a network path (\\server\share, //server, \\?\UNC) makes Windows sign in to that server with the
   // person's credentials (NTLM), and a tool's output names it: never opened.
   if (PLATFORM.win && /^[\\/]{2}/.test(o.path ?? "")) throw new Error(`not opening a network path: ${o.path}`);
-  const nvim = await herdrNvim();
-  if (nvim && o.tab) {
-    const args = ["open", "--tab", String(o.tab)];
-    if (o.space) args.push("--space", String(o.space));
-    args.push(`${o.path}:${o.line || 1}`);
-    const r = await exec(nvim, args, { cwd: o.cwd });
-    if (r.code === 0) return { how: "herdr-nvim" };
-  }
   let ed = await editorArgv();
   // Windows runs a .cmd/.bat through cmd.exe, which re-reads its arguments: a file name with cmd's metacharacters
   // (it comes from a tool's output) goes to Notepad instead.

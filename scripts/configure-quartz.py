@@ -1,4 +1,4 @@
-"""Prepare and commit Quartz layout/key integration changes."""
+"""Prepare and commit Quartz layout and key changes."""
 
 import json
 import os
@@ -8,14 +8,10 @@ import sys
 import tempfile
 
 
-KNOWN_RECORDED_INTEGRATIONS = {"chat", "nvim"}
-OPTIONAL_INTEGRATIONS = {"nvim"}
-LEGACY_QUARTZ_KEYS = {"ctrl-shift-f": "mod.open:wb-omnisearch"}
-SELECTIONS = {
-    "none": set(),
-    "chat": set(),
-    "nvim": {"nvim"},
-    "both": {"nvim"},
+LEGACY_QUARTZ_KEYS = {
+    "ctrl-shift-f": "mod.open:wb-omnisearch",
+    "cmd-e": "mod.open:herdr-nvim",
+    "cmd-o": "herdr-nvim.pick",
 }
 
 
@@ -23,42 +19,12 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def saved_integrations(app):
-    path = app / "quartz-integrations.json"
-    if not path.exists():
-        return set()
-    value = read_json(path)
-    integrations = value["integrations"]
-    if not isinstance(integrations, list) or any(item not in KNOWN_RECORDED_INTEGRATIONS for item in integrations):
-        raise ValueError(f"invalid integration state at {path}: integrations must contain only chat and nvim")
-    return {item for item in integrations if item in OPTIONAL_INTEGRATIONS}
-
-
-def overlay_keys(repo, integration):
-    return read_json(repo / "integrations" / integration / "keys.json")["layout:quartz"]
-
-
-def resolve(app):
-    selected = saved_integrations(app)
-    return "nvim" if "nvim" in selected else "none"
-
-
 def write_stage(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def prepare(repo, app, selection, stage):
-    selected = SELECTIONS[selection]
-    previous = saved_integrations(app)
+def prepare(repo, app, stage):
     layout = read_json(repo / "layouts" / "quartz.json")
-
-    if "nvim" in selected:
-        layout.setdefault("floating", []).append({
-            "id": "herdr-nvim-sync",
-            "content": {"mod": "herdr-nvim", "props": {"role": "sync"}},
-            "edge": "bottom",
-            "align": "end",
-        })
 
     keys = read_json(app / "keys.json")
     base_keys = read_json(repo / "keys.json")
@@ -71,49 +37,27 @@ def prepare(repo, app, selection, stage):
 
     existing_quartz = keys.get("layout:quartz", {})
     base_quartz = base_keys["layout:quartz"]
-    previous_owned = {}
-    for integration in previous:
-        previous_owned.update(overlay_keys(repo, integration))
 
-    # Keep Quartz-specific user bindings while dropping old base and integration
-    # bindings so opting out always starts from the repository's current baseline.
+    # Keep Quartz-specific user bindings while dropping obsolete defaults
+    # (including legacy herdr-nvim bindings) unless customized by the user.
     custom = {}
     for chord, command in existing_quartz.items():
-        if chord in previous_owned and command == previous_owned[chord]:
-            continue
         if chord in LEGACY_QUARTZ_KEYS and command == LEGACY_QUARTZ_KEYS[chord]:
             continue
         if chord in base_quartz and command == base_quartz[chord]:
             continue
         custom[chord] = command
 
-    quartz_keys = dict(base_quartz)
-    quartz_keys.update(custom)
-    messages = []
-    for integration in ("nvim",):
-        if integration not in selected:
-            continue
-        for chord, command in overlay_keys(repo, integration).items():
-            if chord in custom:
-                if custom[chord] != command:
-                    messages.append(
-                        f"preserved custom Quartz binding {chord}={custom[chord]!r}; "
-                        f"skipped {integration} binding {command!r}"
-                    )
-                continue
-            quartz_keys[chord] = command
-    keys["layout:quartz"] = quartz_keys
+    keys["layout:quartz"] = {**base_quartz, **custom}
 
     sys.path.insert(0, str(repo / "scripts"))
     from quartz_runtime import ensure_runtime
 
-    ensure_runtime(app, {"chat"} | selected, repo_root=repo)
+    ensure_runtime(app, {"chat"}, repo_root=repo)
 
     stage.mkdir(parents=True, exist_ok=True)
     write_stage(stage / "layout.json", layout)
     write_stage(stage / "keys.json", keys)
-    write_stage(stage / "state.json", {"integrations": sorted(selected)})
-    (stage / "messages.txt").write_text("\n".join(messages) + "\n", encoding="utf-8")
 
 
 def replace_following_symlink(path, staged):
@@ -132,32 +76,25 @@ def replace_following_symlink(path, staged):
 
 
 def commit(app, stage):
-    messages = (stage / "messages.txt").read_text(encoding="utf-8").splitlines()
     replace_following_symlink(app / "layouts" / "quartz.json", stage / "layout.json")
     replace_following_symlink(app / "keys.json", stage / "keys.json")
-    # This is the last app write and records the configuration only after the
-    # runtime, Quartz mods, installed checks, and both config replacements pass.
-    replace_following_symlink(app / "quartz-integrations.json", stage / "state.json")
-    for message in messages:
-        if message:
-            print(message)
+    # Silently clear legacy optional-integration state after both config files succeed;
+    # never touch any separately installed mods/herdr-nvim directory.
+    stale_state = app / "quartz-integrations.json"
+    if stale_state.exists() or stale_state.is_symlink():
+        stale_state.unlink()
 
 
 def main(args):
     command = args[0]
-    if command == "resolve" and len(args) == 2:
-        print(resolve(pathlib.Path(args[1])))
-        return
-    if command == "prepare" and len(args) == 5:
-        repo, app, selection, stage = args[1:]
-        if selection not in SELECTIONS:
-            raise ValueError(f"unknown integration selection: {selection}")
-        prepare(pathlib.Path(repo), pathlib.Path(app), selection, pathlib.Path(stage))
+    if command == "prepare" and len(args) == 4:
+        repo, app, stage = args[1:]
+        prepare(pathlib.Path(repo), pathlib.Path(app), pathlib.Path(stage))
         return
     if command == "commit" and len(args) == 3:
         commit(pathlib.Path(args[1]), pathlib.Path(args[2]))
         return
-    raise ValueError("usage: configure-quartz.py resolve <app> | prepare <repo> <app> <selection> <stage> | commit <app> <stage>")
+    raise ValueError("usage: configure-quartz.py prepare <repo> <app> <stage> | commit <app> <stage>")
 
 
 if __name__ == "__main__":

@@ -187,6 +187,18 @@ test("timeline spacing keeps a Delegation Run's turn and its reply apart without
   assert.equal(consecutive[2].gap, SPACE.block, "two member replies without a slot are blocks of one stretch");
 });
 
+test("a new Primary Agent turn after a delegation reply or notice gets the full turn gap", () => {
+  const rows = space([
+    { id: "reply-r1", kind: "delegation-reply", run: { id: "r1", status: "starting" } },
+    { id: "a1", kind: "item", item: { id: "a1", kind: "assistant" }, turnHead: true },
+    { id: "n1", kind: "item", item: { id: "n1", kind: "notice", text: "warning" } },
+    { id: "a2", kind: "item", item: { id: "a2", kind: "assistant" }, turnHead: true },
+  ]);
+  assert.equal(rows[0].slot, false, "the starting reply leaves no preceding slot");
+  assert.equal(rows[1].gap, SPACE.turn, "a new Primary Agent turn after a delegation reply opens with a turn break");
+  assert.equal(rows[3].gap, SPACE.turn, "a new Primary Agent turn after a notice opens with a turn break");
+});
+
 // ---- rendering seam: elements, not source text -------------------------------
 
 function fakeElement() {
@@ -308,6 +320,15 @@ test("a delegation prompt sits on the same left rail, its @member named on the i
   assert.match(allText(shortBubble), /进度怎么样/);
   assert.match(allText(allNodes(shortEl).find((node) => node._id === "delegation-prompt-head-run-s")), /@codex #2/,
     "the member pill stays on the identity line, never squeezed into the bubble");
+});
+
+test("a delegation prompt with no body renders no empty bubble", () => {
+  const run = { id: "run-empty", ts: 9_000, provider: "codex", label: "codex #1", status: "running", text: "", imageCount: 2 };
+  const element = render(promptRow(run), context());
+  assert.equal(allNodes(element).some((node) => node._id === "delegation-prompt-run-empty"), false,
+    "no empty bordered box when only an image count or the `from Peek` tag survives");
+  assert.ok(allNodes(element).find((node) => node._id === "delegation-prompt-head-run-empty"),
+    "the identity line still names the dispatching prompt");
 });
 
 test("a delegation prompt carries its Quote Chips and attached images", () => {

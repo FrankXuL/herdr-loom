@@ -163,7 +163,7 @@ function rowContent(r, c) {
 
 // `slot`: an answer that ends its turn keeps its actions and footer in a row
 // under it (inside the turn gap); otherwise they show over its last line on hover.
-// `speaker`: the Chat has Delegation Runs, so the Primary Agent names itself.
+// `opens`: the row opens its turn, so its identity line already carries the time.
 export function item(it, c, footer, slot = true, opens = false) {
   switch (it.kind) {
     case "user": return user(it, c);
@@ -284,9 +284,8 @@ function railRow({ avatar, content }) {
 }
 
 // The identity line inside that column: who, when, the turn's own quiet labels
-// and (only when given) its controls. `endActions` keeps a person's Copy/Edit
-// at the column's right edge, where nothing else competes for the eye.
-function identityHead({ id, name, meta = null, metaTip = null, tags = [], actions = null, endActions = false, c }) {
+// and (only when given) its controls at the column's right edge.
+function identityHead({ id, name, meta = null, metaTip = null, tags = [], actions = null, c }) {
   const t = c.t;
   const acts = actions ? h_flex().flex_none().child(actions) : null;
   return h_flex().id(id).w_full().min_h(20).gap(8).items_center()
@@ -294,9 +293,8 @@ function identityHead({ id, name, meta = null, metaTip = null, tags = [], action
     .when(Boolean(meta), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
       .when(Boolean(metaTip), (x) => x.tooltip(metaTip)).child(meta)))
     .children(tags.filter(Boolean))
-    .when(Boolean(acts) && !endActions, (e) => e.child(acts))
     .child(div().flex_1().min_w(0))
-    .when(Boolean(acts) && endActions, (e) => e.child(acts));
+    .when(Boolean(acts), (e) => e.child(acts));
 }
 
 function renderQuoteChips(quotes, { chipId, keyId, mdId, textSize, lineH }, c) {
@@ -387,7 +385,6 @@ function user(it, c) {
         metaTip: it.ts ? absTime(it.ts) : null,
         tags,
         actions: actions(it, null, c, { align: "start", text: typedText(it, message), time: false }),
-        endActions: true,
         c,
       }),
       h_flex().w_full().items_start().child(bubble),
@@ -460,7 +457,7 @@ function report(it, from, text, c) {
 
 // `slot`: the actions and footer in a row under the answer bubble (it ends its
 // turn: the row sits inside the turn gap); else, on hover, over its bottom edge.
-// `speaker`: a lightweight Primary Agent header, once the Chat has delegations.
+// `opens`: the row opens its turn, so its identity line already carries the time.
 function assistant(it, c, footer, slot, opens = false) {
   const t = c.t;
   const over = !slot && !it.streaming && c.hover === it.id;
@@ -908,8 +905,8 @@ export function delegationPrompt(r, c) {
   const trimmed = instruction.trim();
   const promptBody = () => div().text_size(14).line_height(`${SPACE.lineH}px`)
     .child(prose(`md-prompt-${run.id}`, instruction || " ", c.openLink));
-  // The dispatching prompt's own actions fade in on the identity line, right
-  // beside the time — not under the bubble and not at the pane's far edge.
+  // The dispatching prompt's own actions fade in at the right edge of the
+  // identity line, never under the bubble.
   const hovered = c.hover === `prompt-${run.id}`;
   const acts = h_flex().gap(2).items_center().opacity(hovered ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
     .child(copyButton(`prompt:${run.id}`, instruction, c, { size: 12.5 }))
@@ -927,11 +924,14 @@ export function delegationPrompt(r, c) {
   // Quote Chips or images fill the content column (a long instruction is never
   // clipped into a narrow box).
   const long = instruction.includes("\n") || instruction.length > 90 || Boolean(quoteRow) || Boolean(run.images?.length);
-  const bubble = styleUserBubble(v_flex().id(`delegation-prompt-${run.id}`).min_w(0).max_w(contentW(c)).gap(6), t)
-    .when(long, (e) => e.w_full())
-    .when(Boolean(quoteRow), (e) => e.child(quoteRow))
-    .when(Boolean(trimmed), (e) => e.child(promptBody()))
-    .children([images(run.images, null, run.id, c)].filter(Boolean));
+  const hasBubbleContent = Boolean(quoteRow || trimmed || run.images?.length);
+  const bubble = hasBubbleContent
+    ? styleUserBubble(v_flex().id(`delegation-prompt-${run.id}`).min_w(0).max_w(contentW(c)).gap(6), t)
+      .when(long, (e) => e.w_full())
+      .when(Boolean(quoteRow), (e) => e.child(quoteRow))
+      .when(Boolean(trimmed), (e) => e.child(promptBody()))
+      .children([images(run.images, null, run.id, c)].filter(Boolean))
+    : null;
   return v_flex().id(`delegation-prompt-row-${run.id}`).w_full()
     .on_hover((h, cx) => c.setHover?.(`prompt-${run.id}`, h, cx))
     .child(railRow({
@@ -944,10 +944,9 @@ export function delegationPrompt(r, c) {
           metaTip: run.ts ? absTime(run.ts) : null,
           tags,
           actions: acts,
-          endActions: true,
           c,
         }),
-        h_flex().w_full().items_start().child(bubble),
+        hasBubbleContent ? h_flex().w_full().items_start().child(bubble) : null,
       ],
     }));
 }
@@ -1021,8 +1020,10 @@ export function delegationReply(r, c) {
   const controls = sessionLifecycle(run, session, c, Boolean(r.latest));
   // The avatar sits in the rail's own slot (x = 0); only this compact name
   // capsule jumps to the session — clicking the row or its avatar does nothing.
-  const speakerPill = h_flex().id(`delegation-${run.id}`).flex_none().h(24).px(7).gap(4).items_center().rounded(6)
-    .when(jumpable, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+  // Its text aligns on the x = 38 content axis: no padding when flat, and a
+  // capsule whose 6 px padding is compensated by -ml when it is clickable.
+  const speakerPill = h_flex().id(`delegation-${run.id}`).flex_none().h(24).px(jumpable ? 6 : 0).gap(4).items_center().rounded(6)
+    .when(jumpable, (e) => e.ml(-6).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => c.peekDelegation?.(run.sessionId, cx)))
     .child(div().flex_none().text_size(12).font_semibold().text_color(t.foreground).child(replyLabel(run)));
   // Session controls sit right beside the turn's own metadata — a wide pane must
@@ -1051,7 +1052,7 @@ export function delegationReply(r, c) {
   // code block, multi-line prose or a live stream; a short line stays snug.
   const wide = Boolean(blocked || folded
     || (rich && run.blocks.some((b) => b.type === "code" || b.type === "mermaid")))
-    || body.text.includes("\n") || body.text.length > 120;
+    || body.text.includes("\n") || body.text.length > 120 || body.live;
   const maxW = contentW(c);
   const bubbleCtx = { ...c, colW: Math.max(200, maxW - 28) };
   const bodyEl = body.text.trim()

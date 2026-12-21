@@ -292,8 +292,8 @@ export function buildRows(items, state, runs = []) {
       continue;
     }
     flush();
-    // Once a Delegation Run exists the Primary Agent names itself: the reply
-    // row carries `speaker`, and cards.js draws its lightweight header.
+    // Once a Delegation Run exists the Primary Agent names itself: `markTurnHeads`
+    // marks each turn's opening row with `speaker`; cards.js draws its header.
     pushPrimary({ id: it.id, kind: "item", item: it });
   }
   flush();

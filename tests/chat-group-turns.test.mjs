@@ -580,7 +580,7 @@ test("a reload reattaches the Group Member's warm host without replaying its his
     "the host's own history is never replayed as a new Member Turn");
 });
 
-test("another Group Chat's member and a promoted member are never taken back or killed", async () => {
+test("another Group Chat's member is never taken back or killed", async () => {
   const otherGroup = memberTerminal({ "herdr-chat.chat": "s-1", "herdr-chat.role": "group-member", "herdr-chat.group": "g-2" });
   const runtime = loadConnection({
     config: { host: "/app/bin/herdr-chat-host.mjs", node: "/opt/node", hc: "/opt/hc", codex: "codex" },
@@ -621,6 +621,7 @@ test("a Group Member's own login shell on the name is cleared, and a name_taken 
     onHc: (argv) => { if (argv[0] === "run") ran = true; },
     hcResults: [
       { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named s-1"}}' },
+      { code: 0, stdout: "", stderr: "" },
       { code: 0, stdout: JSON.stringify({ address: "t-member" }), stderr: "" },
     ],
   });

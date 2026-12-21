@@ -1466,6 +1466,7 @@ test("a killed squatter that races the launch is cleared once and the host retri
     onHc: (argv) => { if (argv[0] === "run") ran = true; },
     hcResults: [
       { code: 1, stdout: "", stderr: 'couldn\'t start the host: {"error":{"kind":"name_taken","message":"a live terminal is already named \\"s-b0bb23a1\\""}}' },
+      { code: 0, stdout: "", stderr: "" },
       { code: 0, stdout: JSON.stringify({ address: "t-parent child" }), stderr: "" },
     ],
   });
@@ -1543,18 +1544,20 @@ test("a restored session whose provider changed launches its own host instead of
   const runtime = loadRuntime({
     config: config({ codex: "codex", claude: "claude" }),
     agents: [{ key: "codex", installed: true }, { key: "claude", installed: true }],
-    registryEntry: (id, { address }) => address ? liveEntry(id, address) : null,
+    registryEntry: (id, { address }) => liveEntry(id, address ?? "t-live"),
     terminals: () => [liveHost()],
   });
   const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
 
   const host = await adapter.startHost({ id: LIVE_ID, provider: "claude", label: "claude #1", onUpdate() {} });
 
+  assert.equal(runtime.reattachTarget(liveEntry(LIVE_ID), { chat: LIVE_ID, role: "subagent", provider: "claude" }), null,
+    "a live host recorded for another provider is refused before reattach");
   assert.notEqual(host.address, "t-live", "the codex host is not taken for a claude session");
   const run = runtime.started.find((argv) => argv[0] === "run");
   assert.equal(run[run.indexOf("--provider") + 1], "claude");
-  assert.ok(runtime.started.some((argv) => argv[0] === "kill" && argv[1] === "t-live"),
-    "the old provider's leftover is cleared so `--name` is free");
+  assert.deepEqual(runtime.started.map((argv) => argv[0]), ["kill", "run"],
+    "the old provider's leftover is cleared so `--name` is free, then claude launches");
 });
 
 test("a snapshot from an exited host is not reattached: the leftover is cleared and a fresh host starts", async () => {
@@ -1597,4 +1600,5 @@ test("a host that says bye during the probe fails fast, without leaking a hostEx
     "a probe that never became healthy never tells the parent its Host exited");
   assert.deepEqual(runtime.started.map((argv) => argv[0]).filter((op) => op === "kill" || op === "run"),
     ["kill", "run"]);
+  assert.ok(runtime.clock.value < 5000, "a bye fails the probe fast instead of waiting out the 5 s deadline");
 });

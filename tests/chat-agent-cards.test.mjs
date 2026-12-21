@@ -5,6 +5,7 @@ import test from "node:test";
 import { findMatches } from "../mods/chat/find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "../mods/chat/rows.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
+import { allNodes, allText, fakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, status = "done", extra = {}) => ({
@@ -88,64 +89,18 @@ test("interleaved child user messages do not split the parent agent phase or set
   ]);
 });
 
-function fakeElement() {
-  const node = { _children: [], _props: {}, onClick: null };
-  const builder = new Proxy(node, {
-    get(target, method) {
-      if (method in target) return target[method];
-      if (method === "id") return (value) => { target._id = value; return builder; };
-      if (method === "child") return (value) => { target._children.push(value); return builder; };
-      if (method === "children") return (values) => { target._children.push(...values); return builder; };
-      if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
-      if (method === "toJSON") return undefined;
-      return (...args) => { target._props[method] = args; return builder; };
-    },
-  });
-  return builder;
-}
-
-function allNodes(value, out = []) {
-  if (!value || typeof value !== "object") return out;
-  if (Array.isArray(value)) {
-    for (const child of value) allNodes(child, out);
-  } else {
-    out.push(value);
-    allNodes(value._children, out);
-  }
-  return out;
-}
-
-function allText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(allText).join(" ");
-  if (!value || typeof value !== "object") return "";
-  return [value._children, value._props?.child].map(allText).join(" ");
-}
-
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
 const richBlocks = [];
-const cards = new Function(
-  "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
-  "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "latestAgentTool", "SPACE",
-  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  // cards.js imports `markdown` from rich.js; this shim keeps it self-contained.
-  `const markdown = (id, text) => { const el = div(); el.child("markdown:" + text); return el; };\n${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, delegationReply };`,
-)(
-  fakeElement, fakeElement, fakeElement, () => "", () => "#000000", (value) => value, String, (ms) => `${ms}ms`, fakeElement,
-  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`,
-  String, String, () => [], (size) => { const el = fakeElement(); el.child(`spinner:${size}`); return el; }, fakeElement,
-  String, (value) => value, { codex: "Codex" },
-  (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  (provider, t) => t?.accent ?? null,
-  (it) => { richBlocks.push(it); const el = fakeElement(); el.child(`rich-blocks:${it.id}`); return el; },
-  () => fakeElement(), () => fakeElement(), () => fakeElement(),
-  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool,
-  { slot: 20, slotGap: 4, card: 6, lineH: 22 },
-  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
-);
+const cards = loadCards({
+  alpha: () => "#000000",
+  duration: (ms) => `${ms}ms`,
+  typedText: String,
+  unwrapHc: (value) => value,
+  blocks: (it) => { richBlocks.push(it); return fakeElement().child(`rich-blocks:${it.id}`); },
+  markdown: (id, text) => fakeElement().child(`markdown:${text}`),
+  outputBox: () => fakeElement(),
+  textDiff: () => fakeElement(),
+  SPACE: { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+}, ["row", "delegationReply"]);
 
 test("the live agent phase and an expanded active agent keep long lists scrollable", () => {
   const phaseWellState = { top: 120, contentH: 600, follow: true, active: true };

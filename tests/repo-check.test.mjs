@@ -5,8 +5,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  checkAvoidIdentifiers,
   checkGpuiFile,
   checkTestFilenames,
+  modsToCheck,
   parseAvoidTerms,
   runStaticChecks,
 } from "../scripts/check.mjs";
@@ -23,10 +25,59 @@ test("parseAvoidTerms extracts every _Avoid_ term from GLOSSARY.md", async () =>
 
 test("checkTestFilenames rejects forbidden glossary terms and accepts canonical test names", () => {
   const avoid = ["harness", "sub-session", "subtask", "worker chat"];
-  const bad = checkTestFilenames(["autonomous-harness.mjs", "sub-session.test.mjs", "worker-chat.test.mjs"], avoid);
-  assert.equal(bad.length, 3);
-  const good = checkTestFilenames(["autonomous-test-fixture.mjs", "chat-delegation-controller.test.mjs"], avoid);
+  const bad = checkTestFilenames(["autonomous-harness.mjs", "helpers/cards-harness.mjs", "sub-session.test.mjs", "worker-chat.test.mjs"], avoid);
+  assert.equal(bad.length, 4);
+  const good = checkTestFilenames(["autonomous-test-fixture.mjs", "helpers/chat-cards-fixture.mjs", "chat-delegation-controller.test.mjs"], avoid);
   assert.deepEqual(good, []);
+});
+
+test("checkAvoidIdentifiers flags forbidden glossary terms in DOM IDs and declarations while allowing canonical and protocol names", async () => {
+  const glossary = await readFile(path.join(ROOT, "GLOSSARY.md"), "utf8");
+  const avoid = parseAvoidTerms(glossary);
+
+  const violations = checkAvoidIdentifiers("mods/chat/sample.js", `
+    const subSession = 1;
+    function renderThread() {
+      return div().id("delegation-card-1").child(div().id(\`thread-row-\${subSession}\`));
+    }
+    class HarnessRunner {}
+    const groupRoom = "x";
+  `, avoid);
+  assert.equal(violations.length, 6);
+  assert.ok(violations.some((msg) => msg.includes('identifier "subSession"')));
+  assert.ok(violations.some((msg) => msg.includes('identifier "renderThread"')));
+  assert.ok(violations.some((msg) => msg.includes('element id "delegation-card-1"')));
+  assert.ok(violations.some((msg) => msg.includes('element id "thread-row-"')));
+  assert.ok(violations.some((msg) => msg.includes('identifier "HarnessRunner"')));
+  assert.ok(violations.some((msg) => msg.includes('identifier "groupRoom"')));
+
+  const clean = checkAvoidIdentifiers("mods/chat/sample.js", `
+    // comments may mention thread or delegation card without failing
+    const room = 24;
+    const dispatch = () => {};
+    const delegatedSession = { id: "s-1" };
+    const receiverThreadIds = args?.receiverThreadIds ?? [];
+    function renderDelegationReply(run) {
+      return div().id(\`delegation-bubble-\${run.id}\`);
+    }
+  `, avoid);
+  assert.deepEqual(clean, []);
+});
+
+test("modsToCheck always includes mods/chat plus changed non-ide mods only", () => {
+  const existing = ["mods/chat", "mods/new-chat", "mods/wb-search", "mods/ide-editor"];
+  assert.deepEqual(
+    modsToCheck(["README.md", "mods/ide-editor/main.js"], existing),
+    ["mods/chat"],
+  );
+  assert.deepEqual(
+    modsToCheck(["mods/wb-search/indexer.mjs", "mods/new-chat/main.js", "mods/wb-search/main.js", "mods/ide-editor/main.js"], existing),
+    ["mods/chat", "mods/new-chat", "mods/wb-search"],
+  );
+  assert.deepEqual(
+    modsToCheck(["mods/deleted-mod/main.js"], existing),
+    ["mods/chat"],
+  );
 });
 
 test("checkGpuiFile flags ScrollHandle allocation inside render() and async GPUI event handlers", () => {

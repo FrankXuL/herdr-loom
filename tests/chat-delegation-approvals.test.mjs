@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { DelegationController, markDelegationPromoted } from "../mods/chat/delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
+import { allNodes, allText, CARDS_SOURCE as cardsSource, fakeElement, loadCards, loadUtil } from "./helpers/chat-cards-fixture.mjs";
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",
@@ -356,81 +357,24 @@ test("a Delegated Session without a warm host is refused promotion instead of op
 
 // ---- the timeline card -------------------------------------------------------
 
-function fakeElement() {
-  const node = { _isEl: true, _parented: false, _children: [], _props: {} };
-  const attach = (value) => {
-    if (value && value._isEl) {
-      if (value._parented) throw new Error("element was already added to a parent; elements are single-use values");
-      value._parented = true;
-    }
-    node._children.push(value);
-  };
-  const builder = new Proxy(node, {
-    get(target, method) {
-      if (method in target) return target[method];
-      if (method === "id") return (value) => { target._id = value; return builder; };
-      if (method === "child") return (value) => { attach(value); return builder; };
-      if (method === "children") return (values) => { for (const value of values ?? []) attach(value); return builder; };
-      if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
-      if (method === "on_click") return (callback) => { target.onClick = callback; return builder; };
-      if (method === "toJSON") return undefined;
-      return (...args) => { target._props[method] = args; return builder; };
-    },
-  });
-  return builder;
-}
-
-function allNodes(value, out = []) {
-  if (!value || typeof value !== "object") return out;
-  if (Array.isArray(value)) {
-    for (const child of value) allNodes(child, out);
-  } else {
-    out.push(value);
-    allNodes(value._children, out);
-  }
-  return out;
-}
-
-function allText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(allText).join(" ");
-  if (!value || typeof value !== "object") return "";
-  return [value._children, value._props?.child].map(allText).join(" ");
-}
-
-// util.js is a GPUI module too: load the real per-provider tint map with stubs.
-const utilSource = await readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8");
-const { providerTint } = new Function(
-  "svg", "image", "div", "h_flex", "appHome", "exec", "readTextFile", "settings", "setShared", "shared", "randomBytes", "randomUUID",
-  `${utilSource.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "")}\nreturn { providerTint };`,
-)(
-  () => ({}), () => ({}), () => ({}), () => ({}), () => "/app", async () => ({ code: 0, stdout: "[]" }),
-  async () => null, () => ({}), () => {}, () => undefined, () => "ab", () => "cd",
-);
-
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
-const cardsModule = new Function(
-  "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
-  "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
-  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
-) (
-  fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}/${amount}`, (s) => s, String, String, fakeElement,
-  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
-  String, String, () => [], () => {}, fakeElement, String, (s) => s, { codex: "Codex" },
-  (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
+const { providerTint } = loadUtil();
+const cardsModule = loadCards({
+  spinner: () => {},
+  typedText: String,
+  unwrapHc: (s) => s,
   providerTint,
-  () => fakeElement(), () => fakeElement(),
-  (key, lines) => { const el = fakeElement(); el.child(`diffview:${key}:${lines.length}`); return el; },
-  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  (id, text) => { const el = fakeElement(); el.child(text); return el; },
-  (key, text) => { const el = fakeElement(); el.child(`textdiff:${key}:${text}`); return el; },
-  () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22 },
-  "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
-  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
-);
+  blocks: () => fakeElement(),
+  diffView: (key, lines) => fakeElement().child(`diffview:${key}:${lines.length}`),
+  outputBox: () => fakeElement(),
+  textDiff: (key, text) => fakeElement().child(`textdiff:${key}:${text}`),
+  defaultOpen: () => false,
+  groupCards: () => [],
+  groupSummary: () => ({}),
+  SPACE: { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  QUOTE_HEADER: "--- Quote · ",
+  parseQuotedMessage: (text) => ({ quotes: [], instruction: text }),
+  quoteChipLabel: () => "",
+}, ["row"]);
 
 // One Delegation Run renders as its reply turn (the prompt bubble is covered by
 // the rendering seam in chat-delegation-rows.test.mjs); lifecycle controls ride

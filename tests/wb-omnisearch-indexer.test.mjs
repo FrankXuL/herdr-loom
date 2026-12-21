@@ -25,8 +25,13 @@ function protoBytes(number, value) {
   return Buffer.concat([varint((number << 3) | 2), varint(payload.length), payload]);
 }
 
-async function markUnread(file, mtimeMs) {
-  await utimes(file, new Date(0), new Date(mtimeMs));
+function readTracker() {
+  const reads = [];
+  return {
+    reads,
+    onReadFile: (file) => reads.push(file),
+    reset() { reads.length = 0; },
+  };
 }
 
 function codexRollout({ id, cwd, text, parentThreadId }) {
@@ -369,12 +374,15 @@ test("skipped Codex subagents are cached, hidden, and re-evaluated after edits o
   const options = { appHome, home, env: {} };
   await writeFile(sessionRef, codexRollout({ id, cwd, text: "hidden subagent phrase" , parentThreadId: "parent-thread" }));
   await utimes(sessionRef, fixedMtime, fixedMtime);
-  await indexSessions(options);
+  const tracker = readTracker();
+  await indexSessions({ ...options, onReadFile: tracker.onReadFile });
+  assert.deepEqual(tracker.reads, [sessionRef]);
 
-  await markUnread(sessionRef, fixedMtime.getTime());
-  await indexSessions(options);
-  assert.equal((await stat(sessionRef)).atimeMs, 0, "a cached skipped rollout must not be read again");
-  assert.deepEqual(await searchSessions({ ...options, query: "hidden subagent phrase" }), []);
+  tracker.reset();
+  await indexSessions({ ...options, onReadFile: tracker.onReadFile });
+  assert.deepEqual(tracker.reads, [], "a cached skipped rollout must not be read again");
+  assert.deepEqual(await searchSessions({ ...options, query: "hidden subagent phrase", onReadFile: tracker.onReadFile }), []);
+  assert.deepEqual(tracker.reads, []);
 
   await writeFile(sessionRef, codexRollout({ id, cwd, text: "promoted subagent phrase" }));
   await utimes(sessionRef, fixedMtime, new Date("2001-01-02T00:00:00Z"));
@@ -429,22 +437,22 @@ test("Codex sidecar title and update time changes update metadata without reread
   assert.deepEqual((await searchSessions({ ...options, query: "shared" })).map((row) => row.sessionId), [secondId, firstId]);
   assert.equal((await searchSessions({ ...options, query: "firstonly" }))[0].title, "Shared Firstonly");
 
-  await markUnread(firstRollout, oldMtime.getTime());
+  const tracker = readTracker();
   await writeFile(indexFile, indexRows("Shared Newonly", "2023-01-01T00:00:00.000Z"));
-  const renamed = await searchSessions({ ...options, query: "shared" });
+  const renamed = await searchSessions({ ...options, query: "shared", onReadFile: tracker.onReadFile });
   assert.deepEqual(renamed.map((row) => row.sessionId), [firstId, secondId], "sidecar updated_at must affect result ordering");
   assert.equal(renamed[0].title, "Shared Newonly");
-  assert.deepEqual(await searchSessions({ ...options, query: "firstonly" }), []);
-  assert.equal((await searchSessions({ ...options, query: "newonly" }))[0].sessionId, firstId);
-  assert.equal((await stat(firstRollout)).atimeMs, 0, "sidecar-only changes must not reread the rollout body");
+  assert.deepEqual(await searchSessions({ ...options, query: "firstonly", onReadFile: tracker.onReadFile }), []);
+  assert.equal((await searchSessions({ ...options, query: "newonly", onReadFile: tracker.onReadFile }))[0].sessionId, firstId);
+  assert.deepEqual(tracker.reads, [], "sidecar-only changes must not reread the rollout body");
 
-  await markUnread(firstRollout, oldMtime.getTime());
+  tracker.reset();
   await writeFile(indexFile, jsonl({ id: secondId, title: "Shared Secondonly", updated_at: "2022-01-01T00:00:00.000Z" }));
-  const afterTitleRemoval = await searchSessions({ ...options, query: "codex body marker" });
+  const afterTitleRemoval = await searchSessions({ ...options, query: "codex body marker", onReadFile: tracker.onReadFile });
   assert.deepEqual(afterTitleRemoval.map((row) => row.sessionId), [secondId, firstId],
     "removing sidecar metadata must clear its title and restore the rollout timestamp");
-  assert.deepEqual(await searchSessions({ ...options, query: "newonly" }), []);
-  assert.equal((await stat(firstRollout)).atimeMs, 0, "deleting sidecar metadata must not reread the rollout body");
+  assert.deepEqual(await searchSessions({ ...options, query: "newonly", onReadFile: tracker.onReadFile }), []);
+  assert.deepEqual(tracker.reads, [], "deleting sidecar metadata must not reread the rollout body");
 });
 
 test("legacy SQLite records sync Codex sidecar changes through the LIKE fallback", async (t) => {
@@ -489,19 +497,19 @@ test("legacy SQLite records sync Codex sidecar changes through the LIKE fallback
   database.close();
   const options = { appHome, home, env: {}, provider: "codex" };
 
-  await markUnread(sessionRef, oldMtime.getTime());
-  assert.equal((await searchSessions({ ...options, query: "newtitle" }))[0].title, "Sidecar Newtitle");
-  assert.deepEqual(await searchSessions({ ...options, query: "oldtitle" }), []);
-  assert.equal((await searchSessions({ ...options, query: "actual source body" })).length, 1,
+  const tracker = readTracker();
+  assert.equal((await searchSessions({ ...options, query: "newtitle", onReadFile: tracker.onReadFile }))[0].title, "Sidecar Newtitle");
+  assert.deepEqual(await searchSessions({ ...options, query: "oldtitle", onReadFile: tracker.onReadFile }), []);
+  assert.equal((await searchSessions({ ...options, query: "actual source body", onReadFile: tracker.onReadFile })).length, 1,
     "a legacy row must be reparsed once to migrate its mixed rollout and sidecar signature");
-  assert.equal((await searchSessions({ ...options, query: "legacy stored body" })).length, 0);
-  assert.notEqual((await stat(sessionRef)).atimeMs, 0, "legacy signature migration reads the rollout once");
+  assert.equal((await searchSessions({ ...options, query: "legacy stored body", onReadFile: tracker.onReadFile })).length, 0);
+  assert.deepEqual(tracker.reads, [sessionRef], "legacy signature migration reads the rollout once");
 
-  await markUnread(sessionRef, oldMtime.getTime());
+  tracker.reset();
   await writeFile(indexFile, "");
-  assert.deepEqual(await searchSessions({ ...options, query: "newtitle" }), []);
-  assert.equal((await searchSessions({ ...options, query: "actual source body" })).length, 1);
-  assert.equal((await stat(sessionRef)).atimeMs, 0, "title removal from a legacy database must not reread the rollout");
+  assert.deepEqual(await searchSessions({ ...options, query: "newtitle", onReadFile: tracker.onReadFile }), []);
+  assert.equal((await searchSessions({ ...options, query: "actual source body", onReadFile: tracker.onReadFile })).length, 1);
+  assert.deepEqual(tracker.reads, [], "title removal from a legacy database must not reread the rollout");
 });
 
 test("Codex sidecar titles override rollout labels and empty sessions follow title additions and removals", async (t) => {
@@ -538,14 +546,13 @@ test("Codex sidecar titles override rollout labels and empty sessions follow tit
   const firstTitle = await searchSessions({ ...options, query: "global first" });
   assert.equal(firstTitle.length, 1, "the global sidecar title should override the rollout label");
   assert.equal(firstTitle[0].title, "Global First Label");
-  await Promise.all([namedRollout, emptyRollout].map((file) => markUnread(file, oldMtime.getTime())));
+  const tracker = readTracker();
   await writeFile(indexFile, sidecar("Global Renamed Label", null));
-  const renamedTitle = await searchSessions({ ...options, query: "global renamed" });
+  const renamedTitle = await searchSessions({ ...options, query: "global renamed", onReadFile: tracker.onReadFile });
   assert.equal(renamedTitle.length, 1);
   assert.equal(renamedTitle[0].title, "Global Renamed Label");
-  assert.deepEqual(await searchSessions({ ...options, query: "empty temporary" }), []);
-  assert.equal((await stat(namedRollout)).atimeMs, 0);
-  assert.equal((await stat(emptyRollout)).atimeMs, 0);
+  assert.deepEqual(await searchSessions({ ...options, query: "empty temporary", onReadFile: tracker.onReadFile }), []);
+  assert.deepEqual(tracker.reads, []);
 
   const sqlite = await import("node:sqlite");
   const database = new sqlite.DatabaseSync(path.join(appHome, "data", "quartz", "omnisearch.db"));
@@ -555,12 +562,12 @@ test("Codex sidecar titles override rollout labels and empty sessions follow tit
   assert.equal(database.prepare("SELECT count(*) AS count FROM sessions_fts WHERE rowid = ?").get(emptyRow.rowid).count, 0);
   database.close();
 
-  await markUnread(emptyRollout, oldMtime.getTime());
+  tracker.reset();
   await writeFile(indexFile, sidecar("Global Renamed Label", "Empty Restored Label"));
-  const restoredTitle = await searchSessions({ ...options, query: "empty restored" });
+  const restoredTitle = await searchSessions({ ...options, query: "empty restored", onReadFile: tracker.onReadFile });
   assert.equal(restoredTitle.length, 1);
   assert.equal(restoredTitle[0].title, "Empty Restored Label");
-  assert.equal((await stat(emptyRollout)).atimeMs, 0, "adding a title to a cached empty session must not reread the rollout");
+  assert.deepEqual(tracker.reads, [], "adding a title to a cached empty session must not reread the rollout");
 });
 
 test("archive indexer strips injected context blocks, heals polluted cached rows, and returns updatedAt", async (t) => {
@@ -603,11 +610,10 @@ test("archive indexer strips injected context blocks, heals polluted cached rows
   database.prepare("UPDATE sessions SET title = ?, first_message = ? WHERE session_ref = ?")
     .run("<system-reminder>poisoned</system-reminder>", "<system-reminder>poisoned</system-reminder>", claudeFile);
   database.close();
-  await Promise.all([claudeFile, piFile].map((file) => markUnread(file, oldMtime.getTime())));
-
-  const healed = await searchSessions({ appHome, home, env: {}, query: "optimize SQLite" });
+  const tracker = readTracker();
+  const healed = await searchSessions({ appHome, home, env: {}, query: "optimize SQLite", onReadFile: tracker.onReadFile });
   assert.equal(healed.length, 1);
   assert.doesNotMatch(healed[0].title ?? "", /system-reminder/i);
   assert.doesNotMatch(healed[0].snippet, /system-reminder/i);
-  assert.equal((await stat(piFile)).atimeMs, 0, "clean cached sessions are not reread during poisoned-row healing");
+  assert.deepEqual(tracker.reads, [claudeFile], "clean cached sessions are not reread during poisoned-row healing");
 });

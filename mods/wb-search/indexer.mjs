@@ -109,7 +109,8 @@ function safeJson(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-async function* jsonl(file) {
+async function* jsonl(file, onReadFile) {
+  onReadFile?.(file);
   const input = createReadStream(file, { encoding: "utf8" });
   const lines = createInterface({ input, crlfDelay: Infinity });
   try {
@@ -201,7 +202,7 @@ function historyRoots(provider, options) {
   });
 }
 
-async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, fallbackCwd = null, fallbackTitle = null, fallbackUpdatedAt = null) {
+async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, fallbackCwd = null, fallbackTitle = null, fallbackUpdatedAt = null, onReadFile = null) {
   const turns = [];
   const seen = new Map();
   let cwd = fallbackCwd;
@@ -213,7 +214,7 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
   let hasCodexUserEvent = false;
   let subagent = false;
   const pendingTurns = [];
-  for await (const row of jsonl(sourceRef)) {
+  for await (const row of jsonl(sourceRef, onReadFile)) {
     const rowUpdatedAt = timestampMs(row.updated_at ?? row.created_at ?? row.timestamp ?? row.occurredAt);
     if (rowUpdatedAt != null) {
       updatedAt = Math.max(updatedAt, rowUpdatedAt);
@@ -577,19 +578,19 @@ async function readAgyHistory(profileRoot, id) {
   return { cwd, title };
 }
 
-async function readSession(provider, descriptor, stat) {
+async function readSession(provider, descriptor, stat, onReadFile = null) {
   const driver = provider.history.driver;
   if (driver === "codex-jsonl") {
-    return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, descriptor.title, descriptor.updatedAt);
+    return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, descriptor.title, descriptor.updatedAt, onReadFile);
   }
   if (driver === "myflicker-jsonl") {
     const fallbackCwd = await myflickerLockCwd(descriptor.sessionRef);
-    return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, fallbackCwd);
+    return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, fallbackCwd, null, null, onReadFile);
   }
-  if (driver !== "agy-jsonl") return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat);
+  if (driver !== "agy-jsonl") return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, null, null, onReadFile);
   const fallback = await readAgyHistory(descriptor.profileRoot, descriptor.id);
   const data = descriptor.transcriptRef
-    ? await readJsonlSession(provider, descriptor.sessionRef, descriptor.transcriptRef, driver, stat, fallback.cwd, fallback.title)
+    ? await readJsonlSession(provider, descriptor.sessionRef, descriptor.transcriptRef, driver, stat, fallback.cwd, fallback.title, null, onReadFile)
     : null;
   const databaseData = data ? null : await readAgyDatabase(descriptor.profileRoot, descriptor.id);
   const turns = data
@@ -724,7 +725,7 @@ function syncCodexMetadata(database, previous, descriptor, stat) {
 }
 
 /** Incrementally index configured local history sessions into appHome's SQLite database. */
-async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedir(), env = process.env } = {}) {
+async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedir(), env = process.env, onReadFile = null } = {}) {
   const { database } = await openIndex(appHome);
   const stats = { indexed: 0, updated: 0, skipped: 0, removed: 0 };
   try {
@@ -770,7 +771,7 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
             stats.skipped += 1;
             continue;
           }
-          const record = await readSession(provider, descriptor, stat);
+          const record = await readSession(provider, descriptor, stat, onReadFile);
           if (provider.history.driver === "myflicker-jsonl" && !record.skip) {
             const id = `${record.sessionId}|${record.cwd ?? ""}`;
             if (myflickerIds.has(id)) continue;
@@ -847,10 +848,10 @@ async function normalizedFilterCwd(value) {
 }
 
 /** Search indexed sessions. Each call first refreshes records whose file metadata changed. */
-export async function searchSessions({ query = "", cwd, provider = "all", limit = 50, appHome = DEFAULT_APP_HOME(), home = os.homedir(), env = process.env } = {}) {
+export async function searchSessions({ query = "", cwd, provider = "all", limit = 50, appHome = DEFAULT_APP_HOME(), home = os.homedir(), env = process.env, onReadFile = null } = {}) {
   const max = Number(limit);
   if (!Number.isSafeInteger(max) || max < 1) throw new Error("limit must be a positive integer");
-  await indexSessions({ appHome, home, env });
+  await indexSessions({ appHome, home, env, onReadFile });
   const needle = String(query ?? "").trim();
   const terms = termsFor(needle);
   const kind = String(provider ?? "all").toLowerCase();

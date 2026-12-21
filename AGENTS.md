@@ -6,7 +6,7 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 ## Domain language & ADRs
 
 - Read `GLOSSARY.md` and relevant `docs/adr/` files before changing Chat or delegation behavior.
-- Use exact glossary terms: **Chat**, **Primary Agent**, **Delegated Session**, **Delegation Run**, **Quote Chip**, **Provider Runtime** (avoid synonyms explicitly listed under `_Avoid_`).
+- Use exact canonical terms from `GLOSSARY.md` and avoid every term listed under `_Avoid_`.
 - Surface and confirm any change that contradicts an accepted ADR (`docs/adr/*`) rather than silently bypassing it.
 
 ## Architecture & hard boundaries
@@ -36,8 +36,9 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 - Node unit tests: `node --test tests/*.test.mjs` (or `node --test tests/<file>.test.mjs` while iterating).
 - Python script tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
 - Herdr mod validation (when `herdr-app` is installed): `herdr-app check mods/<mod>`.
+- Local reinstall with native Chat enabled: `sh scripts/install-quartz.sh --integrations chat`.
 - Keep working-draft notes in `docs/dev/` out of unrelated feature/fix commits.
-- **Primary workspace & worktree workflow**: Keep the primary checkout clean on the latest `main` (`git pull --ff-only origin main`). Do all feature, bug-fix, and experiment development in a dedicated `git worktree` (for example `git worktree add ../herdr-quartz-<topic> -b <branch> main`); integrate back into `main` only after verification passes, then prune the temporary worktree.
+- **Primary workspace & worktree workflow**: Keep the primary checkout clean on the latest `main` (`git pull --ff-only origin main`). Do all feature, bug-fix, and experiment development in a dedicated `git worktree` (for example `git worktree add ../herdr-loom-<topic> -b <branch> main`); integrate back into `main` only after verification passes, then prune the temporary worktree.
 - Commit identity for this repository is `FrankXuL <FrankXuL@users.noreply.github.com>`.
 
 ## Agent skills

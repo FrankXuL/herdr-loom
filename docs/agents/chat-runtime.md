@@ -13,6 +13,7 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 - **Client-only networking**: `net` and `websocket` in `gpui-shell` expose `connect()` only (no listening TCP/WS/HTTP server). Use `fs/promises`, atomic CAS `writeTextFile`, and `herdr.watchFolder()` for local host-to-client IPC.
 - **`watchFolder()` quota**: Shared across all mods with an app-wide cap of 64 watched folders. Start watches only when actively needed and call `watch.cancel()` immediately when disabled or on `View.close()`.
 - **Synchronous `Context` vs `AsyncContext`**: The `cx` passed to click handlers, `control()`, `clientCommand()`, and `nextCommand()` expires at the first `await`. Wrap every async UI action in `cx.spawn(async (cx) => ...)` and use only that callback's `AsyncContext` after awaiting.
+- **Single-use linear GPUI elements**: Every GPUI element (`div()`, `h_flex()`, `v_flex()`, `icon()`) can be attached to a parent at most once. Construct branch-specific elements lazily inside the branch that attaches them (or via a factory helper), never upfront before branching.
 - **`writeTextFile` CAS**: Expects the exact previous file content (or `null` for create) and rejects on stale snapshots; serialize per-file writes or retry reads before rewriting instead of using bare `catch {}`.
 
 ## Bundled Host & Provider Contracts

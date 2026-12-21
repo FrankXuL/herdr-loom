@@ -8,6 +8,7 @@ import { QUOTE_HEADER, parseQuotedMessage } from "../mods/chat/delegation.js";
 import { stripClientEnvelopes } from "../mods/chat/autonomous-delegation.js";
 import { stripGroupContext } from "../mods/chat/group-context.js";
 import { readableMemberText } from "../mods/chat/group-controller.js";
+import { fakeElement, isFakeElement, loadCards as loadCardsFixture } from "./helpers/chat-cards-fixture.mjs";
 
 const ENVELOPE = [
   '[[herdr:group-context v=1 mode=full member="codex #1" entries=2 omitted=0]]',
@@ -132,37 +133,14 @@ test("Composer recall in a member's Peek shows the prompt without the envelope",
 
 // ── the rendered chip ────────────────────────────────────────────────────────
 
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
-const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
-
-class FakeElement {
-  constructor() { this.childNodes = []; this.idValue = null; }
-  id(value) { this.idValue = value; return this; }
-  child(value) { this.childNodes.push(value); return this; }
-  children(values) { this.childNodes.push(...(values ?? [])); return this; }
-  when(condition, build) { return condition ? build(this) : this; }
-
-  static new() {
-    return new Proxy(new FakeElement(), {
-      get(target, property, receiver) {
-        if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
-        if (typeof property === "string") return () => receiver;
-        return undefined;
-      },
-    });
-  }
-}
-
-const element = () => FakeElement.new();
-const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const texts = (node, out = []) => {
   if (typeof node === "string") out.push(node);
-  else if (node instanceof FakeElement) for (const child of node.childNodes) texts(child, out);
+  else if (isFakeElement(node)) for (const child of node.childNodes) texts(child, out);
   else if (Array.isArray(node)) for (const child of node) texts(child, out);
   return out;
 };
 const walk = (node, out = []) => {
-  if (node instanceof FakeElement) {
+  if (isFakeElement(node)) {
     out.push(node);
     for (const child of node.childNodes) walk(child, out);
   } else if (Array.isArray(node)) for (const child of node) walk(child, out);
@@ -170,23 +148,30 @@ const walk = (node, out = []) => {
 };
 
 function loadCards() {
-  const stub = () => element();
-  return new Function(
-    "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money", "plural",
-    "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES", "providerIcon",
-    "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff",
-    "cardLive", "defaultOpen", "groupCards", "groupSummary", "latestAgentTool", "groupContextLabel", "SPACE",
-    "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel", "commandChips", "fileTarget", "latestActionLabel", "searchChips", "providerTint",
-    `${moduleBody(cardsSource)}\nreturn { user };`,
-  )(
-    stub, stub, stub, () => "0:00", () => "rgba(0,0,0,0.1)", (path) => path, (n) => String(n ?? 0), () => "1s", stub, stub, () => "$0",
-    plural, () => "now", (path) => path, () => [], stub, stub, (it, text) => text ?? it?.text ?? "", (text) => ({ from: null, text }),
-    {}, stub, stub, stub, stub, () => [], () => [], (id, text) => element().child(text), stub,
-    () => false, () => true, () => [], () => ({}), () => null,
-    (n) => (n > 0 ? `Group context · ${plural(n, "message")}` : "Group context"),
-    { bubble: { x: 12, y: 8, r: 10 }, lineH: 20, slot: 28, slotGap: 6 },
-    QUOTE_HEADER, parseQuotedMessage, () => "quoted", () => [], () => null, () => "", () => [], (provider, t) => t?.accent ?? null,
-  );
+  return loadCardsFixture({
+    absTime: () => "0:00",
+    alpha: () => "rgba(0,0,0,0.1)",
+    count: (n) => String(n ?? 0),
+    duration: () => "1s",
+    money: () => "$0",
+    relTime: () => "now",
+    PROVIDER_NAMES: {},
+    blocks: () => fakeElement(),
+    markdown: () => fakeElement(),
+    outputBox: () => fakeElement(),
+    textDiff: () => fakeElement(),
+    cardLive: () => false,
+    defaultOpen: () => true,
+    groupCards: () => [],
+    groupSummary: () => ({}),
+    latestAgentTool: () => null,
+    SPACE: { bubble: { x: 12, y: 8, r: 10 }, lineH: 20, slot: 28, slotGap: 6 },
+    quoteChipLabel: () => "quoted",
+    commandChips: () => [],
+    fileTarget: () => null,
+    latestActionLabel: () => "",
+    searchChips: () => [],
+  }, ["user"]);
 }
 
 test("the bubble draws the chip collapsed and expands to the injected block on a click", () => {

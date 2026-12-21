@@ -24,10 +24,36 @@ export function parseAvoidTerms(glossaryMarkdown) {
   return terms;
 }
 
+const IDENTIFIER_AVOID_EXCLUSIONS = new Set(["room", "dispatch"]);
+const PROTOCOL_IDENTIFIER_ALLOWLIST = new Set(["receiverThreadIds"]);
+
+function splitIdentifierTokens(value) {
+  return String(value ?? "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function matchAvoidTerm(tokens, normalized, rawLower, avoidTerms, { skipGeneric = false } = {}) {
+  for (const term of avoidTerms) {
+    if (skipGeneric && IDENTIFIER_AVOID_EXCLUSIONS.has(term)) continue;
+    const termTokens = term.split(/[^a-z0-9]+/).filter(Boolean);
+    const slug = termTokens.join("-");
+    const spaced = termTokens.join(" ");
+    const matched = termTokens.length === 1
+      ? tokens.includes(termTokens[0])
+      : normalized.includes(spaced) || rawLower.includes(slug);
+    if (matched) return term;
+  }
+  return null;
+}
+
 export function checkTestFilenames(filenames, avoidTerms) {
   const failures = [];
   for (const filename of filenames) {
-    const base = path.basename(filename).toLowerCase();
+    const normalizedPath = filename.replaceAll("\\", "/");
+    const base = path.basename(normalizedPath).toLowerCase();
     const stem = base.replace(/\.(?:test\.)?(?:[mc]?js|py|ts)$/i, "");
     const tokens = stem.split(/[^a-z0-9]+/).filter(Boolean);
     const normalized = tokens.join(" ");
@@ -39,11 +65,63 @@ export function checkTestFilenames(filenames, avoidTerms) {
         ? tokens.includes(termTokens[0])
         : normalized.includes(spaced) || stem.includes(slug);
       if (matched) {
-        failures.push(`tests/${filename}: filename uses GLOSSARY.md _Avoid_ term "${term}"`);
+        failures.push(`tests/${normalizedPath}: filename uses GLOSSARY.md _Avoid_ term "${term}"`);
       }
     }
   }
   return failures;
+}
+
+export function checkAvoidIdentifiers(relPath, source, avoidTerms) {
+  const failures = [];
+  const normalized = relPath.replaceAll("\\", "/");
+  const withoutComments = stripComments(source);
+  const seen = new Set();
+
+  for (const match of withoutComments.matchAll(/\.id\(\s*(["'`])([^"'`$]+?)(?:\1|\$\{)/g)) {
+    const idPrefix = match[2];
+    const tokens = splitIdentifierTokens(idPrefix);
+    const term = matchAvoidTerm(tokens, tokens.join(" "), idPrefix.toLowerCase(), avoidTerms, { skipGeneric: true });
+    if (term) {
+      const key = `id:${idPrefix}:${term}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        failures.push(`${normalized}: element id "${idPrefix}" uses GLOSSARY.md _Avoid_ term "${term}"`);
+      }
+    }
+  }
+
+  const clean = stripCommentsAndStrings(source);
+  for (const match of clean.matchAll(/\b(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+    const ident = match[1];
+    if (PROTOCOL_IDENTIFIER_ALLOWLIST.has(ident)) continue;
+    const tokens = splitIdentifierTokens(ident);
+    const term = matchAvoidTerm(tokens, tokens.join(" "), ident.toLowerCase(), avoidTerms, { skipGeneric: true });
+    if (term) {
+      const key = `decl:${ident}:${term}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        failures.push(`${normalized}: identifier "${ident}" uses GLOSSARY.md _Avoid_ term "${term}"`);
+      }
+    }
+  }
+
+  return failures;
+}
+
+export function modsToCheck(changedFiles, existingMods) {
+  const available = new Set(existingMods.map((entry) => entry.replaceAll("\\", "/")));
+  const selected = new Set();
+  if (available.has("mods/chat")) selected.add("mods/chat");
+  for (const file of changedFiles) {
+    const match = /^mods\/([^/]+)\//.exec(String(file).replaceAll("\\", "/"));
+    if (!match) continue;
+    const modName = match[1];
+    if (modName.startsWith("ide-")) continue;
+    const modPath = `mods/${modName}`;
+    if (available.has(modPath)) selected.add(modPath);
+  }
+  return [...selected].sort();
 }
 
 function advanceStringOrComment(source, index, { allowRegex = false } = {}) {
@@ -143,6 +221,22 @@ export function extractMethodBodies(source, methodNames) {
   return bodies;
 }
 
+function stripComments(source) {
+  let out = "";
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = advanceStringOrComment(source, i, { allowRegex: ch === "/" && canStartRegex(source, i) });
+    if (next > i) {
+      if (ch === "/" && (source[i + 1] === "/" || source[i + 1] === "*")) out += " ";
+      else out += source.slice(i, next);
+      i = next - 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function stripCommentsAndStrings(source) {
   let out = "";
   for (let i = 0; i < source.length; i++) {
@@ -222,6 +316,44 @@ function gitLines(root, args) {
   }
 }
 
+function listTestFiles(dir, relBase = "", out = []) {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "__pycache__") continue;
+      listTestFiles(full, rel, out);
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+function listModDirs(root) {
+  const modsDir = path.join(root, "mods");
+  if (!existsSync(modsDir)) return [];
+  return readdirSync(modsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(path.join(modsDir, entry.name, "mod.json")))
+    .map((entry) => `mods/${entry.name}`);
+}
+
+function changedRepoFiles(root) {
+  const diffs = [
+    ["diff", "--name-only"],
+    ["diff", "--cached", "--name-only"],
+    ["ls-files", "--others", "--exclude-standard"],
+  ];
+  for (const ref of ["origin/main", "main"]) {
+    if (gitLines(root, ["rev-parse", "--verify", "--quiet", ref]).length) {
+      diffs.push(["diff", "--name-only", `${ref}...HEAD`]);
+      break;
+    }
+  }
+  return [...new Set(diffs.flatMap((args) => gitLines(root, args)))];
+}
+
 export function runStaticChecks({ root = REPO_ROOT, staged = false, env = process.env } = {}) {
   const failures = [];
 
@@ -252,19 +384,20 @@ export function runStaticChecks({ root = REPO_ROOT, staged = false, env = proces
     }
   }
 
+  const glossaryPath = path.join(root, "GLOSSARY.md");
+  const avoidTerms = existsSync(glossaryPath) ? parseAvoidTerms(readFileSync(glossaryPath, "utf8")) : [];
+
   for (const { full, rel } of listJsFiles(path.join(root, "mods"), "mods")) {
     const source = readFileSync(full, "utf8");
     failures.push(...checkGpuiFile(rel, source));
+    if (avoidTerms.length && rel.replaceAll("\\", "/").startsWith("mods/chat/")) {
+      failures.push(...checkAvoidIdentifiers(rel, source, avoidTerms));
+    }
   }
 
-  const glossaryPath = path.join(root, "GLOSSARY.md");
   const testsDir = path.join(root, "tests");
-  if (existsSync(glossaryPath) && existsSync(testsDir)) {
-    const avoidTerms = parseAvoidTerms(readFileSync(glossaryPath, "utf8"));
-    const testFiles = readdirSync(testsDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name);
-    failures.push(...checkTestFilenames(testFiles, avoidTerms));
+  if (avoidTerms.length && existsSync(testsDir)) {
+    failures.push(...checkTestFilenames(listTestFiles(testsDir), avoidTerms));
   }
 
   return { ok: failures.length === 0, failures };
@@ -305,10 +438,13 @@ function main(argv = process.argv.slice(2)) {
   runCommand("python3", ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"], REPO_ROOT);
 
   const herdrApp = findHerdrApp();
+  const targets = modsToCheck(changedRepoFiles(REPO_ROOT), listModDirs(REPO_ROOT));
   if (herdrApp) {
-    runCommand(herdrApp, ["check", "mods/chat"], REPO_ROOT);
+    for (const modDir of targets) {
+      runCommand(herdrApp, ["check", modDir], REPO_ROOT);
+    }
   } else {
-    console.log("Skipping `herdr-app check mods/chat` (`herdr-app` binary not found).");
+    console.log(`Skipping \`herdr-app check\` for ${targets.join(", ")} (\`herdr-app\` binary not found).`);
   }
 }
 

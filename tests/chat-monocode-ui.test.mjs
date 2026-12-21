@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool } from "../mods/chat/rows.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips } from "../mods/chat/tool-format.js";
+import { allNodes, allText, fakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 // ── pure formatting ─────────────────────────────────────────────────────────
 
@@ -44,43 +45,7 @@ test("a group's dominant kind follows what it did most", () => {
   assert.equal(groupSummary([{ id: "t", kind: "thinking", ts: 1 }]).dominant, "generic", "an empty thought never dominates");
 });
 
-// ── rendering harness ──────────────────────────────────────────────────────
-
-function fakeElement() {
-  const node = { _children: [], _props: {}, _id: null, onClick: null, onHover: null };
-  const builder = new Proxy(node, {
-    get(target, method) {
-      if (method in target) return target[method];
-      if (method === "id") return (value) => { target._id = value; return builder; };
-      if (method === "child") return (value) => { target._children.push(value); return builder; };
-      if (method === "children") return (values) => { target._children.push(...(values ?? []).filter(Boolean)); return builder; };
-      if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
-      if (method === "on_click") return (callback) => { target.onClick = callback; return builder; };
-      if (method === "on_hover") return (callback) => { target.onHover = callback; return builder; };
-      if (method === "toJSON") return undefined;
-      return (...args) => { target._props[method] = args; return builder; };
-    },
-  });
-  return builder;
-}
-
-function allNodes(value, out = []) {
-  if (!value || typeof value !== "object") return out;
-  if (Array.isArray(value)) {
-    for (const child of value) allNodes(child, out);
-  } else {
-    out.push(value);
-    allNodes(value._children, out);
-  }
-  return out;
-}
-
-function allText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(allText).join(" ");
-  if (!value || typeof value !== "object") return "";
-  return [value._children, value._props?.child].map(allText).join(" ");
-}
+// ── rendering fixture ──────────────────────────────────────────────────────
 
 const theme = {
   border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee", working: "#0a0",
@@ -88,31 +53,16 @@ const theme = {
   solid: "#111", solid_foreground: "#fff", input: "#ccc",
 };
 
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
-const icon = (name, size) => { const el = fakeElement(); el.child(`icon:${name}`); el._props.iconSize = [size]; return el; };
-const spinner = (size) => { const el = fakeElement(); el.child(`spinner:${size}`); return el; };
-const cards = new Function(
-  "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
-  "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "latestAgentTool", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
-  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row };`,
-)(
-  fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}@${amount}`, (s) => s, String, String, fakeElement,
-  icon, String, (n, word) => `${n} ${word}`, String, (p) => p, () => [], spinner, fakeElement, String, String, { codex: "Codex" },
-  (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  (provider, t) => t?.accent ?? null,
-  (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; },
-  () => fakeElement(),
-  () => fakeElement(),
-  (id, lines) => { const el = fakeElement(); el.child((lines ?? []).map((line) => line.map((span) => span.text).join("")).join("\n")); return el; },
-  (id, text) => { const el = fakeElement(); el.child(text); return el; },
-  (id, text) => { const el = fakeElement(); el.child(text); return el; },
-  cardLive, defaultOpen, groupCards, groupSummary, latestAgentTool, { slot: 20, slotGap: 4, card: 6, lineH: 22 },
-  "--- Quote · ", (text) => ({ quotes: [], instruction: text }), () => "",
-  commandChips, fileTarget, latestActionLabel, searchChips, (step) => step,
-);
+const cards = loadCards({
+  alpha: (color, amount) => `${color}@${amount}`,
+  plural: (n, word) => `${n} ${word}`,
+  typedText: String,
+  unwrapHc: String,
+  SPACE: { slot: 20, slotGap: 4, card: 6, lineH: 22 },
+  QUOTE_HEADER: "--- Quote · ",
+  parseQuotedMessage: (text) => ({ quotes: [], instruction: text }),
+  quoteChipLabel: () => "",
+}, ["row"]);
 
 const context = (extra = {}) => ({
   t: theme, mono: "mono", expanded: new Set(), full: new Map(), children: new Map(), colW: 620, now: 5_000, cwd: "/repo",

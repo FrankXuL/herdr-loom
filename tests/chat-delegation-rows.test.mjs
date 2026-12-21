@@ -6,6 +6,7 @@ import { buildRows } from "../mods/chat/rows.js";
 import { space, SPACE } from "../mods/chat/space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
+import { allNodes, allText, fakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 const state = (phase = "idle") => ({ phase, dialog: null });
 const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status: "completed", ...extra });
@@ -201,69 +202,28 @@ test("a new Primary Agent turn after a delegation reply or notice gets the full 
 
 // ---- rendering seam: elements, not source text -------------------------------
 
-function fakeElement() {
-  const node = { _isEl: true, _parented: false, _children: [], _props: {} };
-  const attach = (value) => {
-    if (value && value._isEl) {
-      if (value._parented) throw new Error("element was already added to a parent; elements are single-use values");
-      value._parented = true;
-    }
-    node._children.push(value);
-  };
-  const builder = new Proxy(node, {
-    get(target, method) {
-      if (method in target) return target[method];
-      if (method === "id") return (value) => { target._id = value; return builder; };
-      if (method === "child") return (value) => { attach(value); return builder; };
-      if (method === "children") return (values) => { for (const value of values ?? []) attach(value); return builder; };
-      if (method === "when") return (condition, render) => { if (condition) render(builder); return builder; };
-      if (method === "on_click") return (callback) => { target.onClick = callback; return builder; };
-      if (method === "toJSON") return undefined;
-      return (...args) => { target._props[method] = args; return builder; };
-    },
-  });
-  return builder;
-}
+const cardsModule = loadCards({
+  duration: (ms) => `${(ms / 1000).toFixed(1)}s`,
+  spinner: () => {},
+  typedText: String,
+  unwrapHc: (s) => s,
+  providerTint: (provider, t) => ({ codex: t.ansi4, claude: t.ansi5 }[provider] ?? t.accent),
+  copyButton: (id) => fakeElement().id(`copy-${id}`),
+  outputBox: () => fakeElement(),
+  textDiff: () => fakeElement(),
+  cardLive: () => [],
+  defaultOpen: () => false,
+  groupCards: () => [],
+  groupSummary: () => ({}),
+  latestAgentTool: () => null,
+}, ["row", "item"]);
 
-function allNodes(value, out = []) {
-  if (!value || typeof value !== "object") return out;
-  if (Array.isArray(value)) {
-    for (const child of value) allNodes(child, out);
-  } else {
-    out.push(value);
-    allNodes(value._children, out);
-  }
-  return out;
-}
-
-function allText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(allText).join(" ");
-  if (!value || typeof value !== "object") return "";
-  return [value._children, value._props?.child].map(allText).join(" ");
-}
-
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
-const cardsModule = new Function(
-  "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
-  "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "latestAgentTool", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
-  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${cardsSource.replace(/^import .+\n/gm, "").replace(/^export /gm, "")}\nreturn { row, item };`,
-) (
-  fakeElement, fakeElement, fakeElement, () => "", (color, amount) => `${color}/${amount}`, (s) => s, String, (ms) => `${(ms / 1000).toFixed(1)}s`, fakeElement,
-  (name) => { const el = fakeElement(); el.child(`icon:${name}`); return el; }, String, (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`,
-  String, String, () => [], () => {}, (id) => { const el = fakeElement(); el.id(id); return el; }, String, (s) => s, { codex: "Codex" },
-  (provider) => { const el = fakeElement(); el.child(`provider-icon:${provider}`); return el; },
-  (provider, t) => ({ codex: t.ansi4, claude: t.ansi5 }[provider] ?? t.accent),
-  (it) => { const el = fakeElement(); el.child(it.text ?? ""); return el; }, (id) => { const el = fakeElement(); el.id(`copy-${id}`); return el; }, () => fakeElement(),
-  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  (id, text) => { const el = fakeElement(); el.child(text); return el; }, () => fakeElement(),
-  () => [], () => false, () => [], () => ({}), () => null, SPACE,
-  QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
-  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
-);
+test("fakeElement enforces GPUI single-use linear element ownership", () => {
+  const reused = fakeElement().id("once");
+  fakeElement().child(reused);
+  assert.throws(() => fakeElement().child(reused), /single-use values/);
+  assert.throws(() => fakeElement().children([reused]), /single-use values/);
+});
 
 const theme = {
   border: "#ddd", surface: "#fff", muted: "#777", foreground: "#111", dim: "#999", working: "#0a0",

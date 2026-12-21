@@ -14,9 +14,9 @@ import {
 } from "../mods/chat/delegation.js";
 import { stripClientEnvelopes } from "../mods/chat/autonomous-delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
+import { allNodes, allText, fakeElement, isFakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
-const cardsSource = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
 const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 
 const theme = {
@@ -63,26 +63,7 @@ class FakeTextareaState {
   }
 }
 
-class FakeElement {
-  constructor() { this.childNodes = []; }
-  id(value) { this.idValue = value; return this; }
-  child(value) { this.childNodes.push(value); return this; }
-  children(values) { this.childNodes.push(...values); return this; }
-  when(condition, build) { return condition ? build(this) : this; }
-  on_click(handler) { this.click = handler; return this; }
-
-  static new() {
-    return new Proxy(new FakeElement(), {
-      get(target, property, receiver) {
-        if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
-        if (typeof property === "string") return () => receiver;
-        return undefined;
-      },
-    });
-  }
-}
-
-function element() { return FakeElement.new(); }
+function element() { return fakeElement(); }
 const FakeTextarea = { new: () => element() };
 
 function moduleBody(source) {
@@ -102,25 +83,7 @@ function makeComposer() {
 }
 
 function visit(value) {
-  return value instanceof FakeElement ? [value, ...value.childNodes.flatMap(visit)] : [];
-}
-
-function allNodes(value, out = []) {
-  if (!value || typeof value !== "object") return out;
-  if (Array.isArray(value)) {
-    for (const child of value) allNodes(child, out);
-  } else {
-    out.push(value);
-    allNodes(value.childNodes, out);
-  }
-  return out;
-}
-
-function allText(value) {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(allText).join(" ");
-  if (!value || typeof value !== "object") return "";
-  return (value.childNodes ?? []).map(allText).join(" ");
+  return isFakeElement(value) ? [value, ...value.childNodes.flatMap(visit)] : [];
 }
 
 function extractMethod(source, signature, bindings = {}) {
@@ -152,26 +115,21 @@ function extractMethod(source, signature, bindings = {}) {
   return new Function(...Object.keys(bindings), `return ({ ${method} }).${name};`)(...Object.values(bindings));
 }
 
-const strings = (iconName) => { const el = element(); el.child(`icon:${iconName}`); return el; };
-const cardsModule = new Function(
-  "div", "v_flex", "h_flex", "absTime", "alpha", "baseName", "count", "duration", "fileChip", "icon", "money",
-  "plural", "relTime", "shortPath", "skillsOf", "spinner", "thumbnail", "typedText", "unwrapHc", "PROVIDER_NAMES",
-  "providerIcon", "providerTint", "blocks", "copyButton", "diffView", "markdown", "outputBox", "prose", "textDiff", "cardLive", "defaultOpen",
-  "groupCards", "groupSummary", "SPACE", "QUOTE_HEADER", "parseQuotedMessage", "quoteChipLabel",
-  "commandChips", "fileTarget", "latestActionLabel", "searchChips", "stepLabel",
-  `${moduleBody(cardsSource)}\nreturn { row, delegation: typeof delegation === "undefined" ? null : delegation };`,
-)(
-  element, element, element, () => "", () => "#000000", (s) => s, String, String, element,
-  strings, String, (n, word) => `${n} ${word}`, String, String, () => [], () => {}, element, String, (s) => s, { codex: "Codex" },
-  (provider) => { const el = element(); el.child(`provider-icon:${provider}`); return el; },
-  (provider, t) => t?.accent ?? null,
-  () => element(), () => element(), () => element(),
-  (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
-  (id, text) => { const el = element(); el.child(text); return el; }, () => element(),
-  () => [], () => false, () => [], () => ({}), { slot: 20, slotGap: 4, card: 6, lineH: 22, bubble: { x: 14, y: 8, r: 14 } },
-  QUOTE_HEADER, parseQuotedMessage, quoteChipLabel,
-  commandChips, fileTarget, latestActionLabel, searchChips, stepLabel,
-);
+const cardsModule = loadCards({
+  alpha: () => "#000000",
+  plural: (n, word) => `${n} ${word}`,
+  spinner: () => {},
+  typedText: String,
+  unwrapHc: (s) => s,
+  blocks: () => fakeElement(),
+  outputBox: () => fakeElement(),
+  textDiff: () => fakeElement(),
+  cardLive: () => [],
+  defaultOpen: () => false,
+  groupCards: () => [],
+  groupSummary: () => ({}),
+  SPACE: { slot: 20, slotGap: 4, card: 6, lineH: 22, bubble: { x: 14, y: 8, r: 14 } },
+}, ["row", "delegation"]);
 
 function cardContext(extra = {}) {
   return { t: theme, expanded: new Set(), colW: 820, mono: "mono", hover: null, toggle() {}, modelName: (m) => String(m), showCost: false, ...extra };

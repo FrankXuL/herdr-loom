@@ -1,23 +1,77 @@
-[简体中文](README.zh-CN.md)
+<p align="right"><a href="README.zh-CN.md">简体中文</a></p>
 
 # Herdr Loom
 
-**A calm, multi-project, multi-agent workbench for [Herdr](https://herdr.dev).**
+## Run Claude Code, Codex, Antigravity, and Pi together in one Herdr window.
 
-Keep every project, live agent session, quota meter, file tree, Git diff, session history, and native multi-provider Chat in one hairline-free rounded workspace — built for running Pi, Claude Code, Codex, and Antigravity side by side.
+<p>
+  <a href="#providers">Providers</a> ·
+  <a href="#the-tour">The tour</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#keys">Keys</a> ·
+  <a href="#customization">Customization</a> ·
+  <a href="RECIPE.md">Recipe</a>
+</p>
 
-![macOS](https://img.shields.io/badge/platform-macOS-black?style=flat-square)
-![Herdr](https://img.shields.io/badge/Herdr-0.1.18%2B-0f766e?style=flat-square)
-![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+Herdr Loom turns [Herdr](https://herdr.dev) into a multi-project workbench with a native chat for your coding agents, built-in file editing and Git diffing, project-wide search, unified session history, and quota tracking.
+
+Each agent is still the CLI you already run in a terminal — same login, settings, MCP servers, skills, and session history. Loom only draws the interface and lets multiple agents collaborate inside one window.
+
+It is not a full IDE. If you write most code by hand, keep your editor open. If you spend your day steering coding agents across several repositories and got tired of bouncing between four terminals, a diff viewer, and separate chat windows, this is built for that.
 
 ![Herdr Loom](preview.png)
 
-## Quick start
+## Providers
 
-**Prerequisites:** macOS, Herdr 0.1.18+, Node.js 20+, `hc`, and at least one supported CLI (`pi`, `claude`, `codex`, or `agy`) on `PATH` (`rg` recommended for content search).
+| Provider | CLI | Native Chat | `@agent` delegation & Group Chat | Unified History | Usage Meter | Extras |
+| --- | --- | :---: | :---: | :---: | :---: | --- |
+| **Claude Code** | `claude` | Yes | Yes | Yes | Yes | Permission modes, thinking levels |
+| **Codex** | `codex` | Yes | Yes | Yes | Yes | Fast service tier, background activity tracking |
+| **Antigravity** | `agy` | Yes | Yes | Yes | Yes | ACP forms, `/skill` discovery |
+| **Pi** | `pi` | Yes | Yes | Yes | Custom\* | Native RPC transport |
+| **Custom ACP** | Any ACP CLI | Yes | Yes | Optional | Custom\* | Register via unified provider registry |
 
-### Install via shell
+<sub>* Extra or custom quota sources can be plugged into `usage-meter` locally via `custom-providers.json`.</sub>
+
+## The tour
+
+### One Primary Chat, several agents
+
+**Bring in a second agent without losing your place.** Working through a refactor with Claude and want a second opinion or quick test pass? Type `@codex write edge-case tests for the parser` in the same composer.
+
+- **Single owner:** Claude stays the **Primary Agent** of the **Primary Chat** while Codex runs a background **Delegation Run** inside a Chat-scoped **Delegated Session**.
+- **Explicit context handoff:** Click Quote on any reply or completed run to attach a **Quote Chip** and pass that exact output to the next agent — nothing leaks silently.
+- **Inline approvals & Peek:** Allow or deny tool calls directly on the card, open Peek to watch live output, or promote any **Delegated Session** into its own **Primary Chat** tab.
+- **Opt-in autonomous delegation:** Toggle `Auto` on a **Primary Chat** when you want the **Primary Agent** to start bounded background **Delegation Runs** on its own.
+
+### Peer Group Chat
+
+**Put two or three agents in the same conversation.** Press <kbd>⌘</kbd>+<kbd>I</kbd> to open a **Group Chat**, add peers like `claude #1` and `codex #1`, then write `@claude #1 review the API shape` followed by `@codex #1 check failure modes`.
+
+- **No single owner:** Every **Group Member** reads the shared conversation body and takes addressed **Member Turns** via `@member`.
+- **Same lifecycle controls:** Inspect any **Group Member** in Peek, stop a running turn, or promote a member into an independent **Primary Chat** tab at any point.
+
+### Stay in the repo: search, history, files, and Git
+
+**Read what an agent changed without switching apps.** The left rail keeps every project pinned; the collapsible panel beside it switches between Files, Git, and unified session History for the active repository.
+
+- **One search popup:** <kbd>⌘</kbd>+<kbd>P</kbd> searches files (showing recent files when empty), <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> greps contents, and <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> runs live search. Pressing another search key while the popup is open switches modes instead of closing.
+- **Click paths straight into the editor:** File paths inside Chat and terminals open at the right line in the built-in editor tab beside your conversation, with Git diffs plus branch and worktree pickers in the top bar.
+- **Unified History (<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>):** Browse, filter, preview, and resume past sessions across all supported providers for the current project; spaces and sessions restore across restarts with lazy relaunch.
+
+### Context and quotas in plain sight
+
+**Know when a context window is filling up or a quota window is running low.**
+
+- **Inline context bars:** Every live Chat and local TUI session in the left rail shows live context usage directly on its row.
+- **Bottom-left Usage Meter:** Click the footer meter to open provider quota cards upward without covering your active panes.
+- **Built for long reads:** Native Chat supports **Split right** from <kbd>⌘</kbd>+<kbd>I</kbd>, bounded scroll wells for long tool output, draggable column widths, and in-pane <kbd>⌘</kbd>+<kbd>F</kbd> find.
+
+## Install
+
+Requires **macOS**, **Herdr 0.1.18+**, **Node.js 20+**, `hc`, and at least one supported CLI (`pi`, `claude`, `codex`, or `agy`) on `PATH`. `rg` is recommended for content search.
+
+### Shell installer
 
 ```sh
 git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
@@ -25,99 +79,77 @@ git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
 herdr-app do layout.switch '{"name":"quartz"}'
 ```
 
-### Install via agent (`herdr.dev/layouts`)
+### Agent install (`herdr.dev/layouts`)
 
-Paste this into any agent running inside Herdr:
+Paste into an agent running in Herdr:
 
 ```text
 Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/FrankXuL/herdr-loom
 ```
 
-> **Layout ID note:** Herdr Loom registers under the `quartz` layout ID (`layouts/quartz.json` / `layout:quartz`) to keep existing installs and scripts compatible. See [`RECIPE.md`](RECIPE.md) for the full gallery recipe and verification steps.
+Herdr Loom installs under the `quartz` layout ID (`layouts/quartz.json` / `layout:quartz`) to stay backwards-compatible with existing installs and scripts. Other Herdr layouts are untouched (<kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>L</kbd> cycles back anytime). Reinstalling refreshes Loom's own mods and offline Chat runtime, installs missing shared `ide-*` editor mods without overwriting existing copies, and preserves your custom keybindings. See [`RECIPE.md`](RECIPE.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## Highlights
-
-### Native multi-provider Chat
-Open a native Chat tab (`⌘I`, or **Split right** beside your current pane) for **Pi**, **Claude Code**, **Codex**, or **Antigravity** — plus any custom ACP-compatible agent added to the unified provider registry. Enjoy readable Monocode output hierarchy, bounded scroll wells, clickable file links that open directly in the built-in editor, in-pane `⌘F` search, Codex fast service tier switching, and Antigravity ACP forms & `/skill` discovery.
-
-### Two multi-agent workflows built in
-- **Primary Chat with `@agent` delegation:** Keep one **Primary Agent** in charge while starting background **Delegation Runs** in Chat-scoped **Delegated Sessions** via `@agent`. Pass context cleanly in either direction with **Quote Chips**, approve tool calls inline, inspect live progress in Peek, promote any **Delegated Session** into its own **Primary Chat** tab, or opt in to bounded autonomous delegation.
-- **Peer Group Chat:** Start a **Group Chat** with no **Primary Agent** where peer **Group Members** (`provider #N`) share the conversation body, take addressed **Member Turns** via `@member`, and can be promoted into independent **Primary Chat** tabs anytime.
-
-### Project-scoped search, history, and recovery
-- **Unified OmniSearch:** `⌘P` (files & recent files), `⌘⇧F` (content grep), and `⌃⇧F` (live search) share one project-scoped popup — press another shortcut while open to switch modes instantly.
-- **Unified History (`⌘⇧H`):** Browse, filter, preview, and resume past sessions across supported providers per project.
-- **Session Restore:** Reopen spaces, tabs, and Chat sidecars cleanly across Herdr restarts with lazy relaunch.
-
-### Live context & quota observability
-- **Inline context bars:** See live context usage next to every active Chat and local TUI session in the left rail.
-- **Bottom-left Usage Meter:** Click the footer meter to inspect provider quota cards upward without covering your workspace.
-
-### Hairline-free multi-project frame
-- Always-visible **Projects** rail on the left, collapsible **Files / Git / History** rounded panel in the middle, and a clean tab strip with live line/column indicators in the center.
-- Ships with adaptive `quartz-light` and `quartz-dark` themes that follow macOS appearance.
-
-## Keyboard shortcuts
+## Keys
 
 Defined in [`keys.json`](keys.json) (`layout:quartz`, `mod:ide-editor`, `mod:chat`):
 
-| Shortcut | Action |
+| Key | Action |
 | --- | --- |
-| `⌘I` | Open Chat launcher (Primary Chat, Group Chat, Split right) |
-| `⌘P` / `⌘⇧F` / `⌃⇧F` | OmniSearch: files / content / live search |
-| `⌘F` | Find inside active Chat or editor pane |
-| `⌘⇧E` / `⌘⇧G` / `⌘⇧H` | Switch tool panel to Files / Git / History |
-| `⌘B` | Toggle tool panel |
-| `⌘⇧P` | Command palette |
-| `⌘N` | Open a folder as a new space |
-| `⌘S` | Save current file |
-| `⌘W` / `⌘⇧W` | Close active tab / close active pane |
+| <kbd>⌘</kbd>+<kbd>I</kbd> | Open Chat launcher (Primary Chat, Group Chat, Split right) |
+| <kbd>⌘</kbd>+<kbd>P</kbd> | Search file names (lists recent files when empty) |
+| <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> | Search file contents |
+| <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> | Live workspace / session search |
+| <kbd>⌘</kbd>+<kbd>F</kbd> | Find in active Chat or editor pane |
+| <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>E</kbd> / <kbd>G</kbd> / <kbd>H</kbd> | Switch tool panel to Files / Git / History |
+| <kbd>⌘</kbd>+<kbd>B</kbd> | Collapse or show tool panel |
+| <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>P</kbd> | Command palette |
+| <kbd>⌘</kbd>+<kbd>N</kbd> | New space from folder |
+| <kbd>⌘</kbd>+<kbd>S</kbd> | Save active file |
+| <kbd>⌘</kbd>+<kbd>W</kbd> / <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>W</kbd> | Close tab / close pane |
 
-Chat-internal shortcuts (`Enter` steer, `⌥Enter` follow-up, `⇧⌘M` model, `⇧⌘T` effort, `⇧⌘A` mode, `⇧⌘R` resume, etc.) are listed in [`mods/chat/KEYS.md`](mods/chat/KEYS.md).
+Chat-internal shortcuts (<kbd>Enter</kbd> steer, <kbd>⌥</kbd>+<kbd>Enter</kbd> follow-up, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>M</kbd> model, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>T</kbd> effort, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>A</kbd> mode, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>R</kbd> resume) live in [`mods/chat/KEYS.md`](mods/chat/KEYS.md).
 
 ## Customization
 
-- **Themes:** `themes/quartz-light.json` and `themes/quartz-dark.json` follow system appearance; switching to any other Herdr theme preserves layout geometry and spacing.
-- **Tab launchers:** Pin your own quick-launch commands (`claude`, `codex`, shell, or saved project shortcuts) in `mods/wb-tabs/config.js`.
-- **Panel widths & keys:** Adjust column sizes (`projects`, `sidebar-panel`, `center`) in `layouts/quartz.json`, or override any chord in `~/.config/herdr-app/keys.json` — reinstalls preserve custom bindings.
+- **Themes:** Ships with `quartz-light` and `quartz-dark` (following macOS appearance); switching to any other Herdr theme keeps layout spacing intact.
+- **Tab launchers:** Pin custom quick-launch buttons (`claude`, `codex`, shell, project shortcuts) in `mods/wb-tabs/config.js`.
+- **Widths & keys:** Adjust `projects`, `sidebar-panel`, and `center` widths in `layouts/quartz.json`, or override any chord in `~/.config/herdr-app/keys.json`.
 
-## What's inside
-
-The installer refreshes Loom's own mods and offline Chat runtime on every reinstall while installing shared `ide-*` editor mods only when missing (never overwriting existing local copies).
+## What's included
 
 <details>
-<summary>View bundled modules and runtime directories</summary>
+<summary>View bundled mods and runtime directories</summary>
 
 | Component | Role |
 | --- | --- |
 | `wb-projects` | Persistent projects rail per Herdr space |
 | `wb-tools` | Files / Git / History panel switcher |
-| `wb-titlebar` | Search trigger, Git branch picker, and worktree picker |
-| `wb-tabs`, `wb-home`, `wb-tab-menu` | Tab strip, custom launchers, dirty-file close handling, and line/column indicator |
+| `wb-titlebar` | Search trigger, branch picker, and worktree picker |
+| `wb-tabs`, `wb-home`, `wb-tab-menu` | Tab strip, launchers, dirty-file close prompts, and line/column readout |
 | `wb-search`, `wb-commands` | Unified OmniSearch popup and command palette |
-| `wb-explorer`, `wb-git` | Rounded file tree and Git changes panel |
+| `wb-explorer`, `wb-git` | File tree and Git changes panel |
 | `wb-history` | Unified cross-provider session history with preview and resume |
-| `wb-agents`, `wb-pane` | Live sessions list with inline context bars and rounded pane headers |
+| `wb-agents`, `wb-pane` | Sessions list with inline context bars and pane headers |
 | `wb-session-restore`, `wb-links` | Cross-restart recovery and clickable file-path routing |
 | `usage-meter` | Bottom-left provider quota popover and live activity |
-| `chat`, `new-chat`, `chat-menu` | Native multi-provider Chat UI, `@agent` delegation, Group Chat, launcher, and terminal menu |
+| `chat`, `new-chat`, `chat-menu` | Native Chat UI, `@agent` delegation, Group Chat, launcher, and terminal menu |
 | `runtime/providers/`, `runtime/herdr-chat/` | Unified provider registry, history path resolvers, generic ACP adapter, and offline host runtime |
 
-Shared editor foundation (installed when missing): `ide-editor`, `ide-changes`, `ide-editor-menu`, `ide-outline`, `ide-branches`, `ide-worktrees`, `ide-spaces`, `ide-fileops`, and `ide-explorer` from [herdr-ide](https://github.com/shanto462/herdr-ide) (MIT).
+Shared editor mods (installed only when missing): `ide-editor`, `ide-changes`, `ide-editor-menu`, `ide-outline`, `ide-branches`, `ide-worktrees`, `ide-spaces`, `ide-fileops`, `ide-explorer` from [herdr-ide](https://github.com/shanto462/herdr-ide) (MIT).
 
 </details>
 
-## Notes
+## Limits
 
-- Herdr popups size to their content, so the OmniSearch results list uses a fixed height rather than stretching to the window height.
-- Spaces show only tabs you open (no persistent Home page; stale Home tabs left by other layouts close automatically once another tab exists).
-- Herdr's native dialogs, context menus, and terminal selection keep Herdr's native styling.
+- Herdr popups size to their content, so the OmniSearch results list uses a fixed height rather than stretching to the window.
+- Spaces show only the tabs you open (no persistent Home page; stale Home tabs left by other layouts close automatically once another tab exists).
+- Herdr's native dialogs, context menus, and terminal selection keep Herdr's native shapes.
 
-## Credits & license
+## Credits and license
 
-Loom-authored code is MIT-licensed; see [`LICENSE`](LICENSE). Bundled upstream components retain their original MIT notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Loom-authored code is MIT; see [`LICENSE`](LICENSE). Bundled upstream components retain their MIT notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-- [herdr-ide](https://github.com/shanto462/herdr-ide) (MIT) — `ide-*` editor, diff/history pages, pickers, outline, and file icons.
-- [herdr-chat](https://github.com/ChmaraX/herdr-chat) (MIT) — `chat`, `new-chat`, `chat-menu`, and `runtime/herdr-chat` foundation.
-- [herdr-usage-meter](https://github.com/zylbeyondlimits/herdr-usage-meter) (MIT) — `usage-meter` foundation.
-- Herdr shipped mods — `wb-agents` and `wb-pane` base implementations.
+- [herdr-ide](https://github.com/shanto462/herdr-ide) (MIT) — editor, diff/history pages, pickers, outline, and file icons
+- [herdr-chat](https://github.com/ChmaraX/herdr-chat) (MIT) — `chat`, `new-chat`, `chat-menu`, and `runtime/herdr-chat` base
+- [herdr-usage-meter](https://github.com/zylbeyondlimits/herdr-usage-meter) (MIT) — `usage-meter` base
+- Herdr shipped mods — `wb-agents` and `wb-pane` base

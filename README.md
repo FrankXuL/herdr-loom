@@ -2,7 +2,7 @@
 
 # Herdr Loom
 
-A multi-project, multi-agent workbench for [Herdr](https://herdr.dev): every project sits in a persistent left rail with live sessions and provider usage underneath, a clean rounded sidebar switches between Files, Git, and unified session History, and the center workspace brings together terminals, file editors, diffs, and a native multi-provider Chat with `@agent` background delegation.
+A multi-project, multi-agent workbench for [Herdr](https://herdr.dev): every project sits in a persistent left rail with live sessions and provider usage underneath, a clean rounded sidebar switches between Files, Git, and unified session History, and the center workspace brings together terminals, file editors, diffs, and a native multi-provider Chat with `@agent` delegation, Quote Chips, and peer Group Chat.
 
 > Herdr Loom installs into Herdr under the `quartz` layout ID (`layouts/quartz.json` / `layout:quartz`) to stay backwards-compatible with existing installs and scripts.
 
@@ -15,9 +15,9 @@ A multi-project, multi-agent workbench for [Herdr](https://herdr.dev): every pro
 │ PROJECTS    │ 文件   Git  历史  │  Chat   main.js   terminal     + ▾  │
 │ ● api       │                  ├─────────────────────────────────────┤
 │   web       │  Files /         │                                     │
-│   infra     │  Git changes /   │   Multi-provider Chat (@agent runs, │
-│             │  Session history │   Quote Chips), terminal, editor,   │
-│ Agents      │                  │   or diff                           │
+│   infra     │  Git changes /   │   Primary Chat (@agent runs, Quote  │
+│             │  Session history │   Chips), Group Chat, terminal,     │
+│ Agents      │                  │   editor, or diff                   │
 │   ~ context │                  │                                     │
 │ Usage       │                  │                         Ln 12, Col 3│
 └─────────────┴──────────────────┴─────────────────────────────────────┘
@@ -25,18 +25,21 @@ A multi-project, multi-agent workbench for [Herdr](https://herdr.dev): every pro
 
 ## Core capabilities
 
-- **Native multi-provider Chat.** Built-in `herdr-chat` (`mods/chat`, `mods/new-chat`, `mods/chat-menu`, `runtime/herdr-chat/`) supports **Pi**, **Claude Code**, **Codex**, **Antigravity**, and **MyFlicker** through a unified provider registry (`runtime/providers/builtin.json`) and generic ACP adapter (`runtime/herdr-chat/host/acp-adapter.js`). Includes Monocode-style reading hierarchy, bounded scroll wells, draggable width handles, clickable file links (`wb-links`), **Split right** in the `⌘I` launcher, Codex fast service tier selection, Antigravity ACP elicitation & `/skill` discovery, and in-pane `⌘F` find.
-- **Multi-agent `@mention` delegation inside a Chat.** Typing a leading `@agent` dispatches a background **Delegation Run** to a new or existing Chat-scoped **Delegated Session** while the **Primary Agent** keeps ownership of the Chat. Context moves explicitly in either direction via **Quote Chips**, with inline Allow/Deny approval controls, Peek inspection, promotion to an independent Chat tab, and sidecar persistence across restarts with lazy relaunch.
+- **Native multi-provider Chat.** Built-in `herdr-chat` (`mods/chat`, `mods/new-chat`, `mods/chat-menu`, `runtime/herdr-chat/`) supports **Pi**, **Claude Code**, **Codex**, and **Antigravity** out of the box, plus custom ACP providers through the unified provider registry (`runtime/providers/builtin.json`) and generic ACP adapter (`runtime/herdr-chat/host/acp-adapter.js`). Includes Monocode-style reading hierarchy, bounded scroll wells, draggable width handles, clickable file links (`wb-links`), **Split right** in the `⌘I` launcher, Codex fast service tier selection, Antigravity ACP elicitation & `/skill` discovery, and in-pane `⌘F` find.
+- **Primary Chat delegation, Quote Chips, and opt-in autonomous delegation.** Typing a leading `@agent` starts a background **Delegation Run** in a new or existing Chat-scoped **Delegated Session** while the **Primary Agent** keeps ownership of the **Primary Chat**. Context moves explicitly in either direction via **Quote Chips**, with inline Allow/Deny approval controls, Peek inspection, promotion to an independent **Primary Chat** tab, and sidecar persistence across restarts with lazy relaunch. When opted in, the **Primary Agent** can also start bounded background **Delegation Runs** via the local delegation bridge.
+- **Peer Group Chat.** Create a **Group Chat** with no **Primary Agent** where peer **Group Members** (`provider #N`) read the shared conversation body and execute addressed **Member Turns** via `@member`, complete with Peek inspection and promotion to an independent **Primary Chat** tab.
 - **Unified History, OmniSearch & session restore.**
-  - `wb-history` (`⌘⇧H`) browses, filters, previews, and resumes sessions across all 5 providers per project workspace.
+  - `wb-history` (`⌘⇧H`) browses, filters, previews, and resumes sessions across supported providers per project workspace.
   - `wb-search` merges file search (`⌘P`, empty box lists recent files), content grep (`⌘⇧F`), and live search (`⌃⇧F`) into one popup scoped to the active space's project folder; pressing another search key while open switches mode instead of closing.
   - `wb-session-restore` restores spaces and sessions across restarts.
-- **Usage Meter & agent observability.** Bottom-left `usage-meter` opens provider quota cards upward (`bottom_left`), while `wb-agents` adds inline context bars for built-in Chat and local TUI agents alongside chat token telemetry and Codex subagent observability.
+- **Usage Meter & agent observability.** Bottom-left `usage-meter` opens provider quota cards upward (`bottom_left`), while `wb-agents` adds inline context bars for built-in Chat and local TUI agents alongside chat token telemetry and Codex background activity observability.
 - **Clean workbench frame.** Always-visible projects rail (`wb-projects`), panel tabs (`文件` / `Git` / `历史`), line/column indicator at the end of the tab strip (`wb-tabs`), and hairline-free rounded panels with `quartz-light` and `quartz-dark` themes.
 
 ## Install
 
-Requires macOS, Herdr 0.1.18 or newer, Node.js 20 or newer, `hc`, and at least one supported agent CLI (`pi`, `claude`, `codex`, `agy`, or `myflicker`) on `PATH`. `rg` is recommended for content search.
+Requires macOS, Herdr 0.1.18 or newer, Node.js 20 or newer, `hc`, and at least one supported agent CLI (`pi`, `claude`, `codex`, or `agy`) on `PATH`. `rg` is recommended for content search.
+
+### Shell installer
 
 ```sh
 git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
@@ -45,16 +48,15 @@ git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
 herdr-app do layout.switch '{"name":"quartz"}'   # activate Herdr Loom (quartz layout)
 ```
 
-The installer copies Loom's `wb-*` mods, adapted `usage-meter`, bundled Chat mods (`chat`, `new-chat`, `chat-menu`), host runtime (`runtime/herdr-chat`), shared provider registry (`runtime/providers`), layout, both themes, and `layout:quartz` keybindings into `~/.config/herdr-app`. Loom's own mods and Chat runtime refresh on reinstall; shared `ide-*` editor mods (from [herdr-ide](https://github.com/shanto462/herdr-ide), MIT) are installed only when missing. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+### Agent-guided install (`herdr.dev/layouts`)
 
-Optionally enable `herdr-nvim` 1.3.1 (opens with `⌘E`, picks files with `⌘O`):
-
-```sh
-~/code/herdr-loom/scripts/install-quartz.sh --integrations none
-~/code/herdr-loom/scripts/install-quartz.sh --integrations nvim
+```text
+Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/FrankXuL/herdr-loom
 ```
 
-Legacy `--integrations chat` and `--integrations both` flags are still accepted (Chat is always enabled; `both` enables `nvim`). The optional integration choice is saved in `~/.config/herdr-app/quartz-integrations.json` and preserved across plain reinstalls.
+See [`RECIPE.md`](RECIPE.md) for the full layout specification and verification steps.
+
+The installer copies Loom's `wb-*` mods, adapted `usage-meter`, bundled Chat mods (`chat`, `new-chat`, `chat-menu`), offline host runtime (`runtime/herdr-chat`), shared provider registry (`runtime/providers`), layout, both themes, and `layout:quartz` keybindings into `~/.config/herdr-app`. Loom's own mods and Chat runtime refresh on reinstall; shared `ide-*` editor mods (from [herdr-ide](https://github.com/shanto462/herdr-ide), MIT) are installed only when missing. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Keys
 
@@ -86,11 +88,11 @@ Chat-specific shortcuts (`Enter` steer, `⌥Enter` follow-up, `⇧⌘M` model, `
 | `wb-search` | OmniSearch popup (files, content, live search, and replace) |
 | `wb-commands` | Command palette |
 | `wb-explorer`, `wb-git` | File tree and Git panel with rounded rows |
-| `wb-history` | Unified session history across all 5 providers with preview and resume |
+| `wb-history` | Unified session history across supported providers with preview and resume |
 | `wb-agents`, `wb-pane` | Sessions list with inline context bars and rounded pane header |
 | `wb-session-restore`, `wb-links` | Cross-restart session recovery and clickable file link routing |
 | `usage-meter` | Bottom-left provider quota card and live activity |
-| `chat`, `new-chat`, `chat-menu` | Native multi-provider Chat UI, `@agent` delegation, launcher (`⌘I`), and terminal menu |
+| `chat`, `new-chat`, `chat-menu` | Native multi-provider Chat UI, `@agent` delegation, Group Chat, launcher (`⌘I`), and terminal menu |
 | `runtime/providers/`, `runtime/herdr-chat/` | Unified provider registry, history path resolvers, generic ACP adapter, and host runtime |
 
 Underneath sit `ide-editor`, `ide-changes`, `ide-editor-menu`, `ide-outline`, `ide-branches`, `ide-worktrees`, `ide-spaces`, `ide-fileops`, and `ide-explorer` from `herdr-ide`.

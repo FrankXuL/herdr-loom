@@ -83,8 +83,7 @@ export function footerControls(v, t, { width }) {
       active: orchestratorSwitching,
     }).when(small, (e) => e.px(6))
       .child(icon(orchestratorSwitching ? "spinner" : "sparkles", 12.5))
-      .when(!small, (e) => e.child(div().max_w(orchestratorMaxW).truncate().child(orchestratorDisplay)))
-      .child(chevron()));
+      .when(!small, (e) => e.child(div().max_w(orchestratorMaxW).truncate().child(orchestratorDisplay)).child(chevron())));
     drawn.push("orchestrator");
   }
   if (thinkingChip) {
@@ -262,12 +261,17 @@ function shortModel(name) {
   return value.replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
 }
 
-// "Neon High → Helium High" → "Neon → Helium" on the medium tier.
+// "Neon High → Helium High" → "Neon → Helium"; "4 Neon High → 4 Hydrogen High" → "Neon → Hydrogen" on the medium tier.
 function shortOrchestratorLabel(label) {
   const value = String(label ?? "");
   const parts = value.split("→").map((part) => part.trim());
   if (parts.length !== 2) return value;
-  const family = (part) => part.split(/\s+/)[0] || part;
+  const family = (part) => {
+    const match = /\b(Neon|Carbon|Helium|Hydrogen|Opus|Sonnet)\b/i.exec(part);
+    if (match) return match[1][0].toUpperCase() + match[1].slice(1).toLowerCase();
+    const tokens = part.split(/\s+/).filter(Boolean);
+    return tokens.find((tok) => !/^(?:v?\d+(?:\.\d+)*|pro|flash|max|mini|high|medium|low|xhigh)$/i.test(tok)) ?? tokens[0] ?? part;
+  };
   return `${family(parts[0])} → ${family(parts[1])}`;
 }
 

@@ -2637,10 +2637,6 @@ export default class HerdrChat extends View {
     return this.switchControl("orchestrator", target, cx, { role });
   }
 
-  async awaitOrchestratorSwitch(role, value, known, cx) {
-    return this.awaitControlSwitch("orchestrator", value, known, cx, role);
-  }
-
   // A whole-session clone (ACP session/fork): this Chat moves into the copy,
   // the original session keeps everything and stays in /resume. It never goes
   // through the composer as a follow-up, so a failure cannot queue a run.

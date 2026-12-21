@@ -473,6 +473,18 @@ test("Orchestrator activations clear stale thinking state and listModels reports
   assert.deepEqual(lastCapabilities(state.events)?.thinkingLevels, []);
 });
 
+test("activating Orchestrator via session/set_model without a model configOption clears thinking", async (t) => {
+  const state = await makeAgy(t, { mode: "plain" });
+  await state.adapter.start(null, state.host);
+  state.adapter.configOptions = [];
+  const before = state.events.length;
+  await state.adapter.setModel("antigravity", "gemini-pro-orchestrator-neon");
+  const emitted = state.events.slice(before);
+  assert.equal(emitted.findLast((event) => event.type === "thinking")?.level, null);
+  assert.deepEqual(lastCapabilities(emitted)?.thinkingLevels, []);
+  assert.equal(lastCapabilities(emitted)?.orchestrator?.active, true);
+});
+
 test("capabilities.orchestrator filters live models by role and preserves saved custom values", async (t) => {
   const state = await makeAgy(t, {
     settings: {
@@ -775,9 +787,10 @@ test("a failed session/load during reload reports an error notice and leaves the
   assert.match(notice?.text ?? "", /could not reload/i);
   assert.match(notice?.text ?? "", /settings were saved/i);
   assert.match(notice?.text ?? "", /\/reload/);
-  assert.match(notice?.text ?? "", /\/new/);
-  const exited = emitted.find((event) => event.type === "exited");
-  assert.ok(exited, "the host is told the agent exited so the next message can restart it");
+  assert.doesNotMatch(notice?.text ?? "", /\/new\b/, "exited state never advises /new which throws");
+  const exitedEvents = emitted.filter((event) => event.type === "exited");
+  assert.equal(exitedEvents.length, 1, "the host is told exactly once that the agent exited");
+  const [exited] = exitedEvents;
   assert.equal(exited.code, 1);
   assert.equal(exited.signal, null);
   assert.equal(typeof exited.stderrTail, "string");
@@ -809,9 +822,11 @@ test("a reload that cannot start any process reports a visible error notice, cle
   assert.equal(notice?.level, "error");
   assert.match(notice?.text ?? "", /could not reload/i);
   assert.match(notice?.text ?? "", /\/reload/);
+  assert.doesNotMatch(notice?.text ?? "", /\/new\b/, "exited state never advises /new which throws");
   assert.equal(emitted.some((event) => event.type === "capabilities" && event.capabilities?.orchestrator?.planner === "gemini-carbon-high"), false);
-  const exited = emitted.find((event) => event.type === "exited");
-  assert.ok(exited);
+  const exitedEvents = emitted.filter((event) => event.type === "exited");
+  assert.equal(exitedEvents.length, 1, "process exit during reload never emits a duplicate synthetic exited event");
+  const [exited] = exitedEvents;
   assert.equal(exited.code, 1);
   assert.equal(exited.signal, null);
   assert.equal(typeof exited.stderrTail, "string");
@@ -819,6 +834,46 @@ test("a reload that cannot start any process reports a visible error notice, cle
   assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
   assert.equal(saved.permissions, undefined);
   assert.equal(state.adapter.alive, false);
+});
+
+test("capabilities.orchestrator is withheld during reload until restoreLiveState completes", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "live-state",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+
+  const trace = [];
+  const originalEmit = state.host.emit;
+  state.host.emit = (event) => {
+    if (event.type === "capabilities" && event.capabilities?.orchestrator?.planner === "gemini-carbon-high") {
+      trace.push("capability-carbon");
+    }
+    return originalEmit(event);
+  };
+  const originalSetModel = state.adapter.setModel.bind(state.adapter);
+  state.adapter.setModel = async (...args) => {
+    trace.push("restore-model-start");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const res = await originalSetModel(...args);
+    trace.push("restore-model-end");
+    return res;
+  };
+  const originalSetMode = state.adapter.setPermissionMode.bind(state.adapter);
+  state.adapter.setPermissionMode = async (...args) => {
+    trace.push("restore-mode-start");
+    const res = await originalSetMode(...args);
+    trace.push("restore-mode-end");
+    return res;
+  };
+
+  await state.adapter.prompt({ id: "p2", text: "/orchestrator planner gemini-carbon-high", images: [] });
+  const firstCap = trace.indexOf("capability-carbon");
+  assert.ok(firstCap >= 0, "new planner capability is published after reload completes");
+  assert.ok(firstCap > trace.indexOf("restore-model-end"), "capability waits for model restoration");
+  assert.ok(firstCap > trace.indexOf("restore-mode-end"), "capability waits for mode restoration");
 });
 
 test("tool presentation maps exit_plan_mode, enter_plan_mode, and update_steps", async (t) => {
@@ -832,6 +887,7 @@ test("tool presentation maps exit_plan_mode, enter_plan_mode, and update_steps",
   assert.match(exit.title, /Plan/i);
   assert.doesNotMatch(JSON.stringify(exit), /"Plan":/);
   assert.equal(state.adapter.tools.present("Exit Plan Mode", { Plan: "Title plan" }, rel).detail.type, "plan_handoff");
+  assert.equal(state.adapter.tools.present("ExitPlanMode", { Plan: "Pascal plan" }, rel).detail.type, "plan_handoff");
 
   const enter = state.adapter.tools.present("enter_plan_mode", { Task: "Design the migration" }, rel);
   assert.equal(enter.detail.type, "plan_review");
@@ -839,6 +895,7 @@ test("tool presentation maps exit_plan_mode, enter_plan_mode, and update_steps",
   assert.match(enter.title, /Design the migration/);
   assert.match(enter.detail.note ?? "", /Design the migration/);
   assert.equal(state.adapter.tools.present("enter-plan-mode", { Task: "Hyphen review" }, rel).detail.type, "plan_review");
+  assert.equal(state.adapter.tools.present("EnterPlanMode", { Task: "Pascal review" }, rel).detail.type, "plan_review");
 
   const steps = state.adapter.tools.present("update_steps", {
     steps: [
@@ -948,6 +1005,21 @@ test("update_steps parsing handles streaming args, alternate list fields, arrays
   assert.deepEqual(plans[0].steps, [
     { text: "First", status: "in_progress" },
     { text: "Second", status: "completed" },
+  ]);
+
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "stream-title-1", name: "update_steps" });
+  notify({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "stream-title-1",
+    title: "Updating 2 steps",
+    rawInput: { steps: [{ text: "Alpha", status: "completed" }, { text: "Beta", status: "in_progress" }] },
+  });
+  plans = planEvents(mark);
+  assert.equal(plans.length, 1, "a display title on tool_call_update never shadows the tracked update_steps name");
+  assert.deepEqual(plans[0].steps, [
+    { text: "Alpha", status: "completed" },
+    { text: "Beta", status: "in_progress" },
   ]);
 
   mark = state.events.length;
@@ -1137,12 +1209,39 @@ test("the real Chat host enters exited state after a failed Orchestrator reload"
     settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
   });
   await state.adapter.start(null, state.host);
-  const { chat } = hostChat(state);
+  const { chat, timeline } = hostChat(state);
   chat.state.capabilities = structuredClone(state.adapter.capabilities);
   chat.state.sessionFile = null;
+  const before = state.events.length;
   const dispos = await hostWorld.Chat.prototype.send.call(chat, { text: "/orchestrator planner gemini-carbon-high", source: "external" });
   assert.equal(dispos.disposition, "handled");
   assert.equal(chat.state.phase, "exited", "the host does not stay in a zombie idle phase");
   assert.match(chat.state.error ?? "", /exited/i);
   assert.equal(chat.state.capabilities.orchestrator.planner, "gemini-neon-high", "the failed pair is never published as active");
+  const emitted = state.events.slice(before);
+  assert.equal(emitted.filter((event) => event.type === "exited").length, 1, "reload-fail-all emits exactly one exited event");
+  const exitedNotices = timeline.notices.filter((item) => /Send a message or use \/reload/.test(item.text));
+  assert.equal(exitedNotices.length, 1, "the timeline shows only one Chat.onExit notice");
+  assert.equal(timeline.notices.length, 2, "only the Orchestrator reload error and single exit notice appear");
+});
+
+test("the real Chat host preserves a populated timeline on reload-fail-load", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "reload-fail-load",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+  const { chat, timeline } = hostChat(state);
+  chat.state.capabilities = structuredClone(state.adapter.capabilities);
+  chat.state.sessionFile = state.adapter.sessionId;
+  timeline.addUser("hello");
+  const before = state.events.length;
+  const dispos = await hostWorld.Chat.prototype.send.call(chat, { text: "/orchestrator planner gemini-carbon-high", source: "external" });
+  assert.equal(dispos.disposition, "handled");
+  assert.equal(chat.state.phase, "exited");
+  assert.equal(state.events.slice(before).filter((event) => event.type === "exited").length, 1);
+  assert.deepEqual(timeline.items.filter((item) => item.kind === "user").map((item) => item.text), ["hello"]);
+  assert.equal(chat.state.capabilities.orchestrator.planner, "gemini-neon-high");
 });

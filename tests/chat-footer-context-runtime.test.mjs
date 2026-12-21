@@ -103,10 +103,10 @@ const providerRuntime = {
 };
 const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", ansi1: "ansi1" };
 
-function footer({ width, usage = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, switchingControl = null }) {
+function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, switchingControl = null }) {
   const { footerControls } = footerHarness();
   const view = {
-    store: { state: { model, capabilities: caps, usage } },
+    store: { state: { model, capabilities: caps, usage, telemetry } },
     providerId: () => "myflicker",
     providerName: () => "MyFlicker",
     control: (name) => { view.lastControl = name; },
@@ -216,7 +216,6 @@ function chatFixture({ caps = { contextWindow, providerRuntime: { ...providerRun
   chat.openPicker = (picker) => { opened.push(picker); chat.picker = picker; };
   chat.closePicker = () => { chat.picker = null; };
   chat.awaitControlSwitch = async () => null;
-  chat.awaitOrchestratorSwitch = async () => null;
   chat.log = () => {};
   chat.startHandoff = () => {};
   const cx = { notify() {}, spawn(fn) { fn(cx); }, sleep: async () => {} };
@@ -494,6 +493,18 @@ test("narrow model-chip formatting shortens Orchestrator variants cleanly", () =
     assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} keeps the model label in its budget`);
     assert.ok(labelNode?.maxWidth >= "Orch Carbon".length * 6.8, `${tier} does not truncate "Orch Carbon"`);
   }
+  for (const [label, expected] of [
+    ["4 Neon High → 4 Hydrogen High", "Neon → Hydrogen"],
+    ["4.6 Opus → 3.7 Sonnet", "Opus → Sonnet"],
+    ["3.1 Pro Neon → Helium High", "Neon → Helium"],
+  ]) {
+    const rendered = footer({
+      width: 400,
+      caps: { ...orchestratorCaps(), orchestrator: { ...orchestrator, label } },
+      model: { name: "Orchestrator (Neon)" },
+    });
+    assert.equal(textIn(chip(rendered.rendered, "chip-orchestrator")), expected, `md shortens "${label}" by model family`);
+  }
 });
 
 test("sm chips are icon-only with full tooltips and account for their width", () => {
@@ -515,6 +526,16 @@ test("sm chips are icon-only with full tooltips and account for their width", ()
     assert.equal(labelNode, undefined, `${id} collapses its label to the tooltip on sm`);
     assert.ok(item.tooltipText, `${id} keeps its full tooltip on sm`);
   }
+  assert.equal(chip(rendered, "chip-orchestrator").nodes.length, 1, "sm chip-orchestrator omits the empty chevron child");
+
+  const xs = footer({ width: 180, caps, model: { name: "Orchestrator (Carbon)" } });
+  assert.equal(chip(xs.rendered, "chip-orchestrator").nodes.length, 1, "xs chip-orchestrator omits the empty chevron child");
+
+  const telemetry = { rate: 42 };
+  const withoutOrch = footer({ width: 360, telemetry, caps: { contextWindow, providerRuntime: null }, model: { name: "Orchestrator (Carbon)" } });
+  const withOrch = footer({ width: 360, telemetry, caps: { contextWindow, providerRuntime: null, orchestrator }, model: { name: "Orchestrator (Carbon)" } });
+  assert.match(textIn(chip(withoutOrch.rendered, "chip-context")), /42 tok\/s/, "rate fits without the Orchestrator chip");
+  assert.doesNotMatch(textIn(chip(withOrch.rendered, "chip-context")), /tok\/s/, "Orchestrator chip width hides the rate before overflowing");
 });
 
 test("/orchestrator is a client command and opens a two-tab Planner/Executor picker", async () => {
@@ -634,32 +655,29 @@ test("Orchestrator switches are refused while working, cloning, or another contr
   assert.match(cloning.flashes[0], /cloning this session/i);
 });
 
-test("awaitOrchestratorSwitch ignores stale error notices and resolves on the new pair", async () => {
+test("awaitControlSwitch ignores stale error notices and resolves on the new Orchestrator pair", async () => {
   const { chat, cx } = chatFixture({ caps: orchestratorCaps() });
   delete chat.awaitControlSwitch;
-  delete chat.awaitOrchestratorSwitch;
   chat.store.items.push({ id: "old-notice", kind: "notice", level: "error", text: "an earlier failure" });
   const known = new Set(chat.store.items.map((item) => item.id));
   chat.store.items.push({ id: "new-notice", kind: "notice", level: "error", text: "Orchestrator settings could not be saved" });
-  const failure = await Object.getPrototypeOf(chat).awaitOrchestratorSwitch.call(chat, "planner", "gemini-carbon-high", known, cx);
+  const failure = await Object.getPrototypeOf(chat).awaitControlSwitch.call(chat, "orchestrator", "gemini-carbon-high", known, cx, "planner");
   assert.deepEqual(failure, { message: "Orchestrator settings could not be saved", visible: true });
 
   const success = chatFixture({ caps: orchestratorCaps() });
   delete success.chat.awaitControlSwitch;
-  delete success.chat.awaitOrchestratorSwitch;
   success.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high" };
   assert.equal(
-    await Object.getPrototypeOf(success.chat).awaitOrchestratorSwitch.call(success.chat, "planner", "gemini-carbon-high", new Set(), success.cx),
+    await Object.getPrototypeOf(success.chat).awaitControlSwitch.call(success.chat, "orchestrator", "gemini-carbon-high", new Set(), success.cx, "planner"),
     null,
   );
 
   const conflict = chatFixture({ caps: orchestratorCaps() });
   delete conflict.chat.awaitControlSwitch;
-  delete conflict.chat.awaitOrchestratorSwitch;
   conflict.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high" };
   conflict.chat.store.items.push({ id: "new-error", kind: "notice", level: "error", text: "Orchestrator reload failed" });
-  const conflictFailure = await Object.getPrototypeOf(conflict.chat).awaitOrchestratorSwitch.call(
-    conflict.chat, "planner", "gemini-carbon-high", new Set(), conflict.cx,
+  const conflictFailure = await Object.getPrototypeOf(conflict.chat).awaitControlSwitch.call(
+    conflict.chat, "orchestrator", "gemini-carbon-high", new Set(), conflict.cx, "planner",
   );
   assert.deepEqual(conflictFailure, { message: "Orchestrator reload failed", visible: true }, "a new error notice wins over a stale matching capability");
 });

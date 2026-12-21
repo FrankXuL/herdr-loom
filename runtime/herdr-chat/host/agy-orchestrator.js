@@ -449,8 +449,8 @@ async function persistOrchestratorSettings(adapter, { role, value, label }) {
   orchestrator[role] = value;
   data.orchestrator = orchestrator;
   if (active && role === "planner") {
-    const family = /neon/i.test(`${value} ${label}`) ? "Neon" : /carbon/i.test(`${value} ${label}`) ? "Carbon" : null;
-    if (family) data.model = `Orchestrator (${family})`;
+    const family = roleFamily(`${value} ${label}`);
+    if (family) data.model = family === "carbon" ? "Orchestrator (Carbon)" : "Orchestrator (Neon)";
   }
   await writeJsonAtomic(file, data);
 }
@@ -464,9 +464,9 @@ function liveModeId(adapter) {
 }
 
 function roleFamily(value) {
-  const label = String(value ?? "");
-  if (/\bneon\b/i.test(label)) return "neon";
-  if (/\bcarbon\b/i.test(label)) return "carbon";
+  const tokens = String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/);
+  if (tokens.includes("neon")) return "neon";
+  if (tokens.includes("carbon")) return "carbon";
   return null;
 }
 
@@ -494,11 +494,12 @@ function orchestratorModelIdForVariant(adapter, variant) {
   return candidates[0];
 }
 
-function resolveTargetModelId(adapter, { previousPlannerLabel, nextPlannerLabel, prevModelId }) {
-  const previousFamily = roleFamily(previousPlannerLabel);
-  const nextFamily = roleFamily(nextPlannerLabel);
-  if (nextFamily && nextFamily !== previousFamily) {
-    return orchestratorModelIdForVariant(adapter, nextFamily);
+function resolveTargetModelId(adapter, { role, nextPlannerValue, nextPlannerLabel, prevModelId }) {
+  if (role === "planner") {
+    const nextFamily = roleFamily(`${nextPlannerValue} ${nextPlannerLabel}`);
+    if (nextFamily && nextFamily !== orchestratorVariant(adapter)) {
+      return orchestratorModelIdForVariant(adapter, nextFamily);
+    }
   }
   return prevModelId;
 }
@@ -532,35 +533,56 @@ async function restoreLiveState(adapter, { targetModelId, prevModeId, prevSessio
   }
 }
 
-async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModelId, prevModeId, prevSessionName, targetModelId }) {
+async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModeId, prevSessionName, targetModelId, setReloading }) {
   const host = adapter.host;
+  let emittedExited = false;
+  const trackedHost = host && typeof host === "object"
+    ? new Proxy(host, {
+      get(target, prop, receiver) {
+        if (prop === "emit") {
+          return (event) => {
+            if (event?.type === "exited") emittedExited = true;
+            return target.emit(event);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    })
+    : host;
   const beat = setInterval(() => adapter.emit?.({ type: "heartbeat" }), 2000);
   beat?.unref?.();
+  setReloading?.(true);
   try {
     if (hadExisting && prevSessionName && sessionId && adapter.titles) adapter.titles.set(sessionId, prevSessionName);
     await adapter.dispose();
     try {
-      await adapter.start(hadExisting ? sessionId : null, host);
+      await adapter.start(hadExisting ? sessionId : null, trackedHost);
     } catch (error) {
+      adapter.host = host;
       const failedProc = adapter.proc;
       const stderrTail = typeof failedProc?.stderr === "string" ? failedProc.stderr : "";
       try { await adapter.dispose(); } catch {}
       const message = hadExisting
-        ? `Orchestrator settings were saved, but Antigravity could not reload the previous session (${errText(error)}). Use /reload to restart Antigravity, or /new to start a fresh session.`
+        ? `Orchestrator settings were saved, but Antigravity could not reload the previous session (${errText(error)}). Use /reload to restart Antigravity, or open a new Chat tab.`
         : `Orchestrator settings were saved, but Antigravity could not restart (${errText(error)}). Use /reload to restart Antigravity.`;
       adapter.emit({ type: "notice", level: "error", source: "host", text: message });
-      if (!adapter.alive) adapter.emit({ type: "exited", code: 1, signal: null, stderrTail });
+      if (!emittedExited && !adapter.alive) adapter.emit({ type: "exited", code: 1, signal: null, stderrTail });
       return { ok: false, error };
     }
+    adapter.host = host;
     await restoreLiveState(adapter, { targetModelId, prevModeId, prevSessionName, sessionId });
+    setReloading?.(false);
     adapter.emitConfigState?.();
     return { ok: true };
   } finally {
+    setReloading?.(false);
+    adapter.host = host;
     clearInterval(beat);
   }
 }
 
-async function handleOrchestratorCommand(adapter, raw, { sessionNames } = {}) {
+async function handleOrchestratorCommand(adapter, raw, { sessionNames, setReloading } = {}) {
   const parsed = parseOrchestratorCommand(raw);
   if (parsed.kind === "invalid") {
     throw new Error("Usage: /orchestrator planner <model> | executor <model>");
@@ -596,7 +618,6 @@ async function handleOrchestratorCommand(adapter, raw, { sessionNames } = {}) {
   const prevSessionName = text(sessionId ? sessionNames?.get(sessionId) : undefined)
     ?? text(sessionId ? adapter.titles?.get(sessionId) : undefined)
     ?? null;
-  const previousPlannerLabel = roleLabel(capability, "planner", capability.planner);
   try {
     await persistOrchestratorSettings(adapter, { role: parsed.role, value: target.value, label: target.label });
   } catch (error) {
@@ -614,9 +635,10 @@ async function handleOrchestratorCommand(adapter, raw, { sessionNames } = {}) {
     return { disposition: "handled" };
   }
   const hadExisting = Boolean(sessionId) && adapter.fresh !== true;
-  const nextPlannerLabel = roleLabel(updatedCapability, "planner", updatedCapability.planner);
-  const targetModelId = resolveTargetModelId(adapter, { previousPlannerLabel, nextPlannerLabel, prevModelId });
-  await reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModelId, prevModeId, prevSessionName, targetModelId });
+  const nextPlannerValue = updatedCapability.planner;
+  const nextPlannerLabel = roleLabel(updatedCapability, "planner", nextPlannerValue);
+  const targetModelId = resolveTargetModelId(adapter, { role: parsed.role, nextPlannerValue, nextPlannerLabel, prevModelId });
+  await reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModeId, prevSessionName, targetModelId, setReloading });
   return { disposition: "handled" };
 }
 
@@ -657,20 +679,19 @@ export function enhanceAgyAdapter(adapter) {
     return info;
   };
 
+  let reloadingOrchestrator = false;
   const originalEmitConfigState = typeof adapter.emitConfigState === "function"
     ? adapter.emitConfigState.bind(adapter)
     : null;
   adapter.emitConfigState = function wrappedEmitConfigState() {
     if (originalEmitConfigState) originalEmitConfigState();
     const active = isOrchestratorActive(adapter);
-    adapter.emit?.({
-      type: "capabilities",
-      capabilities: {
-        thinkingLevels: active ? [] : thoughtLevels(adapter),
-        permissionModes: Array.isArray(adapter.availableModes) ? adapter.availableModes : [],
-        orchestrator: orchestratorCapability(adapter),
-      },
-    });
+    const capabilities = {
+      thinkingLevels: active ? [] : thoughtLevels(adapter),
+      permissionModes: Array.isArray(adapter.availableModes) ? adapter.availableModes : [],
+    };
+    if (!reloadingOrchestrator) capabilities.orchestrator = orchestratorCapability(adapter);
+    adapter.emit?.({ type: "capabilities", capabilities });
     if (active) adapter.emit?.({ type: "thinking", level: null });
   };
 
@@ -691,11 +712,12 @@ export function enhanceAgyAdapter(adapter) {
       ...baseTools,
       present(name, args, rel) {
         const normalized = normalizeToolName(name);
-        if (normalized === "exit_plan_mode") {
+        const compact = normalized.replace(/_/g, "");
+        if (compact === "exitplanmode") {
           const plan = extractPlanText(args);
           return { title: "Plan handoff", detail: { type: "plan_handoff", plan } };
         }
-        if (normalized === "enter_plan_mode") {
+        if (compact === "enterplanmode") {
           const note = planReviewNote(args);
           return {
             title: `Plan review${note ? ` · ${firstLineText(note, 80)}` : ""}`,
@@ -752,12 +774,15 @@ export function enhanceAgyAdapter(adapter) {
     if (!hasImages && /^\/orchestrator(?:\s|$)/i.test(raw)) {
       orchestratorLock = true;
       try {
-        return await handleOrchestratorCommand(adapter, raw, { sessionNames });
+        return await handleOrchestratorCommand(adapter, raw, {
+          sessionNames,
+          setReloading: (value) => { reloadingOrchestrator = Boolean(value); },
+        });
       } finally {
         orchestratorLock = false;
       }
     }
-    resetTurnPlanTracking();
+    if (!adapter.activePrompt && adapter.alive && adapter.sessionId) resetTurnPlanTracking();
     return originalPrompt(prompt);
   };
 
@@ -823,10 +848,9 @@ export function enhanceAgyAdapter(adapter) {
     const result = originalOnNotification(method, params);
     if (kind === "tool_call" || kind === "tool_call_update") {
       const callId = text(update?.toolCallId);
-      const candidateName = text(update?.name) ?? text(update?.title);
       const known = callId ? stepsArgsByCall.get(callId) : undefined;
       const mapperName = callId ? text(adapter.mapper?.toolsSeen?.get(callId)?.name) : undefined;
-      const name = candidateName ?? known?.name ?? mapperName;
+      const name = text(update?.name) ?? known?.name ?? mapperName ?? text(update?.title);
       if (isUpdateStepsName(name)) {
         const providedArgs = update?.args ?? update?.rawInput;
         if (callId) {

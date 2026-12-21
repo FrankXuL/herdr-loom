@@ -1,0 +1,693 @@
+/**
+ * Antigravity Orchestrator enhancement layer.
+ *
+ * Antigravity's Orchestrator model pairs a Planner model with an Executor model
+ * inside a single Antigravity Chat session. The bundled `agy acp` process does
+ * not expose planner/executor `configOptions`, and ADR-0001 keeps the bundled
+ * host (`runtime/herdr-chat/host/main.js`) untouched, so this module wraps the
+ * native `AgyAdapter` instance in `providers-loader.js`:
+ *
+ * - repairs live `usage_update` refreshes and model/mode catalog updates;
+ * - clears stale thinking state and reports Orchestrator models accurately;
+ * - bridges Planner/Executor selection through the user's Antigravity CLI
+ *   `settings.json` with atomic writes and an idle ACP reconnect;
+ * - publishes `capabilities.orchestrator` and handles `/orchestrator`;
+ * - presents `exit_plan_mode` / `enter_plan_mode` / `update_steps` tools and
+ *   synchronizes the plan strip.
+ *
+ * `Orchestrator`, `Planner`, and `Executor` are scoped strictly to Antigravity's
+ * internal dual-model execution inside one Antigravity Chat.
+ */
+import { readFileSync } from "node:fs";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+const enhancedAdapters = new WeakSet();
+
+const ORCHESTRATOR_DEFAULTS = {
+  neon: {
+    planner: { family: "neon", display: "Gemini Neon High" },
+    executor: { family: "helium", display: "Gemini Helium High" },
+  },
+  carbon: {
+    planner: { family: "carbon", display: "Gemini Carbon High" },
+    executor: { family: "hydrogen", display: "Gemini Hydrogen High" },
+  },
+};
+
+const PLANNER_ROLE_RE = /gemini[^a-z0-9]*(?:neon|carbon)|claude[^a-z0-9]*opus/i;
+const EXECUTOR_ROLE_RE = /gemini[^a-z0-9]*(?:helium|hydrogen|neon)|claude[^a-z0-9]*sonnet/i;
+
+let tempCounter = 0;
+
+const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+const finite = (value) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+const errText = (error) => (error instanceof Error ? error.message : String(error));
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionValues(option) {
+  const values = [];
+  const visit = (items) => {
+    for (const item of Array.isArray(items) ? items : []) {
+      if (Array.isArray(item?.options)) visit(item.options);
+      else if (Array.isArray(item?.values)) visit(item.values);
+      else if (typeof item?.value === "string") values.push(item);
+    }
+  };
+  visit(option?.options);
+  return values;
+}
+
+function settingsPath() {
+  const override = text(process.env.AGY_SETTINGS_PATH);
+  return override ?? join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+function readSettingsSync(file = settingsPath()) {
+  let raw;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { value: {}, raw: null };
+    return { value: {}, raw: null, error };
+  }
+  try {
+    const value = JSON.parse(raw);
+    if (!isPlainObject(value)) return { value: {}, raw, error: new Error("the settings root is not a JSON object") };
+    return { value, raw };
+  } catch (error) {
+    return { value: {}, raw, error };
+  }
+}
+
+async function writeJsonAtomic(file, data) {
+  const temporary = `${file}.${process.pid}.${++tempCounter}.tmp`;
+  try {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(temporary, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    await rename(temporary, file);
+  } catch (error) {
+    try { await unlink(temporary); } catch {}
+    throw error;
+  }
+}
+
+/** Detect Orchestrator models by id or display name. */
+export function isOrchestratorModel(value) {
+  const candidate = text(value);
+  if (!candidate) return false;
+  return /^gemini-pro-orchestrator/i.test(candidate) || /^Orchestrator\b/i.test(candidate);
+}
+
+function currentModelDescriptor(adapter) {
+  const option = adapter.configOpt?.("model");
+  const id = text(option?.currentValue) ?? text(adapter.currentModelId) ?? "";
+  const optionMatch = optionValues(option).find((item) => item.value === id);
+  const availableMatch = (Array.isArray(adapter.availableModels) ? adapter.availableModels : [])
+    .find((model) => model?.modelId === id);
+  const name = text(optionMatch?.name) ?? text(availableMatch?.name) ?? id;
+  return { id, name };
+}
+
+function isOrchestratorActive(adapter) {
+  const { id, name } = currentModelDescriptor(adapter);
+  return isOrchestratorModel(id) || isOrchestratorModel(name);
+}
+
+function orchestratorVariant(adapter) {
+  const { id, name } = currentModelDescriptor(adapter);
+  const haystack = `${id} ${name}`;
+  if (/carbon/i.test(haystack)) return "carbon";
+  return "neon";
+}
+
+function catalogModels(adapter) {
+  const byValue = new Map();
+  for (const model of Array.isArray(adapter.availableModels) ? adapter.availableModels : []) {
+    const value = text(model?.modelId);
+    if (!value) continue;
+    byValue.set(value, { value, label: text(model?.name) ?? value });
+  }
+  for (const item of optionValues(adapter.configOpt?.("model"))) {
+    if (!byValue.has(item.value)) byValue.set(item.value, { value: item.value, label: text(item.name) ?? item.value });
+  }
+  return [...byValue.values()];
+}
+
+function matchesRole(model, role) {
+  if (isOrchestratorModel(model.value) || isOrchestratorModel(model.label)) return false;
+  const haystack = `${model.value} ${model.label}`;
+  return (role === "planner" ? PLANNER_ROLE_RE : EXECUTOR_ROLE_RE).test(haystack);
+}
+
+function compactRoleLabel(label) {
+  return String(label ?? "").replace(/^(?:Gemini|Google|Anthropic|Claude)\s+/i, "").trim();
+}
+
+function matchSavedModel(models, raw) {
+  const wanted = text(raw);
+  if (!wanted) return null;
+  const lower = wanted.toLowerCase();
+  const key = (value) => String(value ?? "").trim().toLowerCase();
+  return models.find((model) => key(model.value) === lower)
+    ?? models.find((model) => key(model.label) === lower)
+    ?? models.find((model) => key(model.label).replace(/\s+/g, "-") === lower)
+    ?? models.find((model) => key(model.value).replace(/[-_]+/g, "-") === lower)
+    ?? null;
+}
+
+function defaultRoleOption(role, variant, models) {
+  const defaults = ORCHESTRATOR_DEFAULTS[variant] ?? ORCHESTRATOR_DEFAULTS.neon;
+  const spec = defaults[role];
+  const family = new RegExp(spec.family, "i");
+  const matches = models.filter((model) => matchesRole(model, role) && family.test(`${model.value} ${model.label}`));
+  const preferred = matches.find((model) => /high/i.test(`${model.value} ${model.label}`)) ?? matches[0];
+  return preferred ?? { value: spec.display, label: spec.display };
+}
+
+function resolveRole(role, raw, variant, models) {
+  const matched = matchSavedModel(models, raw);
+  if (matched) return matched;
+  const custom = text(raw);
+  if (custom) return { value: custom, label: custom };
+  return defaultRoleOption(role, variant, models);
+}
+
+function roleOptions(role, models, current) {
+  const options = models.filter((model) => matchesRole(model, role))
+    .map((model) => ({ value: model.value, label: model.label }));
+  if (current && !options.some((option) => option.value === current.value)) {
+    options.push({ value: current.value, label: current.label });
+  }
+  return options;
+}
+
+function orchestratorCapability(adapter) {
+  const settings = readSettingsSync().value;
+  const configured = isPlainObject(settings?.orchestrator) ? settings.orchestrator : {};
+  const models = catalogModels(adapter);
+  const active = isOrchestratorActive(adapter);
+  const variant = orchestratorVariant(adapter);
+  const planner = resolveRole("planner", configured.planner, variant, models);
+  const executor = resolveRole("executor", configured.executor, variant, models);
+  return {
+    active,
+    planner: planner.value,
+    executor: executor.value,
+    label: `${compactRoleLabel(planner.label)} → ${compactRoleLabel(executor.label)}`,
+    planners: roleOptions("planner", models, planner),
+    executors: roleOptions("executor", models, executor),
+  };
+}
+
+function thoughtLevels(adapter) {
+  return optionValues(adapter.configOpt?.("thought_level"))
+    .map((item) => item.value)
+    .filter((value) => typeof value === "string" && value.length > 0);
+}
+
+function dynamicCapabilities(adapter, baseCapabilities) {
+  const active = isOrchestratorActive(adapter);
+  const thought = adapter.configOpt?.("thought_level");
+  const configLoaded = Array.isArray(adapter.configOptions) && adapter.configOptions.length > 0;
+  const fallbackLevels = Array.isArray(baseCapabilities.thinkingLevels) ? baseCapabilities.thinkingLevels : [];
+  const levels = active ? [] : configLoaded ? thoughtLevels(adapter) : fallbackLevels;
+  return {
+    ...baseCapabilities,
+    thinkingLevels: levels,
+    ...(Array.isArray(adapter.availableModes) && adapter.availableModes.length
+      ? { permissionModes: adapter.availableModes }
+      : {}),
+    orchestrator: orchestratorCapability(adapter),
+  };
+}
+
+function coerceArgs(args) {
+  if (typeof args === "string") {
+    try {
+      const parsed = JSON.parse(args);
+      return isPlainObject(parsed) ? parsed : {};
+    } catch {
+      return { text: args };
+    }
+  }
+  return isPlainObject(args) ? args : {};
+}
+
+function firstLineText(value, max = 80) {
+  const line = String(value ?? "").split(/\r?\n/)[0] ?? "";
+  return line.length > max ? `${line.slice(0, max)}…` : line;
+}
+
+function normalizeStepStatus(raw) {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (["completed", "complete", "done", "finished", "success", "succeeded"].includes(value)) return "completed";
+  if (["in_progress", "in-progress", "inprogress", "active", "running", "started"].includes(value)) return "in_progress";
+  return "pending";
+}
+
+function stepFromString(value) {
+  let stepText = String(value ?? "").trim();
+  if (!stepText) return null;
+  let status = "pending";
+  if (/^[-*]\s*\[[xX]\]\s*/.test(stepText)) {
+    status = "completed";
+    stepText = stepText.replace(/^[-*]\s*\[[xX]\]\s*/, "");
+  } else if (/^[-*]\s*\[\s*\]\s*/.test(stepText)) {
+    stepText = stepText.replace(/^[-*]\s*\[\s*\]\s*/, "");
+  }
+  stepText = stepText.replace(/^\d+[.)]\s*/, "").replace(/^[-*•]\s*/, "").trim();
+  return stepText ? { text: stepText, status } : null;
+}
+
+function normalizeStep(item) {
+  if (typeof item === "string") return stepFromString(item);
+  if (!isPlainObject(item)) return null;
+  const stepText = text(item.text) ?? text(item.content) ?? text(item.title)
+    ?? text(item.Description) ?? text(item.description)
+    ?? text(item.Step) ?? text(item.step)
+    ?? text(item.name) ?? text(item.Name)
+    ?? text(item.Task) ?? text(item.task);
+  if (!stepText) return null;
+  let status;
+  if (item.completed === true || item.done === true) status = "completed";
+  else status = normalizeStepStatus(item.status ?? item.Status ?? item.state ?? item.State);
+  return { text: stepText, status };
+}
+
+function extractSteps(rawArgs) {
+  const args = coerceArgs(rawArgs);
+  if (Array.isArray(args)) return args.map(normalizeStep).filter(Boolean);
+  if (!isPlainObject(args)) return [];
+  for (const key of ["steps", "Steps", "items", "Items"]) {
+    const candidate = args[key];
+    if (Array.isArray(candidate)) {
+      const steps = candidate.map(normalizeStep).filter(Boolean);
+      if (steps.length) return steps;
+    }
+  }
+  for (const key of ["plan", "Plan", "steps", "Steps"]) {
+    const candidate = args[key];
+    if (Array.isArray(candidate)) {
+      const steps = candidate.map(normalizeStep).filter(Boolean);
+      if (steps.length) return steps;
+    } else if (typeof candidate === "string" && candidate.trim()) {
+      const steps = candidate.split(/\r?\n/).map(stepFromString).filter(Boolean);
+      if (steps.length) return steps;
+    } else if (isPlainObject(candidate)) {
+      const nested = extractSteps(candidate);
+      if (nested.length) return nested;
+    }
+  }
+  for (const key of ["text", "Text", "content", "Content", "summary", "Summary"]) {
+    const candidate = args[key];
+    if (typeof candidate === "string" && candidate.trim()) {
+      const steps = candidate.split(/\r?\n/).map(stepFromString).filter(Boolean);
+      if (steps.length) return steps;
+    }
+  }
+  return [];
+}
+
+function extractPlanText(rawArgs) {
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") return extractPlanText(parsed);
+    } catch {}
+    return trimmed;
+  }
+  if (Array.isArray(rawArgs)) {
+    const steps = rawArgs.map(normalizeStep).filter(Boolean);
+    if (steps.length) {
+      return steps.map((step) => `${step.status === "completed" ? "- [x]" : "- [ ]"} ${step.text}`).join("\n");
+    }
+    return "";
+  }
+  const args = coerceArgs(rawArgs);
+  for (const key of ["Plan", "plan", "PlanText", "planText", "Markdown", "markdown", "Content", "content", "Body", "body", "Summary", "summary", "text", "Text"]) {
+    const candidate = args[key];
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  const steps = extractSteps(args);
+  if (steps.length) {
+    return steps.map((step) => `${step.status === "completed" ? "- [x]" : step.status === "in_progress" ? "- [ ] (in progress)" : "- [ ]"} ${step.text}`).join("\n");
+  }
+  for (const key of ["plan", "Plan", "result", "Result"]) {
+    if (isPlainObject(args[key])) {
+      const nested = extractPlanText(args[key]);
+      if (nested) return nested;
+    }
+  }
+  return "";
+}
+
+function planReviewNote(rawArgs) {
+  const args = coerceArgs(rawArgs);
+  return text(args.Task) ?? text(args.task) ?? text(args.Prompt) ?? text(args.prompt)
+    ?? text(args.Description) ?? text(args.description)
+    ?? text(args.Title) ?? text(args.title)
+    ?? text(args.Plan) ?? text(args.plan) ?? "";
+}
+
+function isUpdateStepsName(value) {
+  const name = text(value);
+  if (!name) return false;
+  return /^update[_\s-]*steps$/i.test(name);
+}
+
+function stepProgress(args) {
+  const steps = extractSteps(args);
+  const done = steps.filter((step) => step.status === "completed").length;
+  const current = steps.find((step) => step.status === "in_progress")
+    ?? steps.find((step) => step.status === "pending")
+    ?? steps[steps.length - 1]
+    ?? null;
+  return { steps, done, total: steps.length, summary: current?.text ?? "" };
+}
+
+function resolveRoleOption(capability, role, rawValue) {
+  const options = role === "planner" ? capability.planners : capability.executors;
+  const wanted = String(rawValue ?? "").trim().toLowerCase();
+  const key = (value) => String(value ?? "").trim().toLowerCase();
+  return options.find((option) => key(option.value) === wanted)
+    ?? options.find((option) => key(option.label) === wanted)
+    ?? options.find((option) => key(option.label).replace(/\s+/g, "-") === wanted)
+    ?? null;
+}
+
+function parseOrchestratorCommand(raw) {
+  const match = /^\/orchestrator(?:\s+([\s\S]*))?$/i.exec(raw);
+  if (!match) return null;
+  const rest = (match[1] ?? "").trim();
+  if (!rest) return { kind: "show" };
+  const roleMatch = /^(planner|executor)(?:\s+([\s\S]+))?$/i.exec(rest);
+  if (!roleMatch) return { kind: "invalid" };
+  const role = roleMatch[1].toLowerCase();
+  const value = (roleMatch[2] ?? "").trim();
+  return value ? { kind: "set", role, value } : { kind: "picker", role };
+}
+
+async function persistOrchestratorSettings(adapter, { role, value, label }) {
+  const file = settingsPath();
+  const current = readSettingsSync(file);
+  if (current.error) throw new Error(`${file}: ${errText(current.error)}`);
+  const data = current.value;
+  const orchestrator = isPlainObject(data.orchestrator) ? { ...data.orchestrator } : {};
+  const active = isOrchestratorActive(adapter);
+  orchestrator[role] = value;
+  data.orchestrator = orchestrator;
+  if (active && role === "planner") {
+    const family = /neon/i.test(`${value} ${label}`) ? "Neon" : /carbon/i.test(`${value} ${label}`) ? "Carbon" : null;
+    if (family) data.model = `Orchestrator (${family})`;
+  }
+  await writeJsonAtomic(file, data);
+}
+
+async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId }) {
+  const host = adapter.host;
+  await adapter.dispose();
+  try {
+    await adapter.start(hadExisting ? sessionId : null, host);
+    if (hadExisting) {
+      try {
+        await adapter.applyUserDefaults?.();
+      } catch (error) {
+        adapter.host?.log?.(`failed to reapply Antigravity defaults after Orchestrator reload: ${errText(error)}`);
+      }
+    }
+    adapter.emitConfigState?.();
+    return { ok: true };
+  } catch (error) {
+    try { await adapter.dispose(); } catch {}
+    if (hadExisting) {
+      try {
+        await adapter.start(null, host);
+        adapter.emitConfigState?.();
+        adapter.emit({
+          type: "notice",
+          level: "error",
+          source: "host",
+          text: `Antigravity could not reload the previous session (${errText(error)}). Opened a fresh session instead; the previous conversation is still in /resume.`,
+        });
+        return { ok: true, recovered: true };
+      } catch (recoveryError) {
+        try { await adapter.dispose(); } catch {}
+        adapter.host?.log?.(`Antigravity orchestrator recovery failed: ${errText(recoveryError)}`);
+      }
+    }
+    adapter.emit({
+      type: "notice",
+      level: "error",
+      source: "host",
+      text: `Antigravity could not restart after updating Orchestrator settings: ${errText(error)}. Use /reload to restart Antigravity; your session stays on disk.`,
+    });
+    return { ok: false, error };
+  }
+}
+
+async function handleOrchestratorCommand(adapter, raw) {
+  const parsed = parseOrchestratorCommand(raw);
+  if (parsed.kind === "invalid") {
+    throw new Error("Usage: /orchestrator planner <model> | executor <model>");
+  }
+  if (parsed.kind === "show" || parsed.kind === "picker") {
+    adapter.emitConfigState?.();
+    return { disposition: "handled" };
+  }
+  const capability = orchestratorCapability(adapter);
+  const options = parsed.role === "planner" ? capability.planners : capability.executors;
+  if (!options.length) throw new Error(`Antigravity exposes no Orchestrator ${parsed.role} options.`);
+  const target = resolveRoleOption(capability, parsed.role, parsed.value);
+  if (!target) {
+    throw new Error(`Unknown Orchestrator ${parsed.role} "${parsed.value}": choose ${options.map((option) => option.label).join(", ")}`);
+  }
+  if (!adapter.alive || !adapter.proc) {
+    throw new Error("Antigravity is not running. Use /reload to restart it.");
+  }
+  if (!adapter.sessionId) {
+    throw new Error("Antigravity has no session open. Use /reload to restart it.");
+  }
+  if (adapter.activePrompt) {
+    throw new Error("Antigravity is still working: send it after this run, or press Esc to stop.");
+  }
+  if (String(capability[parsed.role]) === String(target.value)) {
+    adapter.emitConfigState?.();
+    return { disposition: "handled" };
+  }
+  try {
+    await persistOrchestratorSettings(adapter, { role: parsed.role, value: target.value, label: target.label });
+  } catch (error) {
+    adapter.emit({
+      type: "notice",
+      level: "error",
+      source: "host",
+      text: `Orchestrator settings could not be saved: ${errText(error)}. The previous settings are unchanged.`,
+    });
+    return { disposition: "handled" };
+  }
+  const hadExisting = Boolean(adapter.sessionId) && adapter.fresh !== true;
+  const sessionId = adapter.sessionId;
+  const reloaded = await reloadAfterSettingsChange(adapter, { hadExisting, sessionId });
+  if (reloaded.ok && adapter.alive) adapter.emitConfigState?.();
+  else adapter.emit({ type: "capabilities", capabilities: { orchestrator: orchestratorCapability(adapter) } });
+  return { disposition: "handled" };
+}
+
+/**
+ * Wrap the native `AgyAdapter` instance in place (mirroring `enhanceCodexAdapter`).
+ */
+export function enhanceAgyAdapter(adapter) {
+  if (!adapter || typeof adapter !== "object"
+    || typeof adapter.prompt !== "function"
+    || typeof adapter.onNotification !== "function") {
+    return adapter;
+  }
+  if (enhancedAdapters.has(adapter)) return adapter;
+  enhancedAdapters.add(adapter);
+
+  const baseCapabilities = isPlainObject(adapter.capabilities) ? { ...adapter.capabilities } : {};
+  Object.defineProperty(adapter, "capabilities", {
+    configurable: true,
+    enumerable: true,
+    get() { return dynamicCapabilities(adapter, baseCapabilities); },
+  });
+
+  const originalModelInfo = typeof adapter.modelInfo === "function" ? adapter.modelInfo.bind(adapter) : null;
+  adapter.modelInfo = function wrappedModelInfo() {
+    const info = originalModelInfo
+      ? originalModelInfo()
+      : { provider: "antigravity", id: adapter.currentModelId ?? "default", name: adapter.currentModelId ?? "default" };
+    if (isOrchestratorActive(adapter)) return { ...info, reasoning: false };
+    return info;
+  };
+
+  const originalEmitConfigState = typeof adapter.emitConfigState === "function"
+    ? adapter.emitConfigState.bind(adapter)
+    : null;
+  adapter.emitConfigState = function wrappedEmitConfigState() {
+    if (originalEmitConfigState) originalEmitConfigState();
+    const active = isOrchestratorActive(adapter);
+    const thought = adapter.configOpt?.("thought_level");
+    adapter.emit?.({
+      type: "capabilities",
+      capabilities: {
+        thinkingLevels: active ? [] : thoughtLevels(adapter),
+        permissionModes: Array.isArray(adapter.availableModes) ? adapter.availableModes : [],
+        orchestrator: orchestratorCapability(adapter),
+      },
+    });
+    if (active && !thought) adapter.emit?.({ type: "thinking", level: null });
+  };
+
+  const originalListModels = typeof adapter.listModels === "function" ? adapter.listModels.bind(adapter) : null;
+  adapter.listModels = async function wrappedListModels(...args) {
+    const models = originalListModels ? await originalListModels(...args) : [];
+    const capability = orchestratorCapability(adapter);
+    return models.map((model) => {
+      if (!isOrchestratorModel(model?.id) && !isOrchestratorModel(model?.name)) return model;
+      return { ...model, reasoning: false, meta: capability.label || "Planner → Executor" };
+    });
+  };
+
+  if (adapter.tools && typeof adapter.tools === "object") {
+    const baseTools = adapter.tools;
+    const basePresent = typeof baseTools.present === "function" ? baseTools.present.bind(baseTools) : null;
+    adapter.tools = {
+      ...baseTools,
+      present(name, args, rel) {
+        const lower = String(name ?? "").toLowerCase();
+        if (lower === "exit_plan_mode") {
+          const plan = extractPlanText(args);
+          return { title: "Plan handoff", detail: { type: "plan_handoff", plan } };
+        }
+        if (lower === "enter_plan_mode") {
+          const note = planReviewNote(args);
+          return {
+            title: `Plan review${note ? ` · ${firstLineText(note, 80)}` : ""}`,
+            detail: { type: "plan_review", ...(note ? { note } : {}) },
+          };
+        }
+        if (isUpdateStepsName(name)) {
+          const progress = stepProgress(args);
+          const title = progress.total
+            ? `Steps ${progress.done}/${progress.total}${progress.summary ? ` · ${firstLineText(progress.summary, 60)}` : ""}`
+            : "Steps";
+          return { title, detail: { type: "step_progress", ...progress } };
+        }
+        return basePresent ? basePresent(name, args, rel) : null;
+      },
+    };
+  }
+
+  let sawPlanThisTurn = false;
+  let lastStepsSignature = null;
+  const stepsArgsByCall = new Map();
+
+  const resetTurnPlanTracking = () => {
+    sawPlanThisTurn = false;
+    lastStepsSignature = null;
+    stepsArgsByCall.clear();
+  };
+
+  const originalStart = typeof adapter.start === "function" ? adapter.start.bind(adapter) : null;
+  if (originalStart) {
+    adapter.start = async function wrappedStart(...args) {
+      resetTurnPlanTracking();
+      return originalStart(...args);
+    };
+  }
+
+  const originalPrompt = adapter.prompt.bind(adapter);
+  adapter.prompt = async function wrappedPrompt(prompt) {
+    const raw = typeof prompt?.text === "string" ? prompt.text.trim() : "";
+    const hasImages = Array.isArray(prompt?.images) && prompt.images.length > 0;
+    if (!hasImages && /^\/orchestrator(?:\s|$)/i.test(raw)) {
+      return handleOrchestratorCommand(adapter, raw);
+    }
+    resetTurnPlanTracking();
+    return originalPrompt(prompt);
+  };
+
+  const originalOnNotification = adapter.onNotification.bind(adapter);
+  adapter.onNotification = function wrappedOnNotification(method, params = {}) {
+    if (method !== "session/update") return originalOnNotification(method, params);
+    const update = params?.update;
+    const kind = text(update?.sessionUpdate);
+    if (kind === "usage_update") {
+      const previousUsed = adapter.contextUsed;
+      const previousWindow = adapter.contextWindow;
+      const result = originalOnNotification(method, params);
+      const used = finite(update.used);
+      const size = finite(update.size);
+      const usedChanged = used !== undefined && adapter.contextUsed !== previousUsed;
+      const sizeChanged = size !== undefined && size > 0 && adapter.contextWindow !== previousWindow;
+      if (usedChanged || sizeChanged) adapter.emit?.({ type: "usage_update" });
+      return result;
+    }
+    if (kind === "available_models_update") {
+      adapter.emit?.({ type: "heartbeat" });
+      if (Array.isArray(update.availableModels)) {
+        adapter.availableModels = update.availableModels
+          .filter((model) => typeof model?.modelId === "string")
+          .map((model) => ({ modelId: model.modelId, name: text(model.name) ?? model.modelId }));
+      }
+      if (typeof update.currentModelId === "string") {
+        adapter.currentModelId = update.currentModelId;
+        const modelOption = adapter.configOpt?.("model");
+        if (modelOption) modelOption.currentValue = update.currentModelId;
+      }
+      adapter.emitConfigState?.();
+      return;
+    }
+    if (kind === "available_modes_update") {
+      adapter.emit?.({ type: "heartbeat" });
+      if (Array.isArray(update.availableModes)) {
+        adapter.availableModes = update.availableModes
+          .filter((mode) => typeof mode?.id === "string")
+          .map((mode) => ({
+            id: mode.id,
+            label: text(mode.name) ?? mode.id,
+            ...(text(mode.description) ? { description: mode.description } : {}),
+          }));
+      }
+      if (typeof update.currentModeId === "string") adapter.setModeCache?.(update.currentModeId);
+      adapter.emitConfigState?.();
+      return;
+    }
+    if (kind === "plan") sawPlanThisTurn = true;
+    const result = originalOnNotification(method, params);
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      const callId = text(update?.toolCallId);
+      const candidateName = text(update?.name) ?? text(update?.title);
+      const knownName = callId ? stepsArgsByCall.get(callId)?.name : undefined;
+      const name = candidateName ?? knownName;
+      if (isUpdateStepsName(name)) {
+        const providedArgs = update?.args ?? update?.rawInput;
+        if (callId && providedArgs !== undefined) {
+          stepsArgsByCall.set(callId, { name, args: providedArgs });
+        }
+        const args = providedArgs ?? (callId ? stepsArgsByCall.get(callId)?.args : undefined);
+        const steps = extractSteps(args);
+        if (steps.length && !sawPlanThisTurn) {
+          const signature = JSON.stringify(steps);
+          if (signature !== lastStepsSignature) {
+            lastStepsSignature = signature;
+            const event = { type: "plan", steps };
+            if (adapter.replayBuffer !== null && adapter.replayBuffer !== undefined) adapter.replayBuffer.push(event);
+            else adapter.emit?.(event);
+          }
+        }
+      }
+    }
+    return result;
+  };
+
+  return adapter;
+}

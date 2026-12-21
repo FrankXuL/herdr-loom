@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { AcpAdapter } from "./acp-adapter.js";
+import { enhanceAgyAdapter } from "./agy-orchestrator.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
 
 function defaultAppHome() {
@@ -97,7 +98,9 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
           const adapter = hook.create({ ...opts, command: createCommand(opts.command) });
           adapter.id = provider.id;
           adapter.name = provider.label;
-          return provider.id === "codex" ? enhanceCodexAdapter(adapter) : adapter;
+          if (provider.id === "codex") return enhanceCodexAdapter(adapter);
+          if (provider.id === "agy") return enhanceAgyAdapter(adapter);
+          return adapter;
         },
         tuiSession: hook.tuiSession,
       };

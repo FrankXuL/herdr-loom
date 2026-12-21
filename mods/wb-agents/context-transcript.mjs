@@ -96,7 +96,7 @@ function modelNameWindow(provider, model) {
   if (/(?:\[\s*1m\s*\]|\b1m\b)/i.test(model)) return ONE_MILLION_CONTEXT_WINDOW;
   if (provider === "claude") return DEFAULT_CONTEXT_WINDOW;
   if (provider === "antigravity") {
-    if (/^gemini(?:[-_/ ]|$)/i.test(model)) {
+    if (/^gemini(?:[-_/ ]|$)/i.test(model) || /^orchestrator\b/i.test(model)) {
       return ONE_MILLION_CONTEXT_WINDOW;
     }
     return DEFAULT_CONTEXT_WINDOW;

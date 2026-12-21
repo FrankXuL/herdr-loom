@@ -75,9 +75,11 @@ function footerHarness() {
 function mainHarness() {
   const chatClass = block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", " ") + "\n}";
   class PickerHarness {
-    constructor(kind, title, items, onChoose, options) {
+    constructor(kind, title, items, onChoose, options = {}) {
       Object.assign(this, { kind, title, items, onChoose, options });
+      this.scopes = options?.scopes ?? null;
     }
+    setItems(items) { this.items = items; }
     choose(value, cx) { this.onChoose(this.items.find((item) => item.value === value), cx); }
   }
   return new Function("View", "Picker", "message", "PROVIDER_NAMES", "DEFAULT_PROVIDER", `${chatClass}\nreturn HerdrChat;`)(
@@ -214,6 +216,7 @@ function chatFixture({ caps = { contextWindow, providerRuntime: { ...providerRun
   chat.openPicker = (picker) => { opened.push(picker); chat.picker = picker; };
   chat.closePicker = () => { chat.picker = null; };
   chat.awaitControlSwitch = async () => null;
+  chat.awaitOrchestratorSwitch = async () => null;
   chat.log = () => {};
   chat.startHandoff = () => {};
   const cx = { notify() {}, spawn(fn) { fn(cx); }, sleep: async () => {} };
@@ -405,3 +408,195 @@ test("a clone the host reports as a notice is not repeated as a flash", async ()
   assert.equal(flashes.some((text) => /Cloning the session failed/.test(text)), false, "the visible notice already says it");
   assert.equal(chat.cloningSession, false);
 });
+
+// ---- Antigravity Orchestrator footer chip, shortModel, and Picker wiring ----
+
+const orchestrator = {
+  active: true,
+  planner: "gemini-neon-high",
+  executor: "gemini-helium-high",
+  label: "Neon High → Helium High",
+  planners: [
+    { value: "gemini-neon-high", label: "Gemini Neon High" },
+    { value: "gemini-carbon-high", label: "Gemini Carbon High" },
+    { value: "claude-opus-4", label: "Claude Opus 4" },
+  ],
+  executors: [
+    { value: "gemini-helium-high", label: "Gemini Helium High" },
+    { value: "gemini-hydrogen-high", label: "Gemini Hydrogen High" },
+    { value: "gemini-neon-high", label: "Gemini Neon High" },
+    { value: "claude-sonnet-4", label: "Claude Sonnet 4" },
+  ],
+};
+const orchestratorCaps = () => ({
+  thinkingLevels: ["high"],
+  orchestrator,
+  contextWindow,
+  providerRuntime,
+});
+
+test("active Orchestrator hides the thinking chip and renders the pair chip across width tiers", () => {
+  for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
+    const { rendered, view } = footer({
+      width,
+      caps: orchestratorCaps(),
+      model: { name: "Orchestrator (Neon)" },
+    });
+    assert.equal(chip(rendered, "chip-thinking"), undefined, `${tier} hides the standalone thinking chip`);
+    const pair = chip(rendered, "chip-orchestrator");
+    assert.ok(pair, `${tier} renders the compact Orchestrator pair chip`);
+    assert.equal(pair.nodes.find((node) => node?.kind === "icon")?.iconName, "sparkles");
+    assert.ok(pair.clickHandler, `${tier} opens the Orchestrator picker`);
+    pair.clickHandler(null, {});
+    assert.equal(view.lastControl, "chip:orchestrator");
+    assert.match(pair.tooltipText, /Planner.*Gemini Neon High/);
+    assert.match(pair.tooltipText, /Executor.*Gemini Helium High/);
+    assert.match(pair.tooltipText, /\/orchestrator/);
+    assert.equal(view.footerChips.includes("orchestrator"), true);
+    const label = textIn(pair);
+    if (tier === "xs") {
+      assert.doesNotMatch(label, /Neon|Helium/, "extra-small keeps the pair details in the tooltip");
+    } else if (tier === "sm") {
+      assert.match(label, /Neon.*Helium/);
+      assert.doesNotMatch(label, /High/, "small widths drop the effort suffix");
+    } else {
+      assert.match(label, /Neon High.*Helium High/);
+    }
+    if (tier !== "xs") {
+      const labelNode = pair.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && /Neon|Helium/.test(child)));
+      const maxWidth = tier === "sm" ? 76 : tier === "md" ? 110 : 160;
+      assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} constrains the pair label to the width budget`);
+    }
+  }
+});
+
+test("inactive Orchestrator keeps the thinking chip and shows no pair chip", () => {
+  const caps = { thinkingLevels: ["high"], orchestrator: { ...orchestrator, active: false } };
+  const { rendered, view } = footer({ width: 600, caps });
+  assert.ok(chip(rendered, "chip-thinking"));
+  assert.equal(chip(rendered, "chip-orchestrator"), undefined);
+  assert.equal(view.footerChips.includes("thinking"), true);
+});
+
+test("narrow model-chip formatting shortens Orchestrator variants cleanly", () => {
+  const neon = footer({ width: 250, model: { name: "Orchestrator (Neon)" } });
+  const neonText = textIn(chip(neon.rendered, "chip-model"));
+  assert.equal(neonText, "Orch Neon");
+  const carbon = footer({ width: 250, model: { name: "Orchestrator (Carbon)" } });
+  assert.equal(textIn(chip(carbon.rendered, "chip-model")), "Orch Carbon");
+  const claude = footer({ width: 250, model: { name: "Claude Haiku 4.5" } });
+  assert.equal(textIn(chip(claude.rendered, "chip-model")), "Haiku 4.5");
+});
+
+test("/orchestrator is a client command and opens a two-tab Planner/Executor picker", async () => {
+  const { chat, opened, calls, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  const command = chat.commandList().find((item) => item.name === "orchestrator");
+  assert.ok(command, "the slash menu lists /orchestrator when the agent publishes Orchestrator controls");
+  assert.equal(command.handler, "client");
+  assert.match(command.description, /Orchestrator/);
+
+  chat.control("chip:orchestrator", cx);
+  assert.equal(opened[0]?.kind, "orchestrator");
+  chat.closePicker(cx);
+
+  chat.clientCommand("orchestrator", "", cx);
+  assert.equal(opened[1]?.kind, "orchestrator");
+  assert.deepEqual(opened[1]?.scopes?.labels, ["Planner", "Executor"]);
+  assert.deepEqual(opened[1]?.items.map((item) => item.value), ["gemini-neon-high", "gemini-carbon-high", "claude-opus-4"]);
+  assert.equal(opened[1].scopes.index, 0);
+
+  opened[1].scopes.onChange(1, cx);
+  assert.deepEqual(opened[1]?.items.map((item) => item.value), ["gemini-helium-high", "gemini-hydrogen-high", "gemini-neon-high", "claude-sonnet-4"]);
+  assert.equal(opened[1].scopes.index, 1);
+  opened[1].choose("gemini-hydrogen-high", cx);
+  await flush();
+  assert.deepEqual(calls, [["send", { text: "/orchestrator executor gemini-hydrogen-high", source: "external" }]]);
+  assert.match(flashes[0], /Switching Orchestrator executor to Gemini Hydrogen High/);
+  assert.equal(chat.switchingControl, null);
+  assert.equal(flashes.at(-1), "Orchestrator executor: Gemini Hydrogen High");
+});
+
+test("typing /orchestrator in the composer routes to the local control handler", async () => {
+  const { chat, calls, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.composer.value = "/orchestrator planner gemini-carbon-high";
+  chat.send(cx);
+  await flush();
+  assert.deepEqual(calls, [["send", { text: "/orchestrator planner gemini-carbon-high", source: "external" }]]);
+});
+
+test("/orchestrator with a role and value switches without queueing; a role alone opens that tab", async () => {
+  const { chat, opened, calls, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.clientCommand("orchestrator", "planner gemini-carbon-high", cx);
+  assert.equal(chat.switchingControl?.kind, "orchestrator");
+  assert.equal(chat.switchingControl?.role, "planner");
+  assert.match(flashes[0], /Switching Orchestrator planner to Gemini Carbon High/);
+  assert.deepEqual(calls, [["send", { text: "/orchestrator planner gemini-carbon-high", source: "external" }]]);
+  await flush();
+  assert.equal(chat.switchingControl, null);
+  assert.equal(flashes.at(-1), "Orchestrator planner: Gemini Carbon High");
+
+  const { chat: tabChat, opened: tabOpened, cx: tabCx } = chatFixture({ caps: orchestratorCaps() });
+  tabChat.clientCommand("orchestrator", "executor", tabCx);
+  assert.equal(tabOpened[0]?.kind, "orchestrator");
+  assert.equal(tabOpened[0].scopes.index, 1);
+  assert.deepEqual(tabOpened[0]?.items.map((item) => item.value), ["gemini-helium-high", "gemini-hydrogen-high", "gemini-neon-high", "claude-sonnet-4"]);
+});
+
+test("/orchestrator reports unknown values and the already-current choice instead of sending", () => {
+  const { chat, opened, calls, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.clientCommand("orchestrator", "planner nope", cx);
+  assert.match(flashes[0], /Unknown Orchestrator planner "nope"/);
+  assert.match(flashes[0], /Gemini Neon High/);
+  chat.clientCommand("orchestrator", "executor gemini-helium-high", cx);
+  assert.match(flashes.at(-1), /already Gemini Helium High/);
+  chat.clientCommand("orchestrator", "greenhouse value", cx);
+  assert.match(flashes.at(-1), /Usage: \/orchestrator/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(opened, []);
+});
+
+test("Orchestrator switches are refused while working, cloning, or another control switch is in flight", () => {
+  const busy = chatFixture({ caps: orchestratorCaps(), working: true });
+  busy.chat.clientCommand("orchestrator", "planner gemini-carbon-high", busy.cx);
+  busy.chat.control("chip:orchestrator", busy.cx);
+  assert.deepEqual(busy.calls, []);
+  assert.deepEqual(busy.opened, []);
+  assert.match(busy.flashes[0], /after this run/);
+  assert.equal(busy.flashes.length, 2);
+
+  const pending = chatFixture({ caps: orchestratorCaps() });
+  pending.chat.switchingControl = { kind: "contextWindow", value: "400000", label: "400K" };
+  pending.chat.control("chip:orchestrator", pending.cx);
+  assert.deepEqual(pending.calls, []);
+  assert.deepEqual(pending.opened, []);
+  assert.match(pending.flashes[0], /Still switching the context window to 400K/);
+
+  const active = chatFixture({ caps: orchestratorCaps() });
+  active.chat.switchingControl = { kind: "orchestrator", role: "planner", value: "gemini-carbon-high", label: "Gemini Carbon High" };
+  active.chat.control("chip:runtime", active.cx);
+  assert.deepEqual(active.calls, []);
+  assert.match(active.flashes[0], /Still switching the Orchestrator/);
+
+  const cloning = chatFixture({ caps: orchestratorCaps() });
+  cloning.chat.cloningSession = true;
+  cloning.chat.clientCommand("orchestrator", "executor gemini-hydrogen-high", cloning.cx);
+  assert.deepEqual(cloning.calls, []);
+  assert.match(cloning.flashes[0], /cloning this session/i);
+});
+
+test("awaitOrchestratorSwitch ignores stale error notices and resolves on the new pair", async () => {
+  const { chat, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.store.items.push({ id: "old-notice", kind: "notice", level: "error", text: "an earlier failure" });
+  const known = new Set(chat.store.items.map((item) => item.id));
+  chat.store.items.push({ id: "new-notice", kind: "notice", level: "error", text: "Orchestrator settings could not be saved" });
+  const failure = await Object.getPrototypeOf(chat).awaitOrchestratorSwitch.call(chat, "planner", "gemini-carbon-high", known, cx);
+  assert.deepEqual(failure, { message: "Orchestrator settings could not be saved", visible: true });
+
+  const success = chatFixture({ caps: orchestratorCaps() });
+  success.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high" };
+  assert.equal(
+    await Object.getPrototypeOf(success.chat).awaitOrchestratorSwitch.call(success.chat, "planner", "gemini-carbon-high", new Set(), success.cx),
+    null,
+  );
+});
+

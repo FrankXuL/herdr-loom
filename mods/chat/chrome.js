@@ -55,14 +55,37 @@ export function footerControls(v, t, { width }) {
   const provider = v.providerId();
   const small = tiny || tier === "sm";
   const chevron = () => (small ? div() : icon("chevron-down", 11).text_color(t.dim));
+  const modelLabel = tier === "sm" ? shortModel(name) : name;
+  const modelMaxW = tier === "sm" ? 72 : tier === "md" ? 120 : 180;
   const modelTip = withKey(`${v.providerName()}${s.model ? ` · ${name} (${s.model.provider}/${s.model.id})` : ""} · /model`, "model");
   left.push(chipEl("chip-model", t, { tip: modelTip, onClick: (_e, cx) => v.control("chip:model", cx) }).when(tiny, (e) => e.px(6))
     .child(providerIcon(provider, 13))
-    .when(!tiny, (e) => e.child(div().max_w(tier === "sm" ? 72 : tier === "md" ? 120 : 180).truncate().child(tier === "sm" ? shortModel(name) : name)))
+    .when(!tiny, (e) => e.child(div().max_w(modelMaxW).truncate().child(modelLabel)))
     .child(chevron()));
   drawn.push("model");
-  const thinkingChip = caps?.thinkingLevels?.length > 0;
+  const orchestratorCap = caps?.orchestrator ?? null;
+  const orchestratorActive = Boolean(orchestratorCap?.active);
+  const orchestratorLabel = orchestratorActive ? String(orchestratorCap?.label ?? "") : "";
+  const orchestratorDisplay = tier === "sm" ? shortOrchestratorLabel(orchestratorLabel) : orchestratorLabel;
+  const orchestratorMaxW = tier === "sm" ? 76 : tier === "md" ? 110 : 160;
+  const orchestratorSwitching = v.switchingControl?.kind === "orchestrator";
+  const orchestratorW = orchestratorActive
+    ? tiny ? 12 + 12.5 + 2
+      : 2 + 16 + 12.5 + 12 + Math.min(orchestratorDisplay.length * 6.8, orchestratorMaxW) + 11
+    : 0;
+  const thinkingChip = !orchestratorActive && caps?.thinkingLevels?.length > 0;
   const level = s.thinking ?? "default";
+  if (orchestratorActive) {
+    left.push(chipEl("chip-orchestrator", t, {
+      tip: orchestratorTooltip(orchestratorCap),
+      onClick: (_e, cx) => v.control("chip:orchestrator", cx),
+      active: orchestratorSwitching,
+    }).when(tiny, (e) => e.px(6))
+      .child(icon(orchestratorSwitching ? "spinner" : "sparkles", 12.5))
+      .when(!tiny, (e) => e.child(div().max_w(orchestratorMaxW).truncate().child(orchestratorDisplay)))
+      .child(chevron()));
+    drawn.push("orchestrator");
+  }
   if (thinkingChip) {
     left.push(chipEl("chip-thinking", t, { tip: withKey(withKey(`Thinking level: ${level} · /thinking`, "effort"), "cycleEffort"), onClick: (_e, cx) => v.control("chip:thinking", cx) }).when(tiny, (e) => e.px(6))
       .child(icon("sparkles", 12.5)).when(!tiny, (e) => e.child(level)).child(chevron()));
@@ -151,7 +174,7 @@ export function footerControls(v, t, { width }) {
   const windowW = windowLabel != null ? (contextPct != null && !small ? 8 : 4) + windowLabel.length * 6.4 : 0;
   const contextW = hasContext ? pctW + windowW + (cost != null ? 40 : 0) : 0;
   const autoW = auto ? (tiny ? 30 : 84) : 0;
-  const baseLeftW = 20 + Math.min(name.length * 6.8, tier === "md" ? 120 : 180) + 46 + (thinkingChip ? 80 : 0)
+  const baseLeftW = 20 + Math.min(modelLabel.length * 6.8, modelMaxW) + 46 + (thinkingChip ? 80 : 0) + orchestratorW
     + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + runtimeW + contextW + autoW;
   const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 4 : 18) : 0;
   const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
@@ -230,9 +253,30 @@ export function footerControls(v, t, { width }) {
     .children(right);
 }
 
-// "Claude Haiku 4.5" → "Haiku 4.5"; "GPT-5.6 Luna" → "GPT-5.6 Luna" (no vendor word to drop).
+// "Claude Haiku 4.5" → "Haiku 4.5"; "Orchestrator (Neon)" → "Orch Neon".
 function shortModel(name) {
-  return String(name).replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
+  const value = String(name);
+  const orchestrator = /^Orchestrator\s*\(([^)]+)\)$/i.exec(value.trim());
+  if (orchestrator) return `Orch ${orchestrator[1].trim()}`;
+  return value.replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
+}
+
+// "Neon High → Helium High" → "Neon → Helium" on the narrowest labeled tier.
+function shortOrchestratorLabel(label) {
+  const value = String(label ?? "");
+  const parts = value.split("→").map((part) => part.trim());
+  if (parts.length !== 2) return value;
+  const family = (part) => part.split(/\s+/)[0] || part;
+  return `${family(parts[0])} → ${family(parts[1])}`;
+}
+
+function orchestratorTooltip(cap) {
+  const labelOf = (options, value, fallback) => (Array.isArray(options)
+    ? options.find((option) => option?.value === value)?.label
+    : null) ?? value ?? fallback;
+  const planner = labelOf(cap?.planners, cap?.planner, "Planner");
+  const executor = labelOf(cap?.executors, cap?.executor, "Executor");
+  return `Orchestrator · Planner: ${planner} → Executor: ${executor} · /orchestrator`;
 }
 
 // A context window size as the chip shows it: 1_000_000 → "1M", 400_000 → "400K".

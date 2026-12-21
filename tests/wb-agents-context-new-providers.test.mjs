@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 
 import { contextTerminals, supportedProviderForTerminal } from "../mods/wb-agents/context.js";
 import { collectTuiReadings, readTranscriptIncrementally } from "../mods/wb-agents/context-tui.mjs";
+import { getProviderModelMetadata, parseTranscriptLine } from "../mods/wb-agents/context-transcript.mjs";
 import { myflickerProjectSlug } from "../runtime/providers/history-paths.mjs";
 
 const summary = (reading) => reading && ({ tokens: reading.tokens, model: reading.model, contextWindow: reading.contextWindow });
@@ -350,4 +351,34 @@ test("the Node context-tui normal entry resolves registered custom providers thr
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("Antigravity Orchestrator display names resolve to a 1M context window", () => {
+  for (const model of ["Orchestrator (Neon)", "Orchestrator (Carbon)", "Orchestrator", "Orchestrator Neon"]) {
+    const metadata = getProviderModelMetadata("antigravity", model, {});
+    assert.equal(metadata.model, model);
+    assert.equal(metadata.contextWindow, 1_000_000, `${model} resolves to 1M`);
+  }
+
+  const reading = parseTranscriptLine("antigravity", JSON.stringify({
+    type: "PLANNER_RESPONSE",
+    model: "Orchestrator (Neon)",
+    input_tokens: 120_000,
+    cache_read_tokens: 5_000,
+  }), {});
+  assert.deepEqual(summary(reading), {
+    tokens: 125_000,
+    model: "Orchestrator (Neon)",
+    contextWindow: 1_000_000,
+  });
+
+  assert.deepEqual(summary(parseTranscriptLine("antigravity", JSON.stringify({
+    type: "PLANNER_RESPONSE",
+    model: "Orchestrator (Carbon)",
+    input_tokens: 10_000,
+  }), {})), {
+    tokens: 10_000,
+    model: "Orchestrator (Carbon)",
+    contextWindow: 1_000_000,
+  });
 });

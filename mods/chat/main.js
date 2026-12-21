@@ -1892,6 +1892,7 @@ export default class HerdrChat extends View {
   clientCommand(name, rest, cx) {
     if (name === "context-window") return this.selectContextWindow(rest.trim(), cx);
     if (name === "runtime") return this.selectProviderRuntime(rest.trim(), cx);
+    if (name === "orchestrator") return this.selectOrchestrator(rest.trim(), cx);
     if (name === "clone-session") return this.cloneSession(rest.trim(), cx);
     if (name === "model") {
       if (rest) {
@@ -2123,6 +2124,9 @@ export default class HerdrChat extends View {
     }
     if ((caps?.providerRuntime?.options?.length ?? 0) > 1) {
       out.push({ name: "runtime", description: "Choose the Provider Runtime (the agent's internal execution backend)", source: "builtin", handler: "client", args: "[runtime]" });
+    }
+    if (caps?.orchestrator) {
+      out.push({ name: "orchestrator", description: "Choose the Orchestrator Planner and Executor", source: "builtin", handler: "client", args: "[planner|executor] [model]" });
     }
     // A whole-session clone, which is not the host's `/fork`: nothing is cut at
     // an earlier message, and this Chat moves into the copy.
@@ -2416,6 +2420,10 @@ export default class HerdrChat extends View {
     return this.caps()?.providerRuntime ?? null;
   }
 
+  orchestratorCapability() {
+    return this.caps()?.orchestrator ?? null;
+  }
+
   // A control switch must never queue as a follow-up while the agent works:
   // it flashes instead, so nothing lands in the timeline.
   guardControlSwitch(title, cx) {
@@ -2424,7 +2432,9 @@ export default class HerdrChat extends View {
       return false;
     }
     if (this.switchingControl) {
-      const active = this.switchingControl.kind === "contextWindow" ? "context window" : "Provider Runtime";
+      const active = this.switchingControl.kind === "contextWindow" ? "context window"
+        : this.switchingControl.kind === "orchestrator" ? "Orchestrator"
+        : "Provider Runtime";
       this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx);
       return false;
     }
@@ -2541,6 +2551,115 @@ export default class HerdrChat extends View {
     while (Date.now() < deadline) {
       const cap = this.caps()?.[kind];
       if (cap && String(cap.current) === String(value)) return null;
+      const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
+      if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
+      await cx.sleep(120);
+    }
+    return { message: "no confirmation from the agent in time", visible: false };
+  }
+
+  // ---- Antigravity Orchestrator Planner/Executor pair ---------------------
+
+  resolveOrchestratorOption(options, value) {
+    const wanted = String(value).trim().toLowerCase();
+    const key = (item) => String(item ?? "").trim().toLowerCase();
+    return (options ?? []).find((option) => key(option.value) === wanted)
+      ?? (options ?? []).find((option) => key(option.label) === wanted)
+      ?? (options ?? []).find((option) => key(option.label).replace(/\s+/g, "-") === wanted)
+      ?? null;
+  }
+
+  selectOrchestrator(rest, cx) {
+    const cap = this.orchestratorCapability();
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx);
+    if (!rest) return this.openOrchestratorPicker(cx);
+    const roleMatch = /^(planner|executor)(?:\s+([\s\S]+))?$/i.exec(rest);
+    if (!roleMatch) return this.flash("Usage: /orchestrator [planner|executor] [model]", cx);
+    const role = roleMatch[1].toLowerCase();
+    const value = (roleMatch[2] ?? "").trim();
+    if (!value) return this.openOrchestratorPicker(cx, { role });
+    if (!this.guardControlSwitch(`Orchestrator ${role}`, cx)) return;
+    const options = role === "planner" ? (cap.planners ?? []) : (cap.executors ?? []);
+    const target = this.resolveOrchestratorOption(options, value);
+    if (!target) return this.flash(`Unknown Orchestrator ${role} "${value}": choose ${options.map((option) => option.label).join(", ")}`, cx);
+    if (String(cap[role]) === String(target.value)) {
+      return this.flash(`The Orchestrator ${role} is already ${target.label}`, cx);
+    }
+    return this.switchOrchestrator(role, target, cx);
+  }
+
+  openOrchestratorPicker(cx, { role = "planner" } = {}) {
+    const cap = this.orchestratorCapability();
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx);
+    const planners = cap.planners ?? [];
+    const executors = cap.executors ?? [];
+    if (!planners.length && !executors.length) {
+      return this.flash(`${this.providerName()} exposes no selectable Orchestrator models`, cx);
+    }
+    if (!this.guardControlSwitch("Orchestrator", cx)) return;
+    const roles = ["planner", "executor"];
+    let roleIndex = Math.max(0, roles.indexOf(role));
+    const itemsFor = (index) => {
+      const currentRole = roles[index];
+      const options = currentRole === "planner" ? planners : executors;
+      return options.map((option) => ({
+        value: option.value,
+        label: option.label,
+        detail: currentRole === "planner" ? "Orchestrator Planner" : "Orchestrator Executor",
+        current: String(option.value) === String(cap[currentRole]),
+      }));
+    };
+    const picker = new Picker("orchestrator", "Orchestrator", itemsFor(roleIndex), (it, cx) => {
+      this.closePicker(cx);
+      this.switchOrchestrator(roles[roleIndex], { value: it.value, label: it.label }, cx);
+    }, {
+      scopes: {
+        labels: ["Planner", "Executor"],
+        index: roleIndex,
+        onChange: (i, cx) => {
+          if (i !== roleIndex) roleIndex = i;
+          if (picker.scopes) picker.scopes.index = i;
+          picker.setItems(itemsFor(roleIndex), {}, cx);
+          this.debug.mark();
+        },
+      },
+    });
+    this.openPicker(picker, cx);
+  }
+
+  switchOrchestrator(role, target, cx) {
+    const title = `Orchestrator ${role}`;
+    const current = this.orchestratorCapability()?.[role];
+    if (current != null && String(current) === String(target.value)) {
+      return this.flash(`The ${title} is already ${target.label}`, cx);
+    }
+    this.switchingControl = { kind: "orchestrator", role, value: target.value, label: target.label };
+    this.flash(`Switching ${title} to ${target.label}…`, cx);
+    this.debug.mark();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const known = new Set(this.store.items.map((it) => it.id));
+      let failure = null;
+      try {
+        await this.req("send", { text: `/orchestrator ${role} ${target.value}`, source: "external" }, cx, { timeout: 40_000 });
+        failure = await this.awaitOrchestratorSwitch(role, target.value, known, cx);
+      } catch (e) {
+        failure = { message: message(e), visible: true };
+      } finally {
+        this.switchingControl = null;
+        this.debug.mark();
+        cx.notify();
+      }
+      if (!failure) this.flash(`Orchestrator ${role}: ${target.label}`, cx);
+      else if (!failure.visible) this.flash(`Orchestrator ${role} switch failed: ${failure.message}`, cx);
+    });
+  }
+
+  async awaitOrchestratorSwitch(role, value, known, cx) {
+    const deadline = Date.now() + 35_000;
+    while (Date.now() < deadline) {
+      const cap = this.caps()?.orchestrator;
+      if (cap && String(cap[role]) === String(value)) return null;
       const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
       if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
       await cx.sleep(120);
@@ -3321,6 +3440,7 @@ export default class HerdrChat extends View {
       case "chip:permission": return this.openModePicker(cx);
       case "chip:context": return this.openContextWindowPicker(cx);
       case "chip:runtime": return this.openProviderRuntimePicker(cx);
+      case "chip:orchestrator": return this.openOrchestratorPicker(cx);
       case "chip:autoDelegate": return this.toggleAutoDelegation(!this.autonomous?.isEnabled(), cx);
       case "handoff:return": return this.returnToChat(cx);
       case "handoff:show": return this.showHandoff(cx);

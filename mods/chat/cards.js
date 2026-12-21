@@ -519,7 +519,8 @@ export function thinking(it, c) {
       .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text, c.openLink))));
 }
 
-const TOOL_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", generic: "wrench" };
+const TOOL_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", generic: "wrench", plan_handoff: "list-checks", plan_review: "help", step_progress: "list-checks" };
+const PLAN_TOOL_TYPES = new Set(["plan_handoff", "plan_review", "step_progress"]);
 
 export function statusIcon(status, t, size = 13) {
   if (status === "running" || status === "pending") return spinner(size - 1, t.working);
@@ -664,7 +665,30 @@ function toolBody(it, d, c) {
     else parts.push(mono(d.path ?? "", c));
   }
   if (d.type === "write" && d.bytes != null) parts.push(div().text_size(11.5).text_color(t.dim).child(`${count(d.bytes)} bytes`));
-  if (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && !out)) {
+  if (d.type === "plan_handoff") {
+    const plan = String(d.plan ?? "").trim();
+    if (plan) parts.push(markdown(it.id, plan));
+    else parts.push(div().text_size(11.5).text_color(t.dim).child("No plan text"));
+  }
+  if (d.type === "plan_review") {
+    const note = String(d.note ?? "").trim();
+    parts.push(div().text_size(12).text_color(t.muted).child(note || "Reviewing the plan before execution."));
+  }
+  if (d.type === "step_progress") {
+    const steps = Array.isArray(d.steps) ? d.steps : [];
+    if (steps.length) {
+      parts.push(v_flex().gap(2).children(steps.map((step) => {
+        const mark = step.status === "completed" ? "✓" : step.status === "in_progress" ? "●" : "○";
+        const color = step.status === "completed" ? t.ansi2 : step.status === "in_progress" ? t.accent : t.dim;
+        return h_flex().gap(6).items_start().text_size(12)
+          .child(div().flex_none().text_color(color).child(mark))
+          .child(div().flex_1().min_w(0).text_color(step.status === "completed" ? t.dim : t.foreground).child(step.text ?? ""));
+      })));
+    } else {
+      parts.push(div().text_size(11.5).text_color(t.dim).child("No steps reported"));
+    }
+  }
+  if (!PLAN_TOOL_TYPES.has(d.type) && (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && !out))) {
     if (it.args && it.args !== "{}") parts.push(mono(it.args, c, t.dim));
   }
   if (out && !isDiff) {

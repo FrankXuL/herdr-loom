@@ -569,3 +569,65 @@ test("settled expanded groups, agent cards, and tool details render bounded abso
   assert.ok("on_scroll_wheel" in detailWell._props);
   assert.deepEqual(detailBox._props.top, [-20]);
 });
+
+// ── Orchestrator plan handoff & step progress cards ────────────────────────
+
+test("a plan handoff card renders the readable plan body instead of raw JSON arguments", () => {
+  const item = toolItem("plan-handoff-1", {
+    type: "plan_handoff",
+    plan: "## Migration plan\n\n- Inspect modules\n- Patch callers\n- Run tests",
+  }, {
+    name: "exit_plan_mode",
+    title: "Plan handoff",
+    args: JSON.stringify({ Plan: "RAW_PLAN_JSON_SHOULD_NOT_RENDER" }, null, 2),
+  });
+  const collapsed = allText(cards.row({ id: item.id, kind: "item", item }, context()));
+  assert.match(collapsed, /Plan handoff/);
+  assert.doesNotMatch(collapsed, /RAW_PLAN_JSON_SHOULD_NOT_RENDER/);
+
+  const expanded = allText(cards.row({ id: item.id, kind: "item", item }, context({ expanded: new Set([item.id]) })));
+  assert.match(expanded, /Migration plan/);
+  assert.match(expanded, /Inspect modules/);
+  assert.match(expanded, /Run tests/);
+  assert.doesNotMatch(expanded, /RAW_PLAN_JSON_SHOULD_NOT_RENDER/);
+  assert.doesNotMatch(expanded, /"Plan":/);
+});
+
+test("plan review and step progress cards keep concise readable titles and bodies", () => {
+  const review = toolItem("plan-review-1", {
+    type: "plan_review",
+    note: "Design the migration",
+  }, {
+    name: "enter_plan_mode",
+    title: "Plan review · Design the migration",
+    args: JSON.stringify({ Task: "Design the migration" }),
+  });
+  const reviewText = allText(cards.row({ id: review.id, kind: "item", item: review }, context({ expanded: new Set([review.id]) })));
+  assert.match(reviewText, /Plan review/);
+  assert.match(reviewText, /Design the migration/);
+  assert.doesNotMatch(reviewText, /\{"Task"/);
+
+  const steps = toolItem("step-progress-1", {
+    type: "step_progress",
+    steps: [
+      { text: "Inspect files", status: "completed" },
+      { text: "Patch code", status: "in_progress" },
+      { text: "Run tests", status: "pending" },
+    ],
+    done: 1,
+    total: 3,
+    summary: "Inspect files",
+  }, {
+    name: "update_steps",
+    title: "Steps 1/3 · Patch code",
+    args: JSON.stringify({ steps: [{ text: "Inspect files" }] }),
+  });
+  const collapsed = allText(cards.row({ id: steps.id, kind: "item", item: steps }, context()));
+  assert.match(collapsed, /Steps 1\/3/);
+  assert.match(collapsed, /Patch code/);
+  const expanded = allText(cards.row({ id: steps.id, kind: "item", item: steps }, context({ expanded: new Set([steps.id]) })));
+  assert.match(expanded, /Inspect files/);
+  assert.match(expanded, /Patch code/);
+  assert.match(expanded, /Run tests/);
+  assert.doesNotMatch(expanded, /\{"steps"/);
+});

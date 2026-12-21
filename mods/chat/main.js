@@ -2432,9 +2432,9 @@ export default class HerdrChat extends View {
       return false;
     }
     if (this.switchingControl) {
-      const active = this.switchingControl.kind === "contextWindow" ? "context window"
-        : this.switchingControl.kind === "orchestrator" ? "Orchestrator"
-        : "Provider Runtime";
+      const active = this.switchingControl.title
+        ?? ({ contextWindow: "context window", orchestrator: "Orchestrator", providerRuntime: "Provider Runtime" }[this.switchingControl.kind]
+          ?? this.switchingControl.kind);
       this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx);
       return false;
     }
@@ -2469,18 +2469,21 @@ export default class HerdrChat extends View {
     return this.switchControl("providerRuntime", target, cx);
   }
 
-  resolveContextWindow(value) {
+  resolveOptionValue(options, value) {
     const wanted = String(value).trim().toLowerCase();
-    const cap = this.contextWindowCapability();
-    return (cap?.options ?? []).find((option) => String(option.value).toLowerCase() === wanted || String(option.label).toLowerCase() === wanted) ?? null;
+    const key = (item) => String(item ?? "").trim().toLowerCase();
+    return (options ?? []).find((option) => key(option.value) === wanted)
+      ?? (options ?? []).find((option) => key(option.label) === wanted)
+      ?? (options ?? []).find((option) => key(option.label).replace(/\s+/g, "-") === wanted)
+      ?? null;
+  }
+
+  resolveContextWindow(value) {
+    return this.resolveOptionValue(this.contextWindowCapability()?.options, value);
   }
 
   resolveProviderRuntime(value) {
-    const wanted = String(value).trim().toLowerCase();
-    const cap = this.providerRuntimeCapability();
-    return (cap?.options ?? []).find((option) => String(option.value).toLowerCase() === wanted
-      || String(option.label).toLowerCase() === wanted
-      || String(option.label).toLowerCase().replace(/\s+/g, "-") === wanted) ?? null;
+    return this.resolveOptionValue(this.providerRuntimeCapability()?.options, value);
   }
 
   openContextWindowPicker(cx) {
@@ -2514,14 +2517,21 @@ export default class HerdrChat extends View {
   // optimistic composer entry is rolled back and the timeline stays clean.
   // Pending shows on the chip and in the flash line; a failed switch keeps the
   // previous option and reports the agent's visible error notice.
-  switchControl(kind, target, cx) {
-    const title = kind === "contextWindow" ? "Context window" : "Provider Runtime";
-    const command = kind === "contextWindow" ? "context-window" : "runtime";
-    const current = this.caps()?.[kind]?.current;
+  switchControl(kind, target, cx, { role = null } = {}) {
+    const title = kind === "orchestrator" ? `Orchestrator ${role}`
+      : kind === "contextWindow" ? "Context window"
+      : "Provider Runtime";
+    if (!this.guardControlSwitch(title, cx)) return;
+    const current = kind === "orchestrator"
+      ? this.orchestratorCapability()?.[role]
+      : this.caps()?.[kind]?.current;
     if (current != null && String(current) === String(target.value)) {
       return this.flash(`${title} is already ${target.label}`, cx);
     }
-    this.switchingControl = { kind, value: target.value, label: target.label };
+    const commandText = kind === "orchestrator"
+      ? `/orchestrator ${role} ${target.value}`
+      : kind === "contextWindow" ? `/context-window ${target.value}` : `/runtime ${target.value}`;
+    this.switchingControl = { kind, title, ...(role ? { role } : {}), value: target.value, label: target.label };
     this.flash(`Switching ${title.toLowerCase()} to ${target.label}…`, cx);
     this.debug.mark();
     cx.notify();
@@ -2532,10 +2542,13 @@ export default class HerdrChat extends View {
       try {
         // `external`: the host never hands this text back to the composer when
         // it answers `pending` and the switch then fails.
-        await this.req("send", { text: `/${command} ${target.value}`, source: "external" }, cx, { timeout: 40_000 });
-        failure = await this.awaitControlSwitch(kind, target.value, known, cx);
+        await this.req("send", { text: commandText, source: "external" }, cx, { timeout: 40_000 });
+        failure = await this.awaitControlSwitch(kind, target.value, known, cx, role);
       } catch (e) {
-        failure = { message: message(e), visible: true };
+        const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
+        failure = notice
+          ? { message: notice.text ?? "the agent rejected the switch", visible: true }
+          : { message: message(e), visible: false };
       } finally {
         this.switchingControl = null;
         this.debug.mark();
@@ -2546,28 +2559,21 @@ export default class HerdrChat extends View {
     });
   }
 
-  async awaitControlSwitch(kind, value, known, cx) {
+  async awaitControlSwitch(kind, value, known, cx, role = null) {
     const deadline = Date.now() + 35_000;
     while (Date.now() < deadline) {
-      const cap = this.caps()?.[kind];
-      if (cap && String(cap.current) === String(value)) return null;
       const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
       if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
+      const cap = kind === "orchestrator" ? this.caps()?.orchestrator : this.caps()?.[kind];
+      if (kind === "orchestrator") {
+        if (cap && role && String(cap[role]) === String(value)) return null;
+      } else if (cap && String(cap.current) === String(value)) return null;
       await cx.sleep(120);
     }
     return { message: "no confirmation from the agent in time", visible: false };
   }
 
   // ---- Antigravity Orchestrator Planner/Executor pair ---------------------
-
-  resolveOrchestratorOption(options, value) {
-    const wanted = String(value).trim().toLowerCase();
-    const key = (item) => String(item ?? "").trim().toLowerCase();
-    return (options ?? []).find((option) => key(option.value) === wanted)
-      ?? (options ?? []).find((option) => key(option.label) === wanted)
-      ?? (options ?? []).find((option) => key(option.label).replace(/\s+/g, "-") === wanted)
-      ?? null;
-  }
 
   selectOrchestrator(rest, cx) {
     const cap = this.orchestratorCapability();
@@ -2580,7 +2586,7 @@ export default class HerdrChat extends View {
     if (!value) return this.openOrchestratorPicker(cx, { role });
     if (!this.guardControlSwitch(`Orchestrator ${role}`, cx)) return;
     const options = role === "planner" ? (cap.planners ?? []) : (cap.executors ?? []);
-    const target = this.resolveOrchestratorOption(options, value);
+    const target = this.resolveOptionValue(options, value);
     if (!target) return this.flash(`Unknown Orchestrator ${role} "${value}": choose ${options.map((option) => option.label).join(", ")}`, cx);
     if (String(cap[role]) === String(target.value)) {
       return this.flash(`The Orchestrator ${role} is already ${target.label}`, cx);
@@ -2628,43 +2634,11 @@ export default class HerdrChat extends View {
   }
 
   switchOrchestrator(role, target, cx) {
-    const title = `Orchestrator ${role}`;
-    const current = this.orchestratorCapability()?.[role];
-    if (current != null && String(current) === String(target.value)) {
-      return this.flash(`The ${title} is already ${target.label}`, cx);
-    }
-    this.switchingControl = { kind: "orchestrator", role, value: target.value, label: target.label };
-    this.flash(`Switching ${title} to ${target.label}…`, cx);
-    this.debug.mark();
-    cx.notify();
-    cx.spawn(async (cx) => {
-      const known = new Set(this.store.items.map((it) => it.id));
-      let failure = null;
-      try {
-        await this.req("send", { text: `/orchestrator ${role} ${target.value}`, source: "external" }, cx, { timeout: 40_000 });
-        failure = await this.awaitOrchestratorSwitch(role, target.value, known, cx);
-      } catch (e) {
-        failure = { message: message(e), visible: true };
-      } finally {
-        this.switchingControl = null;
-        this.debug.mark();
-        cx.notify();
-      }
-      if (!failure) this.flash(`Orchestrator ${role}: ${target.label}`, cx);
-      else if (!failure.visible) this.flash(`Orchestrator ${role} switch failed: ${failure.message}`, cx);
-    });
+    return this.switchControl("orchestrator", target, cx, { role });
   }
 
   async awaitOrchestratorSwitch(role, value, known, cx) {
-    const deadline = Date.now() + 35_000;
-    while (Date.now() < deadline) {
-      const cap = this.caps()?.orchestrator;
-      if (cap && String(cap[role]) === String(value)) return null;
-      const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
-      if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
-      await cx.sleep(120);
-    }
-    return { message: "no confirmation from the agent in time", visible: false };
+    return this.awaitControlSwitch("orchestrator", value, known, cx, role);
   }
 
   // A whole-session clone (ACP session/fork): this Chat moves into the copy,

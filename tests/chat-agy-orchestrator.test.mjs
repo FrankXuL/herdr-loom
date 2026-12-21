@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -86,8 +86,13 @@ const MODELS = [
   { modelId: "gemini-carbon-high", name: "Gemini Carbon High" },
   { modelId: "gemini-helium-high", name: "Gemini Helium High" },
   { modelId: "gemini-hydrogen-high", name: "Gemini Hydrogen High" },
+  { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
+  { modelId: "gemini-3.1-pro-neon", name: "Gemini 3.1 Pro Neon" },
+  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen High" },
   { modelId: "claude-opus-4", name: "Claude Opus 4" },
+  { modelId: "claude-4-6-opus", name: "Claude 4.6 Opus" },
   { modelId: "claude-sonnet-4", name: "Claude Sonnet 4" },
+  { modelId: "claude-3-7-sonnet", name: "Claude 3.7 Sonnet" },
   { modelId: "gpt-5", name: "GPT-5" },
 ];
 
@@ -109,9 +114,20 @@ const MODELS = [
   { modelId: "gemini-carbon-high", name: "Gemini Carbon High" },
   { modelId: "gemini-helium-high", name: "Gemini Helium High" },
   { modelId: "gemini-hydrogen-high", name: "Gemini Hydrogen High" },
+  { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
+  { modelId: "gemini-3.1-pro-neon", name: "Gemini 3.1 Pro Neon" },
+  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen High" },
   { modelId: "claude-opus-4", name: "Claude Opus 4" },
+  { modelId: "claude-4-6-opus", name: "Claude 4.6 Opus" },
   { modelId: "claude-sonnet-4", name: "Claude Sonnet 4" },
+  { modelId: "claude-3-7-sonnet", name: "Claude 3.7 Sonnet" },
   { modelId: "gpt-5", name: "GPT-5" },
+];
+const MODE_OPTIONS = [
+  { id: "default", name: "Ask" },
+  { id: "accept-edits", name: "Accept edits" },
+  { id: "auto", name: "Auto" },
+  { id: "plan", name: "Plan" },
 ];
 
 if (mode === "reload-fail-all" && existsSync(marker)) {
@@ -120,12 +136,23 @@ if (mode === "reload-fail-all" && existsSync(marker)) {
 }
 if (mode === "reload-fail-all") writeFileSync(marker, "started\n");
 
-const initialModel = mode === "orchestrator-carbon"
-  ? "gemini-pro-orchestrator-carbon"
-  : mode === "plain"
-    ? "gpt-5"
-    : "gemini-pro-orchestrator-neon";
+const previousInitializes = (() => {
+  try {
+    return readFileSync(capture, "utf8").split("\n").filter((line) => line.includes('"method":"initialize"')).length;
+  } catch {
+    return 0;
+  }
+})();
+const isFirstProcess = previousInitializes === 0;
+const initialModel = mode === "live-state"
+  ? (isFirstProcess ? "gemini-pro-orchestrator-carbon" : "gemini-pro-orchestrator-neon")
+  : mode === "orchestrator-carbon"
+    ? "gemini-pro-orchestrator-carbon"
+    : mode === "plain"
+      ? "gpt-5"
+      : "gemini-pro-orchestrator-neon";
 let currentModel = initialModel;
+let currentModeId = mode === "live-state" && isFirstProcess ? "plan" : "default";
 
 const isOrchestrator = (id) => /^gemini-pro-orchestrator/i.test(id) || /^Orchestrator\b/i.test(id);
 
@@ -150,6 +177,7 @@ const sessionPayload = (sessionId) => ({
   sessionId,
   configOptions: optionsFor(currentModel),
   models: { availableModels: MODELS, currentModelId: currentModel },
+  ...(mode === "live-state" ? { modes: { availableModes: MODE_OPTIONS, currentModeId } } : {}),
 });
 const nextSessionId = () => {
   let count = 0;
@@ -177,13 +205,23 @@ lines.on("line", (line) => {
     record({ method, params });
     send({ id, result: sessionPayload(sessionId) });
     return;
-  }  if (method === "session/load") {
+  }
+  if (method === "session/load") {
     record({ method, params });
     if (mode === "reload-fail-load") {
       send({ id, error: { code: -32000, message: "cannot reload session" } });
       return;
     }
-    send({ id, result: sessionPayload(params.sessionId) });
+    const respond = () => send({ id, result: sessionPayload(params.sessionId) });
+    if (mode === "slow-load") {
+      setTimeout(respond, 300);
+      return;
+    }
+    if (mode === "heartbeat-load") {
+      setTimeout(respond, 2200);
+      return;
+    }
+    respond();
     return;
   }
   if (method === "session/set_config_option") {
@@ -196,6 +234,12 @@ lines.on("line", (line) => {
     record({ method, params });
     if (typeof params.modelId === "string") currentModel = params.modelId;
     send({ id, result: { configOptions: optionsFor(currentModel), models: { availableModels: MODELS, currentModelId: currentModel } } });
+    return;
+  }
+  if (method === "session/set_mode") {
+    record({ method, params });
+    if (typeof params.modeId === "string") currentModeId = params.modeId;
+    send({ id, result: {} });
     return;
   }
   if (method === "session/prompt") {
@@ -282,15 +326,6 @@ async function records(capture) {
 
 const lastCapabilities = (events) => events.findLast((event) => event.type === "capabilities")?.capabilities ?? null;
 
-const waitFor = async (predicate, timeout = 4000) => {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (predicate()) return true;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return false;
-};
-
 const settle = async (adapter) => {
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
@@ -359,6 +394,11 @@ test("available_models_update and available_modes_update keep caches and capabil
   assert.equal(state.adapter.availableModels.some((model) => model.modelId === "gemini-helium-max"), true);
   assert.equal(lastCapabilities(state.events)?.orchestrator?.executors.some((option) => option.value === "gemini-helium-max"), true);
   assert.equal(state.events.slice(before).some((event) => event.type === "capabilities"), true);
+  const models = await state.adapter.listModels();
+  assert.equal(models.some((model) => model.id === "gemini-helium-max" && model.name === "Gemini Helium Max"), true, "config model options follow available_models_update");
+  const info = state.adapter.modelInfo();
+  assert.equal(info.id, "gemini-neon-high");
+  assert.equal(info.name, "Gemini Neon High");
 
   const modesBefore = state.events.length;
   state.adapter.onNotification("session/update", {
@@ -422,6 +462,15 @@ test("Orchestrator activations clear stale thinking state and listModels reports
   }
   const plain = models.find((model) => model.id === "gpt-5");
   assert.equal(plain.reasoning, true);
+
+  state.adapter.configOptions = [
+    { id: "model", category: "model", name: "Model", currentValue: "gemini-pro-orchestrator-neon", options: MODELS.map((m) => ({ value: m.modelId, name: m.name })) },
+    { id: "thought_level", category: "thought_level", name: "Thinking", currentValue: "low", options: [] },
+  ];
+  const residual = state.events.length;
+  state.adapter.emitConfigState();
+  assert.equal(state.events.slice(residual).findLast((event) => event.type === "thinking")?.level, null, "active Orchestrator clears thinking even with a residual thought_level");
+  assert.deepEqual(lastCapabilities(state.events)?.thinkingLevels, []);
 });
 
 test("capabilities.orchestrator filters live models by role and preserves saved custom values", async (t) => {
@@ -439,7 +488,10 @@ test("capabilities.orchestrator filters live models by role and preserves saved 
 
   const plannerValues = cap.planners.map((option) => option.value);
   assert.equal(plannerValues.includes("my-custom-planner"), true, "saved custom value stays selectable");
-  for (const expected of ["gemini-neon-high", "gemini-carbon-high", "claude-opus-4"]) {
+  for (const expected of [
+    "gemini-neon-high", "gemini-carbon-high", "claude-opus-4",
+    "gemini-4-neon-high", "gemini-3.1-pro-neon", "claude-4-6-opus",
+  ]) {
     assert.equal(plannerValues.includes(expected), true, `planner family includes ${expected}`);
   }
   assert.equal(plannerValues.includes("gemini-helium-high"), false);
@@ -447,7 +499,10 @@ test("capabilities.orchestrator filters live models by role and preserves saved 
   assert.equal(plannerValues.includes("gemini-pro-orchestrator-neon"), false);
 
   const executorValues = cap.executors.map((option) => option.value);
-  for (const expected of ["gemini-helium-high", "gemini-hydrogen-high", "gemini-neon-high", "claude-sonnet-4"]) {
+  for (const expected of [
+    "gemini-helium-high", "gemini-hydrogen-high", "gemini-neon-high", "claude-sonnet-4",
+    "gemini-4-hydrogen-high", "claude-3-7-sonnet",
+  ]) {
     assert.equal(executorValues.includes(expected), true, `executor family includes ${expected}`);
   }
   assert.equal(executorValues.includes("claude-opus-4"), false);
@@ -469,6 +524,154 @@ test("missing orchestrator settings fall back to the active Orchestrator variant
   assert.equal(carbonCap.planner, "gemini-carbon-high");
   assert.equal(carbonCap.executor, "gemini-hydrogen-high");
   assert.equal(carbonCap.label, "Carbon High → Hydrogen High");
+});
+
+test("inactive Orchestrator updates settings and capabilities without restarting the session", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "plain",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" }, permissions: ["allow-read"] },
+  });
+  await state.adapter.start(null, state.host);
+  const pidBefore = state.adapter.proc.pid;
+  const before = state.events.length;
+  const result = await state.adapter.prompt({ id: "p1", text: "/orchestrator planner gemini-carbon-high", images: [] });
+
+  assert.deepEqual(result, { disposition: "handled" });
+  assert.equal(state.adapter.proc.pid, pidBefore, "the live non-Orchestrator process is left untouched");
+  assert.equal(state.events.slice(before).some((event) => event.type === "exited"), false);
+  const log = await records(state.capture);
+  assert.equal(log.filter((entry) => entry.method === "session/new").length, 1);
+  assert.equal(log.filter((entry) => entry.method === "initialize").length, 1);
+  assert.equal(log.some((entry) => entry.method === "session/load"), false);
+  assert.equal(state.adapter.modelInfo().id, "gpt-5");
+  assert.equal(lastCapabilities(state.events)?.orchestrator?.planner, "gemini-carbon-high");
+  assert.equal(lastCapabilities(state.events)?.orchestrator?.active, false);
+  const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
+  assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
+  assert.equal(saved.model, undefined);
+  assert.deepEqual(saved.permissions, ["allow-read"]);
+});
+
+test("reloading preserves the live model, permission mode, session name, and settings file mode", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "live-state",
+    settings: {
+      model: "Orchestrator (Neon)",
+      agentMode: "default",
+      orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" },
+      permissions: ["allow-read"],
+    },
+  });
+  await chmod(state.settingsPath, 0o600);
+  await state.adapter.start(null, state.host);
+  state.adapter.onNotification("session/update", {
+    sessionId: state.adapter.sessionId,
+    update: {
+      sessionUpdate: "config_option_update",
+      configOptions: [
+        { id: "model", category: "model", name: "Model", currentValue: "gemini-pro-orchestrator-carbon", options: MODELS.map((m) => ({ value: m.modelId, name: m.name })) },
+      ],
+    },
+  });
+  state.adapter.onNotification("session/update", {
+    sessionId: state.adapter.sessionId,
+    update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+  });
+  assert.equal(state.adapter.modelInfo().id, "gemini-pro-orchestrator-carbon");
+  assert.equal(state.adapter.currentModeId, "plan");
+  state.adapter.onNotification("session/update", {
+    sessionId: state.adapter.sessionId,
+    update: { sessionUpdate: "session_info_update", title: "Live Session" },
+  });
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+
+  const beforeExecutor = state.events.length;
+  const executorSwitch = await state.adapter.prompt({ id: "p2", text: "/orchestrator executor gemini-hydrogen-high", images: [] });
+  assert.deepEqual(executorSwitch, { disposition: "handled" });
+  assert.equal(state.adapter.modelInfo().id, "gemini-pro-orchestrator-carbon", "settings defaults never overwrite the live Orchestrator variant");
+  assert.equal(state.adapter.currentModeId, "plan", "the live permission mode is restored");
+  assert.equal(state.events.slice(beforeExecutor).some((event) => event.type === "session" && event.name === "Live Session"), true);
+  assert.equal(state.events.slice(beforeExecutor).some((event) => event.type === "permission_mode" && event.mode === "plan"), true);
+  assert.equal((await stat(state.settingsPath)).mode & 0o777, 0o600, "atomic writes preserve the original file mode");
+
+  const beforeOpus = state.events.length;
+  const opusSwitch = await state.adapter.prompt({ id: "p3", text: "/orchestrator planner claude-opus-4", images: [] });
+  assert.deepEqual(opusSwitch, { disposition: "handled" });
+  assert.equal(state.adapter.modelInfo().id, "gemini-pro-orchestrator-carbon", "a non-Neon/Carbon planner keeps the live model");
+  assert.equal(state.adapter.currentModeId, "plan");
+  assert.equal(state.events.slice(beforeOpus).some((event) => event.type === "session" && event.name === "Live Session"), true);
+  const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
+  assert.equal(saved.orchestrator.planner, "claude-opus-4");
+  assert.equal(saved.orchestrator.executor, "gemini-hydrogen-high");
+  assert.deepEqual(saved.permissions, ["allow-read"]);
+});
+
+test("concurrent /orchestrator and ordinary prompts are rejected while a switch is reloading", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "slow-load",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+
+  const first = state.adapter.prompt({ id: "p2", text: "/orchestrator planner gemini-carbon-high", images: [] });
+  await assert.rejects(
+    state.adapter.prompt({ id: "p3", text: "/orchestrator executor gemini-hydrogen-high", images: [] }),
+    /still switching Orchestrator/i,
+  );
+  await assert.rejects(
+    state.adapter.prompt({ id: "p4", text: "hello again", images: [] }),
+    /still switching Orchestrator/i,
+  );
+  assert.deepEqual(await first, { disposition: "handled" });
+  const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
+  assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
+  assert.equal(saved.orchestrator.executor, "gemini-helium-high", "the rejected concurrent switch did not touch settings");
+});
+
+test("a slow reload emits heartbeats and clears the timer when the reload finishes", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "heartbeat-load",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+  const before = state.events.length;
+  const result = await state.adapter.prompt({ id: "p2", text: "/orchestrator executor gemini-hydrogen-high", images: [] });
+  assert.deepEqual(result, { disposition: "handled" });
+  assert.equal(state.events.slice(before).some((event) => event.type === "heartbeat"), true, "the slow reload keeps the host alive");
+  const after = state.events.length;
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  assert.equal(state.events.slice(after).some((event) => event.type === "heartbeat"), false, "the reload heartbeat timer is cleared");
+});
+
+test("session/update notifications for another session are ignored", async (t) => {
+  const state = await makeAgy(t);
+  await state.adapter.start(null, state.host);
+  const before = state.events.length;
+  const usedBefore = state.adapter.contextUsed;
+  const windowBefore = state.adapter.contextWindow;
+  const modelsBefore = state.adapter.availableModels.length;
+  state.adapter.onNotification("session/update", {
+    sessionId: "another-session",
+    update: { sessionUpdate: "usage_update", used: 99999, size: 12345 },
+  });
+  state.adapter.onNotification("session/update", {
+    sessionId: "another-session",
+    update: { sessionUpdate: "available_models_update", availableModels: [{ modelId: "other", name: "Other" }] },
+  });
+  state.adapter.onNotification("session/update", {
+    sessionId: "another-session",
+    update: { sessionUpdate: "config_option_update", configOptions: [] },
+  });
+  assert.equal(state.events.length, before);
+  assert.equal(state.adapter.contextUsed, usedBefore);
+  assert.equal(state.adapter.contextWindow, windowBefore);
+  assert.equal(state.adapter.availableModels.length, modelsBefore);
+  assert.equal(state.adapter.availableModels.some((model) => model.modelId === "other"), false);
 });
 
 test("prompt intercepts /orchestrator, atomically updates settings, and reloads an existing session via session/load", async (t) => {
@@ -554,7 +757,7 @@ test("a malformed settings file surfaces an error notice and leaves the session 
   assert.equal((await records(state.capture)).some((entry) => entry.method === "session/load"), false);
 });
 
-test("a failed session/load during reload reports an error notice and recovers with a fresh session", async (t) => {
+test("a failed session/load during reload reports an error notice and leaves the session recoverable", async (t) => {
   const state = await makeAgy(t, {
     mode: "reload-fail-load",
     settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
@@ -566,17 +769,30 @@ test("a failed session/load during reload reports an error notice and recovers w
   const result = await state.adapter.prompt({ id: "p2", text: "/orchestrator planner gemini-carbon-high", images: [] });
 
   assert.deepEqual(result, { disposition: "handled" });
-  const notice = state.events.slice(before).findLast((event) => event.type === "notice");
+  const emitted = state.events.slice(before);
+  const notice = emitted.findLast((event) => event.type === "notice");
   assert.equal(notice?.level, "error");
   assert.match(notice?.text ?? "", /could not reload/i);
-  assert.equal(state.adapter.alive, true, "the adapter recovers with a usable process");
-  assert.equal(state.adapter.sessionId, "session-2");
+  assert.match(notice?.text ?? "", /settings were saved/i);
+  assert.match(notice?.text ?? "", /\/reload/);
+  assert.match(notice?.text ?? "", /\/new/);
+  const exited = emitted.find((event) => event.type === "exited");
+  assert.ok(exited, "the host is told the agent exited so the next message can restart it");
+  assert.equal(exited.code, 1);
+  assert.equal(exited.signal, null);
+  assert.equal(typeof exited.stderrTail, "string");
+  assert.equal(emitted.some((event) => event.type === "capabilities" && event.capabilities?.orchestrator?.planner === "gemini-carbon-high"), false, "a failed reload never publishes the saved pair as active");
+  assert.equal(state.adapter.alive, false);
+  assert.equal(state.adapter.sessionId, "session-1");
+  const log = await records(state.capture);
+  assert.equal(log.filter((entry) => entry.method === "session/new").length, 1, "no empty replacement session is opened behind the timeline");
+  assert.equal(log.some((entry) => entry.method === "session/load"), true);
   const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
   assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
   assert.equal(saved.model, "Orchestrator (Carbon)");
 });
 
-test("a reload that cannot start any process reports a visible error notice and keeps settings valid", async (t) => {
+test("a reload that cannot start any process reports a visible error notice, clears capabilities, and exits recoverably", async (t) => {
   const state = await makeAgy(t, {
     mode: "reload-fail-all",
     settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
@@ -588,9 +804,17 @@ test("a reload that cannot start any process reports a visible error notice and 
   const result = await state.adapter.prompt({ id: "p2", text: "/orchestrator planner gemini-carbon-high", images: [] });
 
   assert.deepEqual(result, { disposition: "handled" });
-  const notice = state.events.slice(before).findLast((event) => event.type === "notice");
+  const emitted = state.events.slice(before);
+  const notice = emitted.findLast((event) => event.type === "notice");
   assert.equal(notice?.level, "error");
-  assert.match(notice?.text ?? "", /could not restart/i);
+  assert.match(notice?.text ?? "", /could not reload/i);
+  assert.match(notice?.text ?? "", /\/reload/);
+  assert.equal(emitted.some((event) => event.type === "capabilities" && event.capabilities?.orchestrator?.planner === "gemini-carbon-high"), false);
+  const exited = emitted.find((event) => event.type === "exited");
+  assert.ok(exited);
+  assert.equal(exited.code, 1);
+  assert.equal(exited.signal, null);
+  assert.equal(typeof exited.stderrTail, "string");
   const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
   assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
   assert.equal(saved.permissions, undefined);
@@ -607,12 +831,14 @@ test("tool presentation maps exit_plan_mode, enter_plan_mode, and update_steps",
   assert.equal(exit.detail.plan, "## Plan\n\n- Inspect\n- Patch");
   assert.match(exit.title, /Plan/i);
   assert.doesNotMatch(JSON.stringify(exit), /"Plan":/);
+  assert.equal(state.adapter.tools.present("Exit Plan Mode", { Plan: "Title plan" }, rel).detail.type, "plan_handoff");
 
   const enter = state.adapter.tools.present("enter_plan_mode", { Task: "Design the migration" }, rel);
   assert.equal(enter.detail.type, "plan_review");
   assert.match(enter.title, /Plan/i);
   assert.match(enter.title, /Design the migration/);
   assert.match(enter.detail.note ?? "", /Design the migration/);
+  assert.equal(state.adapter.tools.present("enter-plan-mode", { Task: "Hyphen review" }, rel).detail.type, "plan_review");
 
   const steps = state.adapter.tools.present("update_steps", {
     steps: [
@@ -703,6 +929,82 @@ test("update_steps emits a normalized plan when ACP has not sent a plan, and ded
   assert.equal(state.events.slice(afterReal).filter((event) => event.type === "plan").length, 0, "a real plan this turn suppresses update_steps plans");
 });
 
+test("update_steps parsing handles streaming args, alternate list fields, arrays, and lifecycle resets", async (t) => {
+  const state = await makeAgy(t);
+  await state.adapter.start(null, state.host);
+  const sessionId = state.adapter.sessionId;
+  const planEvents = (from) => state.events.slice(from).filter((event) => event.type === "plan");
+  const notify = (update, sid = state.adapter.sessionId) => state.adapter.onNotification("session/update", { sessionId: sid, update });
+
+  let mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "stream-1", name: "update_steps" });
+  notify({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "stream-1",
+    args: { entries: [{ text: "First", status: "in progress" }, { text: "Second", status: "completed" }] },
+  });
+  let plans = planEvents(mark);
+  assert.equal(plans.length, 1, "a nameless tool_call_update uses the stored update_steps call");
+  assert.deepEqual(plans[0].steps, [
+    { text: "First", status: "in_progress" },
+    { text: "Second", status: "completed" },
+  ]);
+
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "array-1", name: "update_steps", args: [{ text: "Top array", status: "in progress" }] });
+  plans = planEvents(mark);
+  assert.equal(plans.length, 1);
+  assert.deepEqual(plans[0].steps, [{ text: "Top array", status: "in_progress" }]);
+
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "array-2", name: "update_steps", args: JSON.stringify([{ text: "JSON array", status: "done" }]) });
+  plans = planEvents(mark);
+  assert.equal(plans.length, 1);
+  assert.deepEqual(plans[0].steps, [{ text: "JSON array", status: "completed" }]);
+
+  for (const key of ["todos", "tasks"]) {
+    mark = state.events.length;
+    notify({ sessionUpdate: "tool_call", toolCallId: `${key}-1`, name: "update_steps", args: { [key]: [{ text: `${key} step`, status: "pending" }] } });
+    plans = planEvents(mark);
+    assert.equal(plans.length, 1, `${key} is a supported step list`);
+    assert.equal(plans[0].steps[0].text, `${key} step`);
+  }
+
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "empty-1", name: "update_steps", args: { steps: [], summary: "Must not become a one-step plan" } });
+  assert.equal(planEvents(mark).length, 0, "an explicit empty step list never falls through to summary text");
+
+  notify({ sessionUpdate: "plan", entries: [{ content: "Authoritative plan", status: "in_progress" }] });
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "suppressed-1", name: "update_steps", args: { steps: [{ text: "Suppressed", status: "pending" }] } });
+  assert.equal(planEvents(mark).length, 0);
+
+  await state.adapter.newSession();
+  const newSessionId = state.adapter.sessionId;
+  assert.notEqual(newSessionId, sessionId);
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "after-new", name: "update_steps", args: { steps: [{ text: "After new", status: "pending" }] } }, newSessionId);
+  assert.equal(planEvents(mark).length, 1, "/new resets per-turn plan tracking");
+
+  notify({ sessionUpdate: "plan", entries: [{ content: "Second authoritative plan", status: "in_progress" }] }, newSessionId);
+  await state.adapter.switchSession(sessionId);
+  assert.equal(state.adapter.sessionId, sessionId);
+  mark = state.events.length;
+  notify({ sessionUpdate: "tool_call", toolCallId: "after-switch", name: "update_steps", args: { steps: [{ text: "After switch", status: "pending" }] } });
+  assert.equal(planEvents(mark).length, 1, "/resume resets per-turn plan tracking");
+
+  state.adapter.replayBuffer = [];
+  notify({ sessionUpdate: "plan", entries: [{ content: "Replay authoritative plan", status: "in_progress" }] });
+  notify({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "next turn" } });
+  notify({ sessionUpdate: "tool_call", toolCallId: "replay-1", name: "update_steps", args: { steps: [{ text: "Replay step", status: "pending" }] } });
+  assert.equal(
+    state.adapter.replayBuffer.some((event) => event.type === "plan" && event.steps[0]?.text === "Replay step"),
+    true,
+    "replay user_message_chunk resets plan tracking for the replayed turn",
+  );
+  state.adapter.replayBuffer = null;
+});
+
 test("usage_update and update_steps notifications emitted by the fake ACP process reach the host", async (t) => {
   const state = await makeAgy(t);
   await state.adapter.start(null, state.host);
@@ -740,6 +1042,7 @@ const hostWorld = vm.runInNewContext([
   clearTimeout,
   setImmediate,
   console,
+  stripAnsi: (value) => String(value ?? "").replace(/\u001b\[[0-9;]*m/g, ""),
   MAX_UNCONFIRMED: Number(/var MAX_UNCONFIRMED = ([\d.e+]+);/.exec(source)?.[1]),
   COMMAND_HINT_MS: Number(/var COMMAND_HINT_MS = ([\d.e+]+);/.exec(source)?.[1]),
   SEND_REPLY_WAIT_MS: Number(/var SEND_REPLY_WAIT_MS = ([\d.e+]+);/.exec(source)?.[1]),
@@ -761,6 +1064,7 @@ function hostChat(state) {
   };
   const chat = {
     adapter: state.adapter,
+    agent: state.adapter.name,
     timeline,
     state: { phase: "idle", capabilities: structuredClone(state.adapter.capabilities), commands: [], usage: null, model: null, sessionFile: null },
     runActive: false,
@@ -770,20 +1074,27 @@ function hostChat(state) {
     statsAgain: false,
     unconfirmed: new Map(),
     held: [],
-    opts: {},
+    opts: { log() {} },
     commandHint: null,
+    startupTimers: [],
+    readyResolve: null,
     get busy() { return this.runActive || ["working", "compacting"].includes(this.state.phase); },
     set(patch) { Object.assign(this.state, patch); },
-    menu: () => [],
     terminalState() {},
     schedule() {},
     urgent() {},
     clearCommandHint() { if (this.commandHint) clearTimeout(this.commandHint); this.commandHint = null; },
+    clearDialogs() {},
+    observeTelemetry() {},
+    releaseLock() {},
+    dropQueue() {},
+    onTerminalState() {},
     skillLead: () => null,
     drainHeld() {},
     publishQueue() {},
     requireAgent: () => state.adapter,
     send: hostWorld.Chat.prototype.send,
+    onExit: hostWorld.Chat.prototype.onExit,
     notice: hostWorld.Chat.prototype.notice,
     setName: hostWorld.Chat.prototype.setName,
     refreshStats: hostWorld.Chat.prototype.refreshStats,
@@ -793,9 +1104,10 @@ function hostChat(state) {
     returnToComposer() {},
     toast() {},
   };
+  timeline.closeOpen = () => {};
   state.host.emit = (event) => {
     state.events.push(event);
-    if (["capabilities", "model", "usage_update", "session", "notice", "thinking"].includes(event.type)) {
+    if (["capabilities", "model", "usage_update", "session", "notice", "thinking", "exited"].includes(event.type)) {
       hostWorld.Chat.prototype.onEvent.call(chat, event);
     }
   };
@@ -817,4 +1129,20 @@ test("the real Chat host rolls back the optimistic message for /orchestrator", a
   assert.equal(chat.state.capabilities.orchestrator.planner, "gemini-carbon-high");
   assert.equal(chat.state.capabilities.orchestrator.active, true);
   assert.deepEqual(timeline.notices, []);
+});
+
+test("the real Chat host enters exited state after a failed Orchestrator reload", async (t) => {
+  const state = await makeAgy(t, {
+    mode: "reload-fail-all",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await state.adapter.start(null, state.host);
+  const { chat } = hostChat(state);
+  chat.state.capabilities = structuredClone(state.adapter.capabilities);
+  chat.state.sessionFile = null;
+  const dispos = await hostWorld.Chat.prototype.send.call(chat, { text: "/orchestrator planner gemini-carbon-high", source: "external" });
+  assert.equal(dispos.disposition, "handled");
+  assert.equal(chat.state.phase, "exited", "the host does not stay in a zombie idle phase");
+  assert.match(chat.state.error ?? "", /exited/i);
+  assert.equal(chat.state.capabilities.orchestrator.planner, "gemini-neon-high", "the failed pair is never published as active");
 });

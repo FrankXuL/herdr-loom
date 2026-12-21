@@ -148,8 +148,9 @@ export function loadCards(overrides = {}, exportNames = ["row", "item", "user", 
     },
     copyButton: () => fakeElement(),
     diffView: () => fakeElement(),
-    markdown: (id, text) => {
+    markdown: (id, text, c) => {
       const el = fakeElement();
+      el._markdownCall = { id, text, context: c };
       el.child(text ?? "");
       return el;
     },

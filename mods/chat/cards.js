@@ -667,7 +667,7 @@ function toolBody(it, d, c) {
   if (d.type === "write" && d.bytes != null) parts.push(div().text_size(11.5).text_color(t.dim).child(`${count(d.bytes)} bytes`));
   if (d.type === "plan_handoff") {
     const plan = String(d.plan ?? "").trim();
-    if (plan) parts.push(markdown(it.id, plan));
+    if (plan) parts.push(markdown(`plan-${it.id}`, plan, c));
     else parts.push(div().text_size(11.5).text_color(t.dim).child("No plan text"));
   }
   if (d.type === "plan_review") {
@@ -676,17 +676,8 @@ function toolBody(it, d, c) {
   }
   if (d.type === "step_progress") {
     const steps = Array.isArray(d.steps) ? d.steps : [];
-    if (steps.length) {
-      parts.push(v_flex().gap(2).children(steps.map((step) => {
-        const mark = step.status === "completed" ? "✓" : step.status === "in_progress" ? "●" : "○";
-        const color = step.status === "completed" ? t.ansi2 : step.status === "in_progress" ? t.accent : t.dim;
-        return h_flex().gap(6).items_start().text_size(12)
-          .child(div().flex_none().text_color(color).child(mark))
-          .child(div().flex_1().min_w(0).text_color(step.status === "completed" ? t.dim : t.foreground).child(step.text ?? ""));
-      })));
-    } else {
-      parts.push(div().text_size(11.5).text_color(t.dim).child("No steps reported"));
-    }
+    if (steps.length) parts.push(planSteps({ steps }, t));
+    else parts.push(div().text_size(11.5).text_color(t.dim).child("No steps reported"));
   }
   if (!PLAN_TOOL_TYPES.has(d.type) && (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && !out))) {
     if (it.args && it.args !== "{}") parts.push(mono(it.args, c, t.dim));

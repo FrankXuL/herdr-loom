@@ -8,7 +8,7 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } 
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
 import { commandLine, toolIcon, toolTitle } from "./cards.js";
-import { diffView } from "./rich.js";
+import { diffView, markdown } from "./rich.js";
 import { QuestionsForm } from "./questions.js";
 
 export class DialogCard {
@@ -158,6 +158,10 @@ export class DialogCard {
     // A bash command: the header truncates it; click it to read it whole (wrapped, scrolling when long).
     const cmd = open ? div().id(`dlg-cmd-${d.id}`).max_h(200).overflow_y_scroll().px(10).py(6).rounded(8).bg(t.background)
       .child(commandLine(tl.detail.command, c)) : null;
+    const planHandoff = tl?.detail?.type === "plan_handoff" && typeof tl.detail.plan === "string" && tl.detail.plan.trim()
+      ? div().id(`dlg-plan-${d.id}`).max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13)
+        .child(markdown(`dlg-plan-md-${d.id}`, tl.detail.plan, c))
+      : null;
     this.commandShown = Boolean(cmd); // (the debug dump)
     const args = tl && !tl.detail && tl.args && tl.args !== "{}" ? div().px(10).py(6).rounded(8).bg(t.background).font_family(c.mono).text_size(11.5)
       .text_color(t.dim).max_h(120).overflow_hidden().child(tl.args) : null;
@@ -182,6 +186,7 @@ export class DialogCard {
       .children(head ? [head] : [])
       .children(cmd ? [cmd] : [])
       .children(diff ? [diff] : [])
+      .children(planHandoff ? [planHandoff] : [])
       // A plan to approve (Claude's ExitPlanMode) is markdown: render it as such, scrolling when long.
       .when(Boolean(d.message), (e) => e.child(/\n|^#|\*\*/.test(d.message)
         ? div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).child(TextView.markdown(`dlg-md-${d.id}`, d.message))

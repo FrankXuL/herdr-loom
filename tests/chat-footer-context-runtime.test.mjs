@@ -454,18 +454,17 @@ test("active Orchestrator hides the thinking chip and renders the pair chip acro
     assert.match(pair.tooltipText, /\/orchestrator/);
     assert.equal(view.footerChips.includes("orchestrator"), true);
     const label = textIn(pair);
-    if (tier === "xs") {
-      assert.doesNotMatch(label, /Neon|Helium/, "extra-small keeps the pair details in the tooltip");
-    } else if (tier === "sm") {
-      assert.match(label, /Neon.*Helium/);
-      assert.doesNotMatch(label, /High/, "small widths drop the effort suffix");
-    } else {
-      assert.match(label, /Neon High.*Helium High/);
-    }
-    if (tier !== "xs") {
+    if (tier === "xs" || tier === "sm") {
+      assert.doesNotMatch(label, /Neon|Helium/, `${tier} collapses the pair chip to its icon`);
       const labelNode = pair.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && /Neon|Helium/.test(child)));
-      const maxWidth = tier === "sm" ? 76 : tier === "md" ? 110 : 160;
+      assert.equal(labelNode, undefined, `${tier} renders no pair label`);
+    } else {
+      const display = tier === "md" ? "Neon → Helium" : "Neon High → Helium High";
+      assert.equal(label, display);
+      const labelNode = pair.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && /Neon|Helium/.test(child)));
+      const maxWidth = tier === "md" ? 110 : 160;
       assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} constrains the pair label to the width budget`);
+      assert.ok(labelNode?.maxWidth >= [...display].length * 6.8, `${tier} gives the pair label enough room without clipping`);
     }
   }
 });
@@ -486,6 +485,36 @@ test("narrow model-chip formatting shortens Orchestrator variants cleanly", () =
   assert.equal(textIn(chip(carbon.rendered, "chip-model")), "Orch Carbon");
   const claude = footer({ width: 250, model: { name: "Claude Haiku 4.5" } });
   assert.equal(textIn(chip(claude.rendered, "chip-model")), "Haiku 4.5");
+
+  for (const [width, tier, maxWidth] of [[250, "sm", 80], [400, "md", 120]]) {
+    const rendered = footer({ width, model: { name: "Orchestrator (Carbon)" } });
+    const modelChip = chip(rendered.rendered, "chip-model");
+    assert.equal(textIn(modelChip), "Orch Carbon", `${tier} shortens Orchestrator variant names`);
+    const labelNode = modelChip.nodes.find((node) => node?.nodes?.some?.((child) => child === "Orch Carbon"));
+    assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} keeps the model label in its budget`);
+    assert.ok(labelNode?.maxWidth >= "Orch Carbon".length * 6.8, `${tier} does not truncate "Orch Carbon"`);
+  }
+});
+
+test("sm chips are icon-only with full tooltips and account for their width", () => {
+  const caps = {
+    thinkingLevels: ["high"],
+    orchestrator,
+    contextWindow,
+    providerRuntime,
+    serviceTiers: [{ id: "default", label: "Standard" }, { id: "fast", label: "Fast" }],
+    permissionModes: [{ id: "plan", label: "Plan" }, { id: "auto", label: "Auto" }],
+  };
+  const { rendered } = footer({ width: 250, caps, model: { name: "Orchestrator (Carbon)" } });
+  assert.equal(textIn(chip(rendered, "chip-model")), "Orch Carbon");
+  for (const id of ["chip-orchestrator", "chip-runtime", "chip-service-tier", "chip-permission"]) {
+    const item = chip(rendered, id);
+    assert.ok(item, `sm renders ${id}`);
+    assert.ok(item.nodes.some((node) => node?.kind === "icon"), `${id} keeps its icon on sm`);
+    const labelNode = item.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && child.trim().length > 0));
+    assert.equal(labelNode, undefined, `${id} collapses its label to the tooltip on sm`);
+    assert.ok(item.tooltipText, `${id} keeps its full tooltip on sm`);
+  }
 });
 
 test("/orchestrator is a client command and opens a two-tab Planner/Executor picker", async () => {
@@ -511,9 +540,30 @@ test("/orchestrator is a client command and opens a two-tab Planner/Executor pic
   opened[1].choose("gemini-hydrogen-high", cx);
   await flush();
   assert.deepEqual(calls, [["send", { text: "/orchestrator executor gemini-hydrogen-high", source: "external" }]]);
-  assert.match(flashes[0], /Switching Orchestrator executor to Gemini Hydrogen High/);
+  assert.match(flashes[0], /Switching orchestrator executor to Gemini Hydrogen High/i);
   assert.equal(chat.switchingControl, null);
   assert.equal(flashes.at(-1), "Orchestrator executor: Gemini Hydrogen High");
+});
+
+test("a picker choice made after streaming starts is blocked and never queued", () => {
+  const { chat, opened, calls, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.clientCommand("orchestrator", "", cx);
+  assert.equal(opened[0]?.kind, "orchestrator");
+  chat.store.state.phase = "working";
+  opened[0].choose("gemini-carbon-high", cx);
+  assert.deepEqual(calls, [], "no follow-up or external command is sent");
+  assert.match(flashes.at(-1), /after this run/);
+  assert.equal(chat.switchingControl ?? null, null);
+});
+
+test("a client transport failure flashes an error instead of reporting success", async () => {
+  const { chat, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.req = async () => { throw new Error("RPC timeout"); };
+  chat.clientCommand("orchestrator", "planner gemini-carbon-high", cx);
+  await flush();
+  assert.equal(chat.switchingControl, null);
+  assert.match(flashes.at(-1), /Orchestrator planner switch failed: RPC timeout/);
+  assert.equal(flashes.some((text) => /^Orchestrator planner:/.test(text)), false);
 });
 
 test("typing /orchestrator in the composer routes to the local control handler", async () => {
@@ -529,7 +579,7 @@ test("/orchestrator with a role and value switches without queueing; a role alon
   chat.clientCommand("orchestrator", "planner gemini-carbon-high", cx);
   assert.equal(chat.switchingControl?.kind, "orchestrator");
   assert.equal(chat.switchingControl?.role, "planner");
-  assert.match(flashes[0], /Switching Orchestrator planner to Gemini Carbon High/);
+  assert.match(flashes[0], /Switching orchestrator planner to Gemini Carbon High/i);
   assert.deepEqual(calls, [["send", { text: "/orchestrator planner gemini-carbon-high", source: "external" }]]);
   await flush();
   assert.equal(chat.switchingControl, null);
@@ -586,6 +636,8 @@ test("Orchestrator switches are refused while working, cloning, or another contr
 
 test("awaitOrchestratorSwitch ignores stale error notices and resolves on the new pair", async () => {
   const { chat, cx } = chatFixture({ caps: orchestratorCaps() });
+  delete chat.awaitControlSwitch;
+  delete chat.awaitOrchestratorSwitch;
   chat.store.items.push({ id: "old-notice", kind: "notice", level: "error", text: "an earlier failure" });
   const known = new Set(chat.store.items.map((item) => item.id));
   chat.store.items.push({ id: "new-notice", kind: "notice", level: "error", text: "Orchestrator settings could not be saved" });
@@ -593,10 +645,22 @@ test("awaitOrchestratorSwitch ignores stale error notices and resolves on the ne
   assert.deepEqual(failure, { message: "Orchestrator settings could not be saved", visible: true });
 
   const success = chatFixture({ caps: orchestratorCaps() });
+  delete success.chat.awaitControlSwitch;
+  delete success.chat.awaitOrchestratorSwitch;
   success.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high" };
   assert.equal(
     await Object.getPrototypeOf(success.chat).awaitOrchestratorSwitch.call(success.chat, "planner", "gemini-carbon-high", new Set(), success.cx),
     null,
   );
+
+  const conflict = chatFixture({ caps: orchestratorCaps() });
+  delete conflict.chat.awaitControlSwitch;
+  delete conflict.chat.awaitOrchestratorSwitch;
+  conflict.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high" };
+  conflict.chat.store.items.push({ id: "new-error", kind: "notice", level: "error", text: "Orchestrator reload failed" });
+  const conflictFailure = await Object.getPrototypeOf(conflict.chat).awaitOrchestratorSwitch.call(
+    conflict.chat, "planner", "gemini-carbon-high", new Set(), conflict.cx,
+  );
+  assert.deepEqual(conflictFailure, { message: "Orchestrator reload failed", visible: true }, "a new error notice wins over a stale matching capability");
 });
 

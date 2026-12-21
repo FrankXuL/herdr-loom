@@ -585,12 +585,17 @@ test("a plan handoff card renders the readable plan body instead of raw JSON arg
   assert.match(collapsed, /Plan handoff/);
   assert.doesNotMatch(collapsed, /RAW_PLAN_JSON_SHOULD_NOT_RENDER/);
 
-  const expanded = allText(cards.row({ id: item.id, kind: "item", item }, context({ expanded: new Set([item.id]) })));
+  const ctx = context({ expanded: new Set([item.id]) });
+  const el = cards.row({ id: item.id, kind: "item", item }, ctx);
+  const expanded = allText(el);
   assert.match(expanded, /Migration plan/);
   assert.match(expanded, /Inspect modules/);
   assert.match(expanded, /Run tests/);
   assert.doesNotMatch(expanded, /RAW_PLAN_JSON_SHOULD_NOT_RENDER/);
   assert.doesNotMatch(expanded, /"Plan":/);
+  const markdownNode = allNodes(el).find((node) => node?._markdownCall && typeof node._markdownCall === "object");
+  assert.equal(markdownNode?._markdownCall.id, `plan-${item.id}`, "plan markdown gets the plan- prefix");
+  assert.equal(markdownNode?._markdownCall.context, ctx, "plan markdown receives the render context for links");
 });
 
 test("plan review and step progress cards keep concise readable titles and bodies", () => {
@@ -629,5 +634,8 @@ test("plan review and step progress cards keep concise readable titles and bodie
   assert.match(expanded, /Inspect files/);
   assert.match(expanded, /Patch code/);
   assert.match(expanded, /Run tests/);
+  assert.match(expanded, /icon:circle-check/, "step progress reuses the shared plan step icons");
+  assert.match(expanded, /icon:circle-half/);
+  assert.match(expanded, /icon:circle /);
   assert.doesNotMatch(expanded, /\{"steps"/);
 });

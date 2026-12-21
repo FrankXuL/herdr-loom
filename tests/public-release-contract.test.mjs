@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 
 const root = new URL("../", import.meta.url);
@@ -43,7 +43,23 @@ test("public READMEs and RECIPE.md document installer, gallery prompt, and omit 
   }
 
   for (const [name, content] of [["README.md", en], ["README.zh-CN.md", zh], ["RECIPE.md", recipe]]) {
-    assert.doesNotMatch(content, /herdr-nvim|--integrations|myflicker/i, `${name} must not leak removed or internal-only tooling`);
+    assert.doesNotMatch(content, /herdr-nvim|--integrations|myflicker|agentmux/i, `${name} must not leak removed or internal-only tooling`);
+  }
+});
+
+test("README scene screenshots exist under docs/images/", async () => {
+  const [en, zh] = await Promise.all([
+    readText("README.md"),
+    readText("README.zh-CN.md"),
+  ]);
+  const files = (await readdir(new URL("docs/images/", root))).filter((name) => name.endsWith(".png"));
+  assert.ok(files.length >= 2, `expected at least 2 scene screenshots under docs/images/, found ${files.length}`);
+  for (const [name, content] of [["README.md", en], ["README.zh-CN.md", zh]]) {
+    const refs = [...content.matchAll(/!\[[^\]]*\]\((docs\/images\/[^)]+\.png)\)/g)].map((match) => match[1]);
+    assert.ok(refs.length >= 2, `${name} must embed at least 2 docs/images/*.png screenshots`);
+    for (const rel of refs) {
+      assert.equal(await exists(rel), true, `${name} references missing image ${rel}`);
+    }
   }
 });
 

@@ -27,11 +27,13 @@ It is not a full IDE. If you write most code by hand, keep your editor open. If 
 | --- | --- | :---: | :---: | :---: | :---: | --- |
 | **Claude Code** | `claude` | Yes | Yes | Yes | Yes | Permission modes, thinking levels |
 | **Codex** | `codex` | Yes | Yes | Yes | Yes | Fast service tier, background activity tracking |
-| **Antigravity** | `agy` | Yes | Yes | Yes | Yes | ACP forms, `/skill` discovery |
+| **Antigravity** | `agy` | Yes | Yes | Yes | Yes | Orchestrator (Planner/Executor), ACP forms, `/skill` discovery |
 | **Pi** | `pi` | Yes | Yes | Yes | Custom\* | Native RPC transport |
 | **Custom ACP** | Any ACP CLI | Yes | Yes | Optional | Custom\* | Register via unified provider registry |
 
 <sub>* Extra or custom quota sources can be plugged into `usage-meter` locally via `custom-providers.json`.</sub>
+
+When an Antigravity Chat runs an **Orchestrator** model, Loom adds a footer Planner/Executor chip and `/orchestrator` picker (synced with Antigravity CLI settings via idle reload), plus readable plan handoff and step progress cards.
 
 ## The tour
 
@@ -56,7 +58,15 @@ It is not a full IDE. If you write most code by hand, keep your editor open. If 
 **Read what an agent changed without switching apps.** The left rail keeps every project pinned; the collapsible panel beside it switches between Files, Git, and unified session History for the active repository.
 
 - **One search popup:** <kbd>⌘</kbd>+<kbd>P</kbd> searches files (showing recent files when empty), <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> greps contents, and <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> runs live search. Pressing another search key while the popup is open switches modes instead of closing.
+
+![OmniSearch popup over the workbench](docs/images/omnisearch.png)
+
 - **Click paths straight into the editor:** File paths inside Chat and terminals open at the right line in the built-in editor tab beside your conversation, with Git diffs plus branch and worktree pickers in the top bar.
+
+![Workbench Files panel and rendered README preview](docs/images/workbench-files.png)
+
+![Git panel with branch status and agent turns](docs/images/git-panel.png)
+
 - **Unified History (<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>):** Browse, filter, preview, and resume past sessions across all supported providers for the current project; spaces and sessions restore across restarts with lazy relaunch.
 
 ### Context and quotas in plain sight

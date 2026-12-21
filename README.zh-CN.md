@@ -27,11 +27,13 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 | --- | --- | :---: | :---: | :---: | :---: | --- |
 | **Claude Code** | `claude` | 支持 | 支持 | 支持 | 支持 | 权限模式、思考强度 |
 | **Codex** | `codex` | 支持 | 支持 | 支持 | 支持 | 加速档位、后台活动跟踪 |
-| **Antigravity** | `agy` | 支持 | 支持 | 支持 | 支持 | ACP 交互表单、`/skill` 发现 |
+| **Antigravity** | `agy` | 支持 | 支持 | 支持 | 支持 | Orchestrator（Planner/Executor）、ACP 交互表单、`/skill` 发现 |
 | **Pi** | `pi` | 支持 | 支持 | 支持 | 可扩展\* | 原生 RPC 传输 |
 | **自定义 ACP** | 任意 ACP CLI | 支持 | 支持 | 可选 | 可扩展\* | 通过统一注册表接入 |
 
 <sub>* 其他自定义额度来源可在本地通过 `usage-meter` 的 `custom-providers.json` 挂载。</sub>
+
+当 Antigravity Chat 运行 **Orchestrator** 模型时，底栏会显示 Planner/Executor 切换芯片与 `/orchestrator` 选择器（通过空闲重载与 Antigravity CLI 配置保持同步），并渲染可读的计划交接与步骤进度卡片。
 
 ## 核心场景
 
@@ -56,7 +58,15 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 **Agent 刚改了什么，就在旁边直接看。** 左侧常驻项目栏切换仓库，中间可折叠侧栏在「文件 / Git / 历史」间一键切换。
 
 - **合一搜索弹窗：** <kbd>⌘</kbd>+<kbd>P</kbd> 搜文件名（空输入列出最近文件），<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> 全文 grep，<kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> 实时搜索；弹窗开着时按另一个快捷键直接切模式，不用关了重开。
+
+![OmniSearch 搜索弹窗](docs/images/omnisearch.png)
+
 - **点路径直达编辑器：** 在 Chat 或终端里点击文件路径，直接在旁边标签页的内置编辑器跳到对应行号；顶栏带分支与 worktree 切换器。
+
+![工作台文件侧栏与文档预览](docs/images/workbench-files.png)
+
+![Git 变更面板与分支状态](docs/images/git-panel.png)
+
 - **统一历史（<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>）：** 按当前项目汇总所有受支持 Provider 的历史会话，支持筛选、预览并一键恢复；重启 Herdr 后自动恢复工作区与会话，后台委托按需懒唤醒。
 
 ### 上下文和订阅额度随时可见

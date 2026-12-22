@@ -13,6 +13,8 @@ import { SPACE } from "./space.js";
 export const CODE_CAP = 30; // lines shown before "Show all N lines"
 const RENDER_MAX = 600; // lines ever built for one block (the rest: copy it)
 export const LINE_H = 19;
+const RICH_LANGS = new Set(["md", "markdown", "html", "htm"]);
+const IMAGE_LANGS = new Set(["image", "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"]);
 
 export const prose = (id, text, openLink) => {
   const view = TextView.markdown(id, text).selectable(true);
@@ -104,10 +106,107 @@ export function copyButton(id, text, c, { size = 12, label = null } = {}) {
     .child(icon(done ? "check" : "copy", size)).when(Boolean(label), (e) => e.child(done ? "Copied" : label));
 }
 
+function previewKind(lang, open, code) {
+  if (open) return null; // Keep an unfinished fence as source while it streams.
+  const value = String(lang ?? "").trim().toLowerCase();
+  if (RICH_LANGS.has(value)) return { kind: value === "md" ? "markdown" : value === "htm" ? "html" : value };
+  if (!IMAGE_LANGS.has(value)) return null;
+  const lines = String(code ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length !== 1 || !/\.(?:png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(lines[0])) return null;
+  const root = appHome();
+  const rel = appImageRel(lines[0], root);
+  if (!rel) return null;
+  const base = String(root).replace(/\\/g, "/").replace(/\/+$/, "");
+  return { kind: "image", imageRel: rel, imagePath: /^[A-Za-z]:\/|^\//.test(lines[0].replace(/\\/g, "/")) ? lines[0] : `${base}/${rel}` };
+}
+
+// `image()` accepts paths relative to appHome. Absolute paths are accepted
+// only when they are already inside appHome; URLs and parent traversal stay
+// as source text and never cause a fetch or an out-of-scope file load.
+export function appImageRel(source, root = appHome()) {
+  let path = String(source ?? "").trim();
+  if (!path || /^(?:https?:|data:|javascript:|blob:|\/\/)/i.test(path) || /[<>"']/.test(path)) return null;
+  path = path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (/^(?:[A-Za-z]:\/|\/)/.test(path)) {
+    const rel = homeRel(path, root);
+    return rel && !rel.split("/").some((part) => part === ".." || part === "") ? rel : null;
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(path)) return null;
+  const parts = path.split("/");
+  if (parts.some((part) => part === ".." || part === "")) return null;
+  return path;
+}
+
+function imagePreview(key, preview, c) {
+  const { imagePath, imageRel } = preview;
+  const size = /\.svg$/i.test(imagePath) ? c.svgSize?.(imagePath) ?? null : null;
+  const colW = c.colW > 0 ? c.colW : 640;
+  const maxWidth = Math.max(80, Math.min(colW - 24, 640));
+  const fitted = size?.w > 0 && size?.h > 0
+    ? Math.min(1, maxWidth / size.w, 480 / size.h)
+    : null;
+  const width = fitted == null ? null : Math.max(1, Math.round(size.w * fitted));
+  const height = fitted == null ? null : Math.max(1, Math.round(size.h * fitted));
+  const el = fitted == null ? image(imageRel).max_w(maxWidth).max_h(480) : image(imageRel).w(width).h(height);
+  return div().id(`image-preview-${key}`).px(12).py(10).max_w(maxWidth + 24).max_h(500).overflow_hidden()
+    .cursor_pointer().tooltip(imagePath).on_click((_e, cx) => c.enlarge?.(imagePath, size, cx)).child(el);
+}
+
+function richPreview(key, kind, code, c) {
+  if (kind === "html") {
+    const view = TextView.html(`html-${key.replace(/[^\w-]/g, "-")}`, code || " ").selectable(true);
+    return c.openLink ? view.on_link_click((url, cx) => c.openLink(url, cx)) : view;
+  }
+  return prose(`preview-${key.replace(/[^\w-]/g, "-")}`, code || " ", c.openLink);
+}
+
+function sourceToggle(key, c, source) {
+  const label = source ? "Show preview" : "Show source";
+  return h_flex().id(`source-${key}`).h(22).px(6).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5).text_color(c.t.dim)
+    .hover((s) => s.bg(c.t.hover).text_color(c.t.foreground)).on_click((_e, cx) => c.toggle(`src:${key}`, cx))
+    .child(icon(source ? "eye" : "code", 12)).child(label);
+}
+
+function previewLength(code) {
+  const text = String(code ?? "");
+  const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length;
+  return { lines, long: lines > CODE_CAP || text.length > 12_000 };
+}
+
 // A code card: language and copy on top, highlighted monospace lines below,
 // capped at CODE_CAP lines until "Show all N lines".
 export function codeCard(key, lang, code, lines, open, c) {
   const t = c.t;
+  const previewInfo = previewKind(lang, open, code);
+  const kind = previewInfo?.kind;
+  const source = Boolean(kind && c.expanded.has(`src:${key}`));
+  const preview = Boolean(kind && !source);
+  const head = h_flex().h(30).pl(12).pr(6).gap(8).items_center().border_b_1().border_color(c.line)
+    .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(lang || "text"))
+    .when(Boolean(open), (e) => e.child(spinner(11, t.dim)))
+    .when(Boolean(kind), (e) => e.child(sourceToggle(key, c, source)))
+    .child(copyButton(`code:${key}`, code, c, { label: kind ? "Copy source" : null }));
+  if (preview && kind === "image") {
+    return v_flex().w_full().rounded(10).overflow_hidden().border_1().border_color(t.border).bg(c.codeBg)
+      .child(head).child(imagePreview(key, previewInfo, c));
+  }
+  if (preview) {
+    const expandedPreview = c.expanded.has(`code:${key}`);
+    const length = previewLength(code);
+    const foot = length.long
+      ? h_flex().id(`code-more-${key}`).h(28).px(12).items_center().gap(6).border_t_1().border_color(c.line).cursor_pointer()
+        .text_size(11.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => c.toggle(`code:${key}`, cx))
+        .child(icon(expandedPreview ? "chevron-up" : "chevron-down", 12))
+        .child(expandedPreview ? "Show less" : (length.lines > CODE_CAP ? `Show all ${length.lines} lines` : "Show full preview"))
+      : null;
+    const body = div().id(`preview-body-${key}`).w_full().overflow_hidden()
+      .when(length.long && !expandedPreview, (e) => e.max_h(560))
+      .child(richPreview(key, kind, code ?? " ", c));
+    return v_flex().w_full().rounded(10).overflow_hidden().border_1().border_color(t.border).bg(c.codeBg)
+      .child(head).child(body)
+      .children(foot ? [foot] : []);
+  }
   // Streaming (open fence): plain lines, one text run each, far cheaper to
   // rebuild every flush; highlighting arrives when the fence closes.
   const all = lines?.length && !open ? lines : plainLines(code);
@@ -115,10 +214,6 @@ export function codeCard(key, lang, code, lines, open, c) {
   const full = c.expanded.has(`code:${key}`);
   const shown = full ? all.slice(0, RENDER_MAX) : all.slice(0, CODE_CAP);
   const more = n - shown.length;
-  const head = h_flex().h(30).pl(12).pr(6).gap(8).items_center().border_b_1().border_color(c.line)
-    .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(lang || "text"))
-    .when(Boolean(open), (e) => e.child(spinner(11, t.dim)))
-    .child(copyButton(`code:${key}`, code, c));
   const rendered = shown.map((l) => codeLine(l, t, t.foreground));
   // A finished block (codeview.js) scrolls sideways and selects; a streaming one is clipped.
   const body = (c.codeBody ? c.codeBody(rendered, code.replace(/\n$/, "").split("\n").slice(0, shown.length))

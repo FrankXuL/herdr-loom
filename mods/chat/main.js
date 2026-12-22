@@ -1173,14 +1173,14 @@ export default class HerdrChat extends View {
     if (!block) return;
     const props = block.type === "markdown" ? { owner: this.uid, key, markdown: block.text ?? "", id: `md-${key.replace(":", "-")}` }
       : { owner: this.uid, key, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
-        full: this.expanded.has(`code:${key}`), copied: this.copiedAt.has(`code:${key}`) };
+        full: this.expanded.has(`code:${key}`), source: this.expanded.has(`src:${key}`), copied: this.copiedAt.has(`code:${key}`) };
     if (!cur) {
       if (!cx?.new) return;
       this.codeViews.set(key, { entity: cx.new(CodeView, props), props, block });
       return;
     }
     const p = cur.props;
-    if (p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && (p.lines?.length ?? 0) === (props.lines?.length ?? 0)) return;
+    if (p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.source === props.source && p.copied === props.copied && (p.lines?.length ?? 0) === (props.lines?.length ?? 0)) return;
     cur.props = props;
     cur.block = block;
     cur.entity.set_props(props);
@@ -2896,6 +2896,7 @@ export default class HerdrChat extends View {
     } else if (this.expanded.has(id)) this.expanded.delete(id);
     else this.expanded.add(id);
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
+    else if (id.startsWith("src:")) this.setCodeProps(id.slice(4), null, cx);
     this.syncAgentScrolls();
     this.debug.mark();
     cx.notify();

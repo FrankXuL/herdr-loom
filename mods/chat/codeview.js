@@ -5,10 +5,10 @@
 // Its clicks go back to the chat view that owns it (`owners`, by `owner` id).
 //
 // A code card's lines scroll sideways by their scrollbar only, and select
-// with the mouse: drag (double-click a word, triple-click a line), ⌘C copies,
-// Esc or a press elsewhere clears. The lines are monospace, so a point is a
-// line and a column: the column width is the widest line's width over its
-// length.
+// with the mouse: drag (double-click a word, triple-click a line), ⌘/Ctrl+A
+// selects the source, ⌘/Ctrl+C copies, and Esc or a press elsewhere clears.
+// The lines are monospace, so a point is a line and a column: the column width
+// is the widest line's width over its length.
 
 import { View, div } from "gpui-kit";
 import { v_flex, Scrollbar } from "gpui-base";
@@ -18,7 +18,7 @@ import { LINE_H, codeCard, markdown } from "./rich.js";
 
 export const owners = new Map(); // owner id → the chat view (main.js)
 
-const COPY = "herdrchat_code_copy", CLEAR = "herdrchat_code_clear";
+const COPY = "herdrchat_code_copy", SELECT_ALL = "herdrchat_code_select_all", CLEAR = "herdrchat_code_clear";
 const PAD_X = 12, PAD_Y = 8;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const before = (a, b) => a.r < b.r || (a.r === b.r && a.c <= b.c);
@@ -27,6 +27,7 @@ const WORD = /[\p{L}\p{N}_$]/u;
 // A code card's bindings in the app's keymap (keymap.js says when).
 export function bindCodeKeys(cx) {
   cx.bind_keys([{ keystroke: "cmd-c", action: COPY, context: "HerdrChatCode" }, { keystroke: "ctrl-c", action: COPY, context: "HerdrChatCode" },
+    { keystroke: "cmd-a", action: SELECT_ALL, context: "HerdrChatCode" }, { keystroke: "ctrl-a", action: SELECT_ALL, context: "HerdrChatCode" },
     { keystroke: "escape", action: CLEAR, context: "HerdrChatCode" }]);
 }
 
@@ -36,6 +37,7 @@ export class CodeView extends View {
     if (this.p.markdown != null) return;
     this.focus = cx.focus_handle();
     this.sel = null; // {a, b}: where the press was and where the pointer is, as {r: line, c: column}
+    this.allSelected = false;
     this.dragging = false;
     this.linesW = 0; // the lines' own width (the widest), layout px
     this.viewW = 0; // the card's width, layout px
@@ -49,6 +51,9 @@ export class CodeView extends View {
   // The selection as text (null when empty).
   selected(texts) {
     if (!this.sel) return null;
+    // Select-all keeps the original source, including a trailing newline, even
+    // when the view only built its first 30 or 600 lines.
+    if (this.allSelected) return this.p.code ?? "";
     const [s, e] = before(this.sel.a, this.sel.b) ? [this.sel.a, this.sel.b] : [this.sel.b, this.sel.a];
     if (s.r === e.r && s.c === e.c) return null;
     const out = [];
@@ -65,6 +70,16 @@ export class CodeView extends View {
   clear(cx) {
     if (!this.sel) return;
     this.sel = null;
+    this.allSelected = false;
+    this.dragging = false;
+    this.changed(cx);
+  }
+
+  selectAll(cx) {
+    const rows = String(this.p.code ?? "").split("\n");
+    const last = rows.length - 1;
+    this.sel = { a: { r: 0, c: 0 }, b: { r: last, c: rows[last].length } };
+    this.allSelected = true;
     this.dragging = false;
     this.changed(cx);
   }
@@ -93,7 +108,7 @@ export class CodeView extends View {
     const marks = [];
     if (this.sel) {
       const [s, e] = before(this.sel.a, this.sel.b) ? [this.sel.a, this.sel.b] : [this.sel.b, this.sel.a];
-      for (let r = s.r; r <= e.r; r++) {
+      for (let r = s.r; r <= Math.min(e.r, texts.length - 1); r++) {
         const c0 = r === s.r ? s.c : 0;
         const c1 = r === e.r ? e.c : (texts[r] ?? "").length + 1; // a line's end: its newline, one column
         if (c1 > c0) marks.push(div().absolute().top(PAD_Y + r * LINE_H).left(PAD_X + c0 * colW).w((c1 - c0) * colW).h(LINE_H).bg(t.selection ?? alpha(t.accent, 0.35)));
@@ -105,6 +120,7 @@ export class CodeView extends View {
         const p = at(e);
         if (!p) return;
         this.focus?.focus();
+        this.allSelected = false;
         if (e.click_count >= 3) this.sel = { a: { r: p.r, c: 0 }, b: { r: p.r, c: (texts[p.r] ?? "").length } };
         else if (e.click_count === 2) { const [a, b] = word(p); this.sel = { a, b }; }
         else if (e.modifiers?.shift && this.sel) this.sel = { a: this.sel.a, b: p };
@@ -133,6 +149,7 @@ export class CodeView extends View {
         const text = this.selected(texts);
         if (text != null) owners.get(this.p.owner)?.copySelection(text, cx);
       })
+      .on_action(SELECT_ALL, (_e, cx) => this.selectAll(cx))
       .on_action(CLEAR, (_e, cx) => { this.clear(cx); owners.get(this.p.owner)?.focusInput(); })
       .on_mouse_down_out((_e, cx) => this.clear(cx))
       .child(v_flex().id(id).w_full().items_start().overflow_scroll()
@@ -149,11 +166,15 @@ export class CodeView extends View {
     const owner = () => owners.get(p.owner);
     const c = {
       t, mono: monoFont(), line: alpha(t.border, 0.7), codeBg: t.background,
-      expanded: new Set(p.full ? [`code:${key}`] : []),
+      expanded: new Set([...(p.full ? [`code:${key}`] : []), ...(p.source ? [`src:${key}`] : [])]),
       copied: () => Boolean(p.copied),
       copy: (id, text, cx) => owner()?.copy(id, text, cx),
       toggle: (id, cx) => owner()?.toggle(id, cx),
       codeBody: (rendered, texts) => this.body(rendered, texts, t),
+      colW: this.viewW,
+      svgSize: (path) => owner()?.svgSize(path),
+      enlarge: (path, size, cx) => owner()?.enlarge(path, size, cx),
+      openLink: (url, cx) => owner()?.followMarkdownLink(url, cx),
     };
     return codeCard(key, p.lang, p.code ?? "", p.lines, false, c);
   }

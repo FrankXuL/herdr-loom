@@ -348,7 +348,7 @@ test("history panel renders full-color provider SVGs as image elements", () => {
     { kind: "image", path: "mods/chat/icons/providers/codex.svg" },
     { kind: "image", path: "mods/chat/icons/providers/agy.svg" },
     { kind: "svg", path: "mods/chat/icons/providers/pi.svg" },
-    { kind: "image", path: "mods/chat/icons/providers/myflicker.svg" },
+    { kind: "image", path: "mods/chat/icons/providers/myflicker.png" },
   ]);
 });
 

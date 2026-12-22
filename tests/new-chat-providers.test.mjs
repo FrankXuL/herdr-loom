@@ -188,8 +188,9 @@ test("Chat loads overridden names and provider icons from Registry with an empty
     { id: "pi", label: "My Pi", icon: "pi", tint: true, shortcutLetter: "p", installed: true, resolvedCommand: "/opt/pi" },
     { id: "claude", label: "My Claude", icon: "claude", herdrApp: "claude-code", command: "claude", installed: true, resolvedCommand: "/opt/claude" },
     { id: "agy", label: "Agy", icon: "agy", herdrApp: "antigravity", command: "agy", installed: true, resolvedCommand: "/opt/agy" },
-    { id: "myflicker", label: "MyFlicker", icon: "myflicker", tint: false, shortcutLetter: "m", installed: true, resolvedCommand: "/opt/myflicker" },
+    { id: "myflicker", label: "MyFlicker", icon: "myflicker.png", tint: false, shortcutLetter: "m", herdrApp: "agentmux", installed: true, resolvedCommand: "/opt/myflicker" },
     { id: "custom-acp", label: "Acme Assistant", icon: "codex", tint: false, command: "/opt/acme/acme-agent", installed: true, resolvedCommand: "/opt/acme/acme-agent" },
+    { id: "custom-png", label: "Custom PNG", icon: "custom.png", tint: true, command: "/opt/custom/png-agent", installed: true, resolvedCommand: "/opt/custom/png-agent" },
   ];
   const util = loadChatUtil({
     exec: async (command, args) => {
@@ -223,8 +224,13 @@ test("Chat loads overridden names and provider icons from Registry with an empty
   });
   const myflicker = util.providerIcon("myflicker", 18);
   assert.deepEqual({ kind: myflicker.kind, path: myflicker.path, size: myflicker.sizeValue }, {
-    kind: "image", path: "mods/chat/icons/providers/myflicker.svg", size: 18,
+    kind: "image", path: "mods/chat/icons/providers/myflicker.png", size: 18,
   });
+  const customPng = util.providerIcon("custom-png", 16);
+  assert.deepEqual({ kind: customPng.kind, path: customPng.path, size: customPng.sizeValue }, {
+    kind: "image", path: "mods/chat/icons/providers/custom.png", size: 16,
+  });
+  assert.equal(util.providerFromAgentKey("agentmux"), "myflicker");
   assert.equal(util.providerIcon("custom-acp", 14).path, "mods/chat/icons/providers/codex.svg");
   assert.equal(util.providerIcon("unknown-agent", 14).path, "mods/chat/icons/terminal.svg");
 });
@@ -251,6 +257,7 @@ test("Group Chat sits between the installed providers and Terminal, on its own g
   assert.equal(choiceIcon(group), "mods/chat/icons/providers/group.svg", "the group glyph, not an agent's icon");
   assert.equal(choiceIcon({ isTerminal: true }), "mods/chat/icons/terminal.svg");
   assert.equal(choiceIcon({ icon: "codex" }), "mods/chat/icons/providers/codex.svg");
+  assert.equal(choiceIcon({ icon: "myflicker.png" }), "mods/chat/icons/providers/myflicker.png");
 });
 
 test("Group Chat opens a peer Chat tab in the focused folder and remembers the choice", async () => {

@@ -672,6 +672,10 @@ function parseAdditionalTranscriptLine(provider, line, options) {
   if (normalizedType === "message") {
     if (String(entry.role ?? "").toLowerCase() !== "assistant") return null;
     const tokens = usageTokens(usage, "myflicker");
+    const hasCache = firstNonnegative(usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens) > 0;
+    if (tokens === 0 && window == null && !hasCache) {
+      return model ? providerReading("myflicker", null, model, window, options) : null;
+    }
     if (tokens == null && window == null) return null;
     return providerReading("myflicker", tokens, model, window, options);
   }
@@ -810,7 +814,7 @@ function piModelCatalog(value) {
   return entries.length ? { models: entries } : value;
 }
 
-async function parserOptions(provider, transcript, home) {
+async function parserOptions(provider, transcript, home, env = {}) {
   if (provider === "claude") {
     const configRoot = transcript.profileRoot;
     const claudeSettings = await readJson(path.join(configRoot, "settings.json"));
@@ -832,6 +836,23 @@ async function parserOptions(provider, transcript, home) {
       if (catalog) break;
     }
     return catalog ? { modelCatalog: piModelCatalog(catalog) } : {};
+  }
+  if (provider === "myflicker") {
+    const configDirs = [
+      path.dirname(transcript.profileRoot),
+      env?.TAKUMI_CONFIG_HOME && String(env.TAKUMI_CONFIG_HOME).trim() ? String(env.TAKUMI_CONFIG_HOME).trim() : null,
+      path.join(home, ".myflicker"),
+    ].filter(Boolean);
+    for (const dir of new Set(configDirs)) {
+      const config = await readJson(path.join(dir, "config.json"));
+      const windows = isObject(config?.modelContextWindows) ? config.modelContextWindows : null;
+      if (!windows) continue;
+      const models = Object.entries(windows)
+        .filter(([id, value]) => id && finiteNonnegative(value) > 0)
+        .map(([id, value]) => ({ id, contextWindow: finiteNonnegative(value) }));
+      if (models.length) return { modelCatalog: { models } };
+    }
+    return {};
   }
   if (provider !== "antigravity") return {};
   const antigravitySettings = await readJson(path.join(transcript.profileRoot, "settings.json")) ??
@@ -950,7 +971,7 @@ export async function collectTuiReadings({
   let changed = false;
   for (const context of contexts) {
     if (!context.transcript) continue;
-    const options = await parserOptions(context.provider, context.transcript, homePath);
+    const options = await parserOptions(context.provider, context.transcript, homePath, env);
     const file = path.resolve(context.transcript.file);
     const before = state.files[file];
     const parsed = await readTranscriptIncrementally(context.transcript.file, context.provider, state.files, options);

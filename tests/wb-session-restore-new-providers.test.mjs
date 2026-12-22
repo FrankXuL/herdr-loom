@@ -52,6 +52,10 @@ test("provider identity can come from a custom executable in foreground argv or 
     foreground: { argv: ["/custom/bin/myflicker", "-r", "session-id"] },
   }, providerRegistry), "myflicker");
   assert.equal(providerForTerminal({
+    agent: "agentmux",
+    foreground: { argv: ["mf"], name: "myflicker2" },
+  }, providerRegistry), "myflicker");
+  assert.equal(providerForTerminal({
     program: { command: "/custom/bin/pi" },
   }, providerRegistry), "pi");
 });

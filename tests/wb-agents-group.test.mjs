@@ -87,6 +87,8 @@ test("a member row draws its provider's own icon", () => {
   assert.equal(providerIconPath("claude", registry), "mods/chat/icons/providers/claude.svg", "a full path stays as it is");
   assert.equal(providerIconPath("custom-acp", registry), "mods/chat/icons/terminal.svg", "a provider with no glyph gets the terminal's");
   assert.equal(providerIconPath("gone", registry), "mods/chat/icons/providers/gone.svg", "an unknown provider still names itself");
+  assert.equal(providerIconPath("myflicker", null), "mods/chat/icons/providers/myflicker.png");
+  assert.equal(providerIconPath("myflicker", [{ id: "myflicker", icon: "myflicker.png" }]), "mods/chat/icons/providers/myflicker.png");
 });
 
 test("the grouped view follows the person's space order, not the space ids' order", () => {
@@ -117,5 +119,8 @@ test("a Group Member's glyph is tinted only when its provider record opts in", (
   assert.deepEqual(memberProviderIcon("plain", registry), { icon: "mods/chat/icons/providers/plain.svg", tint: false });
   assert.deepEqual(memberProviderIcon("gone", registry), { icon: "mods/chat/icons/providers/gone.svg", tint: false },
     "an unknown provider names itself and is not tinted");
+  assert.deepEqual(memberProviderIcon("myflicker", [{ id: "myflicker", icon: "myflicker.png", tint: true }]),
+    { icon: "mods/chat/icons/providers/myflicker.png", tint: false },
+    "raster provider icons are never tinted");
   assert.equal(memberProviderIcon(null, registry), null);
 });

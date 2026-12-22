@@ -86,11 +86,20 @@ export function orderBySpace(list = [], spaces = []) {
  * own `icon` (a path, or a name under `mods/chat/icons/providers/`), an unregistered one's name,
  * and the terminal glyph for a provider that registered no glyph at all.
  */
+const RASTER_ICON_RE = /\.(?:png|webp)$/i;
+const ICON_EXT_RE = /\.(?:svg|png|webp)$/i;
+const defaultProviderIconPath = (provider) => (
+  provider === "myflicker"
+    ? "mods/chat/icons/providers/myflicker.png"
+    : `mods/chat/icons/providers/${provider}.svg`
+);
+
 export function providerIconPath(provider, registry = null) {
   const details = Array.isArray(registry) ? registry.find((item) => item?.id === provider) : null;
-  if (!details || !Object.hasOwn(details, "icon")) return `mods/chat/icons/providers/${provider}.svg`;
+  if (!details || !Object.hasOwn(details, "icon")) return defaultProviderIconPath(provider);
   if (!details.icon) return "mods/chat/icons/terminal.svg";
-  return details.icon.startsWith("mods/") ? details.icon : `mods/chat/icons/providers/${details.icon}.svg`;
+  if (details.icon.startsWith("mods/")) return details.icon;
+  return `mods/chat/icons/providers/${ICON_EXT_RE.test(details.icon) ? details.icon : `${details.icon}.svg`}`;
 }
 
 /**
@@ -100,5 +109,6 @@ export function providerIconPath(provider, registry = null) {
 export function memberProviderIcon(provider, registry = null) {
   if (!provider) return null;
   const record = Array.isArray(registry) ? registry.find((item) => item?.id === provider) : null;
-  return { icon: providerIconPath(provider, registry), tint: record?.tint === true };
+  const icon = providerIconPath(provider, registry);
+  return { icon, tint: record?.tint === true && !RASTER_ICON_RE.test(icon) };
 }

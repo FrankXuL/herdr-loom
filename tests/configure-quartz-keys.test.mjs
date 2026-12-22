@@ -253,3 +253,61 @@ test("legacy herdr-nvim defaults and stale integration state are removed while c
     await dispose(fixture);
   }
 });
+
+test("configure-quartz merges MyFlicker into programs.json while preserving user entries, symlinks, and upgrades legacy SVG", async () => {
+  const fixture = await scratchConfig({ global: {} });
+  try {
+    await writeJson(join(fixture.app, "programs-store.json"), {
+      shells: ["xonsh"],
+      programs: {
+        "herdr-web-browser": { name: "Browser", icon: "mods/herdr-web-browser/icon.svg" },
+      },
+    });
+    const { symlink } = await import("node:fs/promises");
+    await symlink("programs-store.json", join(fixture.app, "programs.json"));
+
+    runConfigure("prepare", [fixture.repo, fixture.app, fixture.stage]);
+    runConfigure("commit", [fixture.app, fixture.stage]);
+
+    const first = await readJson(join(fixture.app, "programs.json"));
+    assert.deepEqual(first.shells, ["xonsh"]);
+    assert.deepEqual(first.programs["herdr-web-browser"], {
+      name: "Browser",
+      icon: "mods/herdr-web-browser/icon.svg",
+    });
+    assert.equal(first.programs.myflicker.name, "MyFlicker");
+    assert.equal(first.programs.myflicker.icon, "mods/chat/icons/providers/myflicker.png");
+    assert.equal(first.programs.myflicker.tint, false);
+    assert.deepEqual(first.programs.myflicker.match, ["myflicker2", "mf", "agentmux"]);
+    assert.ok(Array.isArray(first.programs.myflicker.run) && first.programs.myflicker.run.length === 1);
+
+    // Upgrade legacy SVG icon while preserving custom user fields and custom match aliases.
+    await writeJson(join(fixture.app, "programs-store.json"), {
+      shells: ["xonsh"],
+      programs: {
+        myflicker: {
+          name: "My Custom MyFlicker",
+          icon: "mods/chat/icons/providers/myflicker.svg",
+          tint: true,
+          match: ["custom-mf"],
+          run: ["/custom/mf"],
+        },
+      },
+    });
+    runConfigure("prepare", [fixture.repo, fixture.app, fixture.stage]);
+    runConfigure("commit", [fixture.app, fixture.stage]);
+    const upgraded = await readJson(join(fixture.app, "programs.json"));
+    assert.equal(upgraded.programs.myflicker.name, "My Custom MyFlicker");
+    assert.equal(upgraded.programs.myflicker.icon, "mods/chat/icons/providers/myflicker.png");
+    assert.equal(upgraded.programs.myflicker.tint, false);
+    assert.deepEqual(upgraded.programs.myflicker.match, ["custom-mf", "myflicker2", "mf", "agentmux"]);
+    assert.deepEqual(upgraded.programs.myflicker.run, ["/custom/mf"]);
+
+    // Second run is idempotent.
+    runConfigure("prepare", [fixture.repo, fixture.app, fixture.stage]);
+    runConfigure("commit", [fixture.app, fixture.stage]);
+    assert.deepEqual(await readJson(join(fixture.app, "programs.json")), upgraded);
+  } finally {
+    await dispose(fixture);
+  }
+});

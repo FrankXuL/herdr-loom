@@ -10,15 +10,22 @@ const PAGE_SIZE = 100;
 const LEGACY_FULL_COLOR_PROVIDERS = new Set(["claude", "codex", "agy", "myflicker"]);
 const CHAT_CONFIG_FIELDS = new Set(["host", "node", "hc", "version", "build", "installedAt", "env"]);
 
+const RASTER_ICON_RE = /\.(?:png|webp)$/i;
+const ICON_EXT_RE = /\.(?:svg|png|webp)$/i;
+
 function providerIcon(provider, size, fallbackColor, providers = null) {
   const details = Array.isArray(providers) ? providers.find((item) => item.id === provider) : null;
   if (!details || !Object.hasOwn(details, "icon")) {
-    const path = `mods/chat/icons/providers/${provider}.svg`;
+    const path = provider === "myflicker"
+      ? "mods/chat/icons/providers/myflicker.png"
+      : `mods/chat/icons/providers/${provider}.svg`;
     return (LEGACY_FULL_COLOR_PROVIDERS.has(provider) ? image(path) : svg(path).text_color(fallbackColor)).size(size).flex_none();
   }
   if (!details.icon) return svg("mods/chat/icons/terminal.svg").size(size).flex_none().text_color(fallbackColor);
-  const path = details.icon.startsWith("mods/") ? details.icon : `mods/chat/icons/providers/${details.icon}.svg`;
-  return (details.tint ? svg(path).text_color(fallbackColor) : image(path)).size(size).flex_none();
+  const path = details.icon.startsWith("mods/")
+    ? details.icon
+    : `mods/chat/icons/providers/${ICON_EXT_RE.test(details.icon) ? details.icon : `${details.icon}.svg`}`;
+  return (details.tint && !RASTER_ICON_RE.test(path) ? svg(path).text_color(fallbackColor) : image(path)).size(size).flex_none();
 }
 
 // A Group Chat has no provider glyph: `mods/chat/icons/providers/group.svg` does

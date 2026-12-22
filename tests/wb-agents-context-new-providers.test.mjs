@@ -382,3 +382,52 @@ test("Antigravity Orchestrator display names resolve to a 1M context window", ()
     contextWindow: 1_000_000,
   });
 });
+
+test("MyFlicker 2.0 CLI terminals resolve from agentmux/myflicker2/mf, load config windows, and ignore zero placeholders", async () => {
+  assert.equal(supportedProviderForTerminal({ agent: "agentmux" }), "myflicker");
+  assert.equal(supportedProviderForTerminal({ status: { app: "agentmux" } }), "myflicker");
+  assert.equal(supportedProviderForTerminal({ foreground: { argv: ["mf"], name: "myflicker2" } }), "myflicker");
+
+  const home = await mkdtemp(join(tmpdir(), "agents-context-myflicker2-"));
+  try {
+    const cwd = join(home, "workspace");
+    await mkdir(cwd);
+    const configDir = join(home, ".myflicker");
+    const projectDir = join(configDir, "projects", myflickerProjectSlug(cwd));
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(join(configDir, "config.json"), JSON.stringify({
+      model: "vendor/mf-model",
+      modelContextWindows: { "vendor/mf-model": 1_000_000 },
+    }));
+    const transcript = join(projectDir, "07fd594b.jsonl");
+    await writeFile(transcript, [
+      JSON.stringify({ type: "message", role: "assistant", model: "vendor/mf-model", usage: { input_tokens: 80_000, cache_read_input_tokens: 20_000 } }),
+      JSON.stringify({ type: "message", role: "assistant", model: "vendor/mf-model", usage: { input_tokens: 0, output_tokens: 0 } }),
+      JSON.stringify({ type: "message", role: "synthetic", usage: { input_tokens: 2_500_000, output_tokens: 3_000 } }),
+      "",
+    ].join("\n"));
+    await writeFile(join(projectDir, "07fd594b.lock"), JSON.stringify({
+      version: 2,
+      cwd,
+      sessionId: "07fd594b",
+      processId: 67747,
+    }));
+
+    const terminals = [{ address: "mf-live", state: "live", agent: "agentmux", cwd, foreground: { argv: ["mf"], name: "myflicker2" } }];
+    const runCommand = async (command, args) => {
+      if (command === "hc" && args[0] === "ls") return { code: 0, stdout: JSON.stringify({ terminals }) };
+      if (command === "hc" && args[0] === "get" && args[1] === "mf-live") {
+        return { code: 0, stdout: JSON.stringify({ pid: 67700, cwd, foreground: { pid: 67747, cwd, argv: ["mf"], name: "myflicker2" } }) };
+      }
+      if (command === "lsof") return { code: 1, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected command" };
+    };
+
+    const result = await collectTuiReadings({ home, statePath: join(home, "cache", "mf2.json"), env: {}, runCommand });
+    assert.deepEqual(result.readings, {
+      "mf-live": { pct: 10, used: 100_000, window: 1_000_000 },
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

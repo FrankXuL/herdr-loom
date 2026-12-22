@@ -26,7 +26,7 @@ env/file header auth and dot-path mapping, see `providers/custom.js`.)
       "type": "command",
       "title": "MyFlicker",
       "subtitle": "credits",
-      "icon": "mods/chat/icons/providers/myflicker.svg",
+      "icon": "mods/chat/icons/providers/myflicker.png",
       "liveMatch": "myflicker",
       "command": "${HOME}/.local/bin/my-credits",
       "args": ["--json"],
@@ -52,15 +52,15 @@ env/file header auth and dot-path mapping, see `providers/custom.js`.)
 
 An icon path is rendered in full color (`image()`) when it ends in
 `claude.svg`, `codex.svg`, `kiro.svg`, `antigravity.svg`, `kimi.svg`,
-`amp.svg`, `crush.svg`, `pig.svg`, or `myflicker.svg`, or in
+`amp.svg`, `crush.svg`, `pig.svg`, or `myflicker.png`, or in
 `.png`/`.jpg`/`.jpeg`/`.webp`; any other SVG is tinted with the theme accent
 (`svg().text_color()`). The bundled MyFlicker glyph lives at
-`mods/chat/icons/providers/myflicker.svg`, so a provider with `id: "myflicker"`
+`mods/chat/icons/providers/myflicker.png`, so a provider with `id: "myflicker"`
 (and no `icon`) picks it up, and an explicit `icon` may name that path verbatim.
 Either form is accepted:
 
 ```json
-"icon": "mods/chat/icons/providers/myflicker.svg"
+"icon": "mods/chat/icons/providers/myflicker.png"
 "icon": { "kind": "image", "path": "/absolute/or/app-home-relative.svg" }
 ```
 

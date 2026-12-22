@@ -179,6 +179,12 @@ const MULTICOLOR_SVG_NAMES = [
 ];
 const DEFAULT_PROVIDER_ICON = "mods/usage-meter/providers/relay.svg";
 
+const LEGACY_MYFLICKER_SVG_RE = /(?:^|\/)mods\/chat\/icons\/providers\/myflicker\.svg$/i;
+
+function normalizeLegacyIconPath(p) {
+  return LEGACY_MYFLICKER_SVG_RE.test(p) ? p.replace(/\.svg$/i, ".png") : p;
+}
+
 export function isMultiColorIconPath(p) {
   const path = String(p ?? "").trim();
   if (!path) return false;
@@ -191,7 +197,7 @@ export function defaultIconForProvider(providerId = "") {
   const key = String(providerId ?? "")
     .trim()
     .toLowerCase();
-  if (key === "myflicker") return "mods/chat/icons/providers/myflicker.svg";
+  if (key === "myflicker") return "mods/chat/icons/providers/myflicker.png";
   if (MULTICOLOR_SVG_NAMES.includes(key)) return `icons/${key}.svg`;
   return DEFAULT_PROVIDER_ICON;
 }
@@ -200,17 +206,18 @@ export function resolveIconDescriptor(iconInput, defaultPath = DEFAULT_PROVIDER_
   if (iconInput && typeof iconInput === "object" && typeof iconInput.path === "string") {
     return {
       kind: iconInput.kind === "image" ? "image" : "svg",
-      path: iconInput.path,
+      path: normalizeLegacyIconPath(iconInput.path),
     };
   }
   if (typeof iconInput === "string" && iconInput.trim()) {
-    const p = iconInput.trim();
+    const p = normalizeLegacyIconPath(iconInput.trim());
     return {
       kind: isMultiColorIconPath(p) ? "image" : "svg",
       path: p,
     };
   }
-  return { kind: isMultiColorIconPath(defaultPath) ? "image" : "svg", path: defaultPath };
+  const fallback = normalizeLegacyIconPath(defaultPath);
+  return { kind: isMultiColorIconPath(fallback) ? "image" : "svg", path: fallback };
 }
 
 export function normalizeCard(rawCard, fallbackProviderId = "custom", defaultLiveMatch = null) {

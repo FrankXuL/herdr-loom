@@ -66,7 +66,11 @@ const PROVIDERS_CACHE = "new-chat.providers";
 const PROVIDER_REGISTRY_CACHE = "quartz.providers.registry";
 
 // The glyph a row draws: a terminal or an agent's provider icon, or the Group Chat's own.
-const choiceIcon = (c) => c.iconPath ?? (c.isTerminal || !c.icon ? "mods/chat/icons/terminal.svg" : `mods/chat/icons/providers/${c.icon}.svg`);
+const RASTER_ICON_RE = /\.(?:png|webp)$/i;
+const ICON_EXT_RE = /\.(?:svg|png|webp)$/i;
+const choiceIcon = (c) => c.iconPath ?? (c.isTerminal || !c.icon
+  ? "mods/chat/icons/terminal.svg"
+  : `mods/chat/icons/providers/${ICON_EXT_RE.test(c.icon) ? c.icon : `${c.icon}.svg`}`);
 
 const openChoice = (c) => (c.isGroup ? openGroup() : c.isTerminal ? openTerminal() : openChat(c.id));
 const failTitle = (c) => (c?.isGroup ? "New Group Chat" : c?.isTerminal ? "New terminal" : "New chat");
@@ -503,7 +507,7 @@ export default class NewChat extends View {
     const t = theme();
     const mark = (c) => {
       const path = choiceIcon(c);
-      return (c.tint ? svg(path).text_color(t.foreground) : image(path)).size(18).flex_none();
+      return (c.tint && !RASTER_ICON_RE.test(path) ? svg(path).text_color(t.foreground) : image(path)).size(18).flex_none();
     };
     const badge = (text) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(text);
     const list = this.visible();

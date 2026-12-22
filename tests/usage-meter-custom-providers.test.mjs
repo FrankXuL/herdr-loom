@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
-const MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.svg";
+const MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.png";
 
 // Objects built inside the vm realm carry another prototype; compare plain values.
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -104,6 +105,7 @@ async function loadLiveRouting() {
     },
     herdr: { settings: () => ({ zoom: 1 }) },
     window: { paint_path: () => makeBuilder("paint_path") },
+    path,
     Buffer,
     console,
   };
@@ -171,8 +173,11 @@ test("MyFlicker SVG resolves to a multi-color image descriptor, not a tinted svg
     kind: "image",
     path: MYFLICKER_ICON,
   });
-  // Relative and absolute paths to the same glyph both stay multi-color.
-  assert.equal(resolveIconDescriptor("/opt/loom/mods/chat/icons/providers/myflicker.svg").kind, "image");
+  // Legacy .svg paths normalize to the bundled PNG asset in full color.
+  assert.deepEqual(plain(resolveIconDescriptor("/opt/loom/mods/chat/icons/providers/myflicker.svg")), {
+    kind: "image",
+    path: "/opt/loom/mods/chat/icons/providers/myflicker.png",
+  });
 
   for (const brand of ["antigravity", "claude", "codex", "kimi", "kiro", "amp", "crush", "pig"]) {
     assert.equal(resolveIconDescriptor(`icons/${brand}.svg`).kind, "image", brand);
@@ -203,8 +208,30 @@ test("live routing maps MyFlicker to its own bucket, label, and image glyph", as
 
   assert.equal(live.canonicalAgentFamily("myflicker"), "myflicker");
   assert.equal(live.canonicalAgentFamily("my-flicker"), "myflicker");
+  assert.equal(live.canonicalAgentFamily("myflicker2"), "myflicker");
+  assert.equal(live.canonicalAgentFamily("mf"), "myflicker");
+  assert.equal(live.canonicalAgentFamily("agentmux"), "myflicker");
   assert.equal(live.formatAgentName("myflicker"), "MyFlicker");
   assert.equal(live.agentColor("myflicker"), "#14b8a6");
+
+  const agentmuxIcon = live.renderBrandIcon("agentmux", "", 14, "#ffffff");
+  assert.equal(agentmuxIcon.kind, "image");
+  assert.equal(agentmuxIcon.path, MYFLICKER_ICON);
+
+  const routing = new live.LiveRouting();
+  routing.syncHerdrPanes([{
+    pane: "p-mf",
+    terminal: "t-mf",
+    status: "working",
+    app: "agentmux",
+    cwd: "/work/repo",
+    title: "myflicker",
+    program: { key: "agent", name: "agentmux", agent: true },
+  }], []);
+  const liveAgent = routing.paneAgentsMap.get("t-mf");
+  assert.equal(liveAgent?.family, "myflicker");
+  assert.equal(liveAgent?.displayModel, "MyFlicker");
+  assert.equal(liveAgent?.iconSpec, null);
 
   // Other providers keep their own buckets.
   const claude = live.renderBrandIcon("claude", "", 14, "#ffffff");

@@ -90,12 +90,16 @@ export function providerTint(provider, t) {
   return (token && t?.[token]) || t?.accent || null;
 }
 
+const RASTER_ICON_RE = /\.(?:png|webp)$/i;
+const ICON_EXT_RE = /\.(?:svg|png|webp)$/i;
+const providerIconFile = (asset) => (ICON_EXT_RE.test(asset) ? asset : `${asset}.svg`);
+
 export function providerIcon(provider, size = 14) {
   const record = providerRecords().find((entry) => entry.id === provider);
   const asset = record?.icon;
   if (typeof asset !== "string" || !asset) return icon("terminal", size).flex_none();
-  const path = `mods/${MOD}/icons/providers/${asset}.svg`;
-  return (record.tint === false ? image(path) : svg(path)).size(size).flex_none();
+  const path = `mods/${MOD}/icons/providers/${providerIconFile(asset)}`;
+  return (record.tint === false || RASTER_ICON_RE.test(path) ? image(path) : svg(path)).size(size).flex_none();
 }
 
 // The app's UI zoom: window pt per layout px. Elements take layout px (w(), h(),

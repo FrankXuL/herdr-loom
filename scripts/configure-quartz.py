@@ -14,6 +14,57 @@ LEGACY_QUARTZ_KEYS = {
     "cmd-o": "herdr-nvim.pick",
 }
 
+MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.png"
+LEGACY_MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.svg"
+MYFLICKER_MATCH = ["myflicker2", "mf", "agentmux"]
+
+
+def resolve_myflicker_command():
+    override = os.environ.get("HERDR_CHAT_MYFLICKER")
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    candidate = pathlib.Path.home() / ".myflicker" / "bin" / "myflicker"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return "myflicker"
+
+
+def merge_programs(existing, myflicker_command):
+    if existing is None:
+        data = {}
+    elif isinstance(existing, dict):
+        data = dict(existing)
+    else:
+        raise ValueError("programs.json must be a JSON object")
+    programs = data.get("programs")
+    programs = dict(programs) if isinstance(programs, dict) else {}
+    default_entry = {
+        "name": "MyFlicker",
+        "icon": MYFLICKER_ICON,
+        "tint": False,
+        "tile": "#000000",
+        "color": "#ffffff",
+        "match": list(MYFLICKER_MATCH),
+        "run": [myflicker_command],
+    }
+    current = programs.get("myflicker")
+    if isinstance(current, dict):
+        merged = {**default_entry, **current}
+        if current.get("icon") == LEGACY_MYFLICKER_ICON:
+            merged["icon"] = MYFLICKER_ICON
+            merged["tint"] = False
+        existing_match = current.get("match")
+        match_list = [item for item in existing_match if isinstance(item, str)] if isinstance(existing_match, list) else []
+        for alias in MYFLICKER_MATCH:
+            if alias not in match_list:
+                match_list.append(alias)
+        merged["match"] = match_list
+        programs["myflicker"] = merged
+    else:
+        programs["myflicker"] = default_entry
+    data["programs"] = programs
+    return data
+
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
@@ -55,9 +106,14 @@ def prepare(repo, app, stage):
 
     ensure_runtime(app, {"chat"}, repo_root=repo)
 
+    programs_path = app / "programs.json"
+    existing_programs = read_json(programs_path) if programs_path.exists() else None
+    programs = merge_programs(existing_programs, resolve_myflicker_command())
+
     stage.mkdir(parents=True, exist_ok=True)
     write_stage(stage / "layout.json", layout)
     write_stage(stage / "keys.json", keys)
+    write_stage(stage / "programs.json", programs)
 
 
 def replace_following_symlink(path, staged):
@@ -78,6 +134,7 @@ def replace_following_symlink(path, staged):
 def commit(app, stage):
     replace_following_symlink(app / "layouts" / "quartz.json", stage / "layout.json")
     replace_following_symlink(app / "keys.json", stage / "keys.json")
+    replace_following_symlink(app / "programs.json", stage / "programs.json")
     # Silently clear legacy optional-integration state after both config files succeed;
     # never touch any separately installed mods/herdr-nvim directory.
     stale_state = app / "quartz-integrations.json"

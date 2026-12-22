@@ -274,7 +274,7 @@ export function canonicalAgentFamily(raw) {
   if (k === "commandcode" || k === "command-code") return "commandcode";
   if (k === "dsh" || k === "dsh-tui") return "dsh";
   if (k === "omp" || k === "oh-my-pi") return "omp";
-  if (k === "myflicker" || k === "my-flicker" || k === "myflicker cli") return "myflicker";
+  if (k === "myflicker" || k === "my-flicker" || k === "myflicker cli" || k === "myflicker2" || k === "mf" || k === "agentmux") return "myflicker";
   return k;
 }
 
@@ -352,7 +352,8 @@ export function isAntigravityProgram(item) {
 function extractWorkingAgentDescriptor(item) {
   if (!item || item.status !== "working") return null;
   const prog = item.program && typeof item.program === "object" ? item.program : null;
-  const rawKey = String(prog?.key || item.app || "").trim().toLowerCase();
+  const progKey = String(prog?.key || "").trim().toLowerCase();
+  const rawKey = String((progKey && progKey !== "agent" && progKey !== "program" ? progKey : item.app || progKey) || "").trim().toLowerCase();
   const isAgent =
     Boolean(prog?.agent) ||
     Boolean(item.app) ||
@@ -360,6 +361,7 @@ function extractWorkingAgentDescriptor(item) {
   if (!isAgent) return null;
 
   const family = canonicalAgentFamily(rawKey || prog?.name || "agent") || "agent";
+  const progName = String(prog?.name || "").trim();
   const displayProgram =
     family === "antigravity"
       ? "Antigravity"
@@ -369,7 +371,9 @@ function extractWorkingAgentDescriptor(item) {
           ? "Codex"
           : family === "gemini"
             ? "Gemini"
-            : String(prog?.name || formatAgentName(family)).trim() || "Agent";
+            : family === "myflicker" && (!progName || /^(?:agent|agentmux)$/i.test(progName))
+              ? "MyFlicker"
+              : progName || String(formatAgentName(family)).trim() || "Agent";
   const agentShort =
     family === "antigravity"
       ? "agy CLI"
@@ -570,8 +574,8 @@ function resolveIconSpec(providerOrAgent, modelHint = "", explicitIcon = null) {
   }
   // MyFlicker ships its multi-color glyph inside the bundled Chat mod, not in
   // the app-level `icons/` folder, so keep the explicit `mods/` path.
-  if (p === "myflicker" || p === "my-flicker" || p === "myflicker cli") {
-    return { bucket: "myflicker", kind: "image", path: "mods/chat/icons/providers/myflicker.svg" };
+  if (p === "myflicker" || p === "my-flicker" || p === "myflicker cli" || p === "myflicker2" || p === "mf" || p === "agentmux") {
+    return { bucket: "myflicker", kind: "image", path: "mods/chat/icons/providers/myflicker.png" };
   }
   if (p === "amp") return { bucket: "amp", kind: "image", path: "icons/amp.svg" };
   if (p === "crush") return { bucket: "crush", kind: "image", path: "icons/crush.svg" };

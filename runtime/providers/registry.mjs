@@ -15,7 +15,8 @@ const REGISTRY_FILENAME = "providers.json";
 const BUILTIN_FILENAME = "builtin.json";
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PROVIDER_ID = /^[a-z][a-z0-9_-]*$/;
-const ICON_ID = /^[a-z][a-z0-9_-]*$/;
+const ICON_ID = /^[a-z][a-z0-9_-]*(?:\.(?:svg|png|webp))?$/;
+const ICON_EXT_RE = /\.(?:svg|png|webp)$/i;
 const TRANSPORTS = new Set(["acp", "pi-rpc", "codex", "claude"]);
 const PROVIDER_FIELDS = new Set([
   "id", "label", "icon", "tint", "shortcutLetter", "command", "commandEnv",
@@ -241,15 +242,28 @@ export function resolveProviderCommand(provider, { env = process.env, platform =
   return null;
 }
 
+function resolveProviderIcon(appHome, icon) {
+  if (!icon) return null;
+  const dir = path.join(String(appHome), "mods", "chat", "icons", "providers");
+  const isFile = (name) => {
+    try {
+      return statSync(path.join(dir, name)).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (ICON_EXT_RE.test(icon)) return isFile(icon) ? icon : null;
+  if (isFile(`${icon}.svg`)) return icon;
+  for (const ext of [".png", ".webp"]) {
+    const candidate = `${icon}${ext}`;
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
+}
+
 function providerStatus(provider, { appHome, ...options } = {}) {
   const resolvedCommand = resolveProviderCommand(provider, options);
-  const iconPath = provider.icon && path.join(String(appHome), "mods", "chat", "icons", "providers", `${provider.icon}.svg`);
-  let icon = provider.icon ?? null;
-  try {
-    if (iconPath && !statSync(iconPath).isFile()) icon = null;
-  } catch {
-    icon = null;
-  }
+  const icon = resolveProviderIcon(appHome, provider.icon);
   return { ...provider, icon, installed: Boolean(resolvedCommand), resolvedCommand };
 }
 

@@ -66,7 +66,9 @@ function providerFromCommand(value, registry) {
   const rows = providerRecords(registry);
   const record = rows.find((provider) => [provider?.id, provider?.command, provider?.resolvedCommand]
     .some((command) => executableName(command) === name));
-  return record?.id ?? (name === "pi-coding-agent" && rows.some((provider) => provider.id === "pi") ? "pi" : null);
+  return record?.id
+    ?? (name === "pi-coding-agent" && rows.some((provider) => provider.id === "pi") ? "pi" : null)
+    ?? ((name === "myflicker2" || name === "mf") && rows.some((provider) => provider.id === "myflicker") ? "myflicker" : null);
 }
 
 export function providerForTerminal(terminal, registry = null) {
@@ -77,7 +79,7 @@ export function providerForTerminal(terminal, registry = null) {
   for (const value of [
     typeof terminal?.program === "string" ? terminal.program : null,
     terminal?.program?.command, terminal?.program?.path, terminal?.program?.executable, terminal?.program?.name,
-    terminal?.foreground?.command, terminal?.command, terminal?.foreground?.argv?.[0], terminal?.argv?.[0],
+    terminal?.foreground?.command, terminal?.command, terminal?.foreground?.argv?.[0], terminal?.foreground?.name, terminal?.argv?.[0],
   ]) {
     const provider = providerFromCommand(value, registry);
     if (provider) return provider;

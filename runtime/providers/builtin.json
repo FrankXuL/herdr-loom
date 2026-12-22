@@ -72,13 +72,14 @@
   {
     "id": "myflicker",
     "label": "MyFlicker",
-    "icon": "myflicker",
+    "icon": "myflicker.png",
     "tint": false,
     "shortcutLetter": "m",
     "command": "myflicker",
     "commandEnv": "HERDR_CHAT_MYFLICKER",
     "transport": "acp",
     "acpArgs": ["acp"],
+    "herdrApp": "agentmux",
     "history": {
       "driver": "myflicker-jsonl",
       "rootDir": ".myflicker/projects",

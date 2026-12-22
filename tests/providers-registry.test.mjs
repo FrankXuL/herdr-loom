@@ -66,8 +66,9 @@ test("loads the five builtin providers and user providers from appHome", async (
   assert.equal(providers.find((item) => item.id === "agy").herdrApp, "antigravity");
   assert.equal(providers.find((item) => item.id === "claude").herdrApp, "claude-code");
   assert.deepEqual(providers.find((item) => item.id === "codex").tuiResumeArgs, ["resume", "{id}"]);
-  assert.equal(providers.find((item) => item.id === "myflicker").icon, "myflicker");
+  assert.equal(providers.find((item) => item.id === "myflicker").icon, "myflicker.png");
   assert.equal(providers.find((item) => item.id === "myflicker").tint, false);
+  assert.equal(providers.find((item) => item.id === "myflicker").herdrApp, "agentmux");
   assert.deepEqual(providers.find((item) => item.id === "myflicker").history, {
     driver: "myflicker-jsonl",
     rootDir: ".myflicker/projects",
@@ -122,4 +123,25 @@ test("registry CLI reports installed and resolved command paths as JSON", async 
       env: { ...process.env, PATH: emptyPath, QUARTZ_TEST_PROVIDER_BIN: nodePath },
     }),
   );
+});
+
+test("providerStatuses resolves .png icons directly and upgrades bare ids when only .png exists", async (t) => {
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "quartz-provider-png-"));
+  t.after(() => rm(appHome, { recursive: true, force: true }));
+  const iconDir = path.join(appHome, "mods", "chat", "icons", "providers");
+  const config = path.join(appHome, "data", "quartz", "providers.json");
+  await mkdir(iconDir, { recursive: true });
+  await mkdir(path.dirname(config), { recursive: true });
+  await writeFile(path.join(iconDir, "myflicker.png"), "png-fixture");
+  await writeFile(path.join(iconDir, "bare-png.png"), "png-fixture");
+  await writeFile(config, JSON.stringify({
+    providers: [
+      { id: "bare-png", label: "Bare PNG", icon: "bare-png", command: "bare-png", transport: "acp", acpArgs: ["acp"] },
+    ],
+  }));
+
+  const providers = providerStatuses({ appHome, env: { PATH: "" } });
+  assert.equal(providers.find((item) => item.id === "myflicker").icon, "myflicker.png");
+  assert.equal(providers.find((item) => item.id === "bare-png").icon, "bare-png.png");
+  assert.equal(providers.find((item) => item.id === "claude").icon, null);
 });

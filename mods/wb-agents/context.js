@@ -118,6 +118,9 @@ const BUILTIN_PROVIDER = new Map([
   ["pi", "pi"],
   ["pi-coding-agent", "pi"],
   ["myflicker", "myflicker"],
+  ["myflicker2", "myflicker"],
+  ["mf", "myflicker"],
+  ["agentmux", "myflicker"],
 ]);
 
 function executable(value) {
@@ -188,6 +191,7 @@ function providerFromCommand(terminal, providers) {
     { value: terminal?.foreground?.command, kind: "commandLine" },
     { value: terminal?.command, kind: "commandLine" },
     { value: terminal?.foreground?.argv?.[0], kind: "executable" },
+    { value: terminal?.foreground?.name, kind: "executable" },
     { value: terminal?.argv?.[0], kind: "executable" },
   ];
   for (const { value, kind } of values) {

@@ -20,5 +20,9 @@
   },
   "mod:chat": {
     "cmd-f": "chat.find"
+  },
+  "mod:new-chat": {
+    "cmd-enter": "new-chat.split-right",
+    "cmd-shift-enter": "new-chat.split-down"
   }
 }

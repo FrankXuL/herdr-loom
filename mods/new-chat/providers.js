@@ -6,6 +6,27 @@ function knownAgentFor(provider, knownAgents) {
   return knownAgents.find((agent) => agent?.key === provider.id || (provider.herdrApp && agent?.key === provider.herdrApp));
 }
 
+function cliArgvFor(provider, agent) {
+  const command = typeof provider.command === "string" && provider.command.trim() ? provider.command.trim() : null;
+  const resolved = typeof provider.resolvedCommand === "string" && provider.resolvedCommand.trim() ? provider.resolvedCommand.trim() : null;
+  const knownRun = Array.isArray(agent?.run) && agent.run.length ? agent.run.map(String) : null;
+  let cliArgv = null;
+  if (knownRun) {
+    cliArgv = resolved && command && knownRun[0] === command ? [resolved, ...knownRun.slice(1)] : knownRun;
+  } else if (resolved) {
+    cliArgv = [resolved];
+  } else if (command) {
+    cliArgv = [command];
+  }
+  let remoteCliArgv = null;
+  if (knownRun && !knownRun[0].startsWith("/")) {
+    remoteCliArgv = knownRun;
+  } else if (command) {
+    remoteCliArgv = [command];
+  }
+  return { command, resolvedCommand: resolved, cliArgv, remoteCliArgv };
+}
+
 /** Registry records, plus Herdr's known-agent report, as rows the launcher can show. */
 export function providerChoices(records, knownAgents = []) {
   if (!Array.isArray(records)) return [];
@@ -14,6 +35,7 @@ export function providerChoices(records, knownAgents = []) {
     const id = provider.id.trim();
     const icon = typeof provider.icon === "string" && provider.icon ? provider.icon : null;
     const agent = knownAgentFor({ ...provider, id }, known);
+    const { command, resolvedCommand, cliArgv, remoteCliArgv } = cliArgvFor(provider, agent);
     return {
       id,
       label: typeof provider.label === "string" && provider.label.trim() ? provider.label.trim() : fallbackName(id),
@@ -22,8 +44,12 @@ export function providerChoices(records, knownAgents = []) {
       letter: typeof provider.shortcutLetter === "string" && /^[a-z]$/i.test(provider.shortcutLetter.trim())
         ? provider.shortcutLetter.trim().toLowerCase()
         : "",
-      installed: provider.installed === true || Boolean(provider.resolvedCommand) || agent?.installed === true,
+      installed: provider.installed === true || Boolean(resolvedCommand) || agent?.installed === true,
       isTerminal: false,
+      command,
+      resolvedCommand,
+      cliArgv,
+      remoteCliArgv,
     };
   });
 }

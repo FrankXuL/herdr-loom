@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { captureSplitOrigin, splitNewChat, splitNewGroup } from "../mods/new-chat/split-chat.js";
+import { captureSplitOrigin, splitNewChat, splitNewGroup, splitNewTerminal } from "../mods/new-chat/split-chat.js";
 
 function chatNode(id, chat, cwd, children = []) {
   return { id, content: { mod: "chat", props: { chat, cwd } }, children };
@@ -188,4 +188,78 @@ test("a Group Chat splits beside the source pane as a peer Chat with no provider
     ["pane.focus", { pane: "new-pane" }],
     ["remember", "group"],
   ], "a Group Chat pane carries no provider: it has no Primary Agent");
+});
+
+test("splitNewChat and splitNewGroup support direction down", async () => {
+  for (const kind of ["chat", "group"]) {
+    const panes = [{ pane: "source", tab: "tab-1", mod: "terminal", cwd: "/work" }];
+    const sourceNode = { id: "source", content: { mod: "terminal" } };
+    const calls = [];
+    let doc = layoutDoc(sourceNode);
+    const api = {
+      panes: () => panes,
+      spaces: () => [{ id: "space-1", machine: null, folder: "/work", tabs: [{ id: "tab-1" }] }],
+      readLayoutDoc: async () => doc,
+      hexId: () => "down-1",
+      newGroupId: () => "g-down0001",
+      run: (name, args) => {
+        calls.push([name, args]);
+        if (name === "pane.split") {
+          panes.push({ pane: "new-pane", tab: "tab-1", mod: "chat" });
+          doc = layoutDoc(sourceNode, [chatNode("new-pane", args.props.chat, args.props.cwd)]);
+        }
+      },
+      sleep: async () => {},
+      rememberLast: async (id) => calls.push(["remember", id]),
+    };
+    if (kind === "chat") {
+      await splitNewChat("codex", { pane: "source", tab: "tab-1", space: "space-1", cwd: "/work" }, api, { direction: "down" });
+    } else {
+      await splitNewGroup({ pane: "source", tab: "tab-1", space: "space-1", cwd: "/work" }, api, { direction: "down" });
+    }
+    assert.equal(calls[0][0], "pane.split");
+    assert.equal(calls[0][1].direction, "down");
+  }
+});
+
+test("splitNewTerminal splits terminal/CLI on terminal panes (including remote) and uses terminal.open on chat panes", async () => {
+  // Terminal pane on a remote space: pane.split works and preserves argv.
+  const remoteCalls = [];
+  await splitNewTerminal({ pane: "source", tab: "tab-1", space: "space-r", cwd: "/srv/app" }, {
+    panes: () => [{ pane: "source", tab: "tab-1", mod: "terminal", cwd: "/srv/app" }],
+    spaces: () => [{ id: "space-r", machine: "build-box", folder: "/srv/app", tabs: [{ id: "tab-1" }] }],
+    run: (...args) => remoteCalls.push(args),
+    rememberLast: async (id) => remoteCalls.push(["remember", id]),
+  }, { direction: "down", argv: ["codex", "--no-daemon"], rememberId: "codex" });
+  assert.deepEqual(remoteCalls, [
+    ["pane.split", { direction: "down", pane: "source", argv: ["codex", "--no-daemon"] }],
+    ["remember", "codex"],
+  ]);
+
+  // Chat mod pane locally: terminal.open preserves exact chat cwd.
+  const chatCalls = [];
+  await splitNewTerminal({ pane: "chat-p", tab: "tab-1", space: "space-1", cwd: "/fallback" }, {
+    panes: () => [{ pane: "chat-p", tab: "tab-1", mod: "chat" }],
+    spaces: () => [{ id: "space-1", machine: null, folder: "/space", tabs: [{ id: "tab-1" }] }],
+    readLayoutDoc: async () => layoutDoc(chatNode("chat-p", "c-1", "/chat/exact")),
+    run: (...args) => chatCalls.push(args),
+    rememberLast: async (id) => chatCalls.push(["remember", id]),
+  }, { direction: "right", argv: ["/bin/myflicker"], rememberId: "myflicker" });
+  assert.deepEqual(chatCalls, [
+    ["terminal.open", { place: "right", folder: "/chat/exact", argv: ["/bin/myflicker"] }],
+    ["remember", "myflicker"],
+  ]);
+
+  // Plain terminal split omits argv.
+  const shellCalls = [];
+  await splitNewTerminal({ pane: "source", tab: "tab-1", space: "space-1", cwd: "/work" }, {
+    panes: () => [{ pane: "source", tab: "tab-1", mod: "terminal", cwd: "/work" }],
+    spaces: () => [{ id: "space-1", machine: null, folder: "/work", tabs: [{ id: "tab-1" }] }],
+    run: (...args) => shellCalls.push(args),
+    rememberLast: async (id) => shellCalls.push(["remember", id]),
+  }, { direction: "down" });
+  assert.deepEqual(shellCalls, [
+    ["pane.split", { direction: "down", pane: "source" }],
+    ["remember", "terminal"],
+  ]);
 });

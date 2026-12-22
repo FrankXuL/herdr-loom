@@ -86,10 +86,13 @@ async function chatPaneCwd(origin, api) {
   }
 }
 
-/** The source pane and folder both split actions share, from the captured origin. */
-async function splitTarget(origin, api) {
+const normalizeDirection = (direction) => (direction === "down" ? "down" : "right");
+
+/** The source pane and folder split actions share, from the captured origin. */
+async function splitTarget(origin, api, { allowRemote = false, direction = "right" } = {}) {
+  const dir = normalizeDirection(direction);
   if (!origin?.pane || !origin.tab) {
-    throw new Error("Focus a pane in a tab before choosing Split right.");
+    throw new Error(`Focus a pane in a tab before choosing Split ${dir}.`);
   }
 
   let source = api.panes().find((p) => p.pane === origin.pane && p.tab === origin.tab);
@@ -99,9 +102,9 @@ async function splitTarget(origin, api) {
 
   const space = api.spaces().find((s) => s.id === origin.space);
   const remote = space?.machine ?? origin.machine ?? null;
-  if (remote) throw new Error(`This space is on ${remote}: chats run on this computer only.`);
+  if (!allowRemote && remote) throw new Error(`This space is on ${remote}: chats run on this computer only.`);
 
-  const chatCwd = source.mod === "chat" ? await chatPaneCwd(origin, api) : null;
+  const chatCwd = !remote && source.mod === "chat" ? await chatPaneCwd(origin, api) : null;
   source = api.panes().find((p) => p.pane === origin.pane && p.tab === origin.tab);
   if (!source) {
     throw new Error("The source pane closed while its folder was being read. Reopen ⌘I and try again.");
@@ -109,16 +112,17 @@ async function splitTarget(origin, api) {
 
   // A mod pane has no cwd in panes(); read Chat's own props by this exact pane
   // id, otherwise use the captured terminal cwd, live pane cwd, then space folder.
-  return { source, cwd: chatCwd || origin.cwd || source.cwd || space?.folder || null };
+  return { source, space, remote, chatCwd, cwd: chatCwd || origin.cwd || source.cwd || space?.folder || null };
 }
 
-// One Chat mod pane to the right of the captured source pane, its props made from the folder that
+// One Chat mod pane split right or down from the captured source pane, its props made from the folder that
 // pane (or its space) is in. Focused once it appears, in the source's own tab.
-async function splitPane(origin, api, propsFor) {
-  const { source, cwd } = await splitTarget(origin, api);
+async function splitPane(origin, api, propsFor, { direction = "right" } = {}) {
+  const dir = normalizeDirection(direction);
+  const { source, cwd } = await splitTarget(origin, api, { direction: dir });
   const props = propsFor(cwd);
   api.run("pane.split", {
-    direction: "right",
+    direction: dir,
     pane: source.pane,
     mod: "chat",
     props,
@@ -138,9 +142,11 @@ async function splitPane(origin, api, propsFor) {
   return { chat: props.chat, pane: created.pane };
 }
 
-/** Create a distinct Chat mod pane to the right of the captured source pane. */
-export async function splitNewChat(provider, origin, api) {
-  const made = await splitPane(origin, api, (cwd) => ({ chat: `c-${api.hexId(8)}`, provider, ...(cwd ? { cwd } : {}) }));
+/** Create a distinct Chat mod pane right or down from the captured source pane. */
+export async function splitNewChat(provider, origin, api, options = {}) {
+  const made = await splitPane(origin, api, (cwd) => ({ chat: `c-${api.hexId(8)}`, provider, ...(cwd ? { cwd } : {}) }), {
+    direction: options?.direction,
+  });
   await api.rememberLast(provider);
   return made;
 }
@@ -150,8 +156,24 @@ export async function splitNewChat(provider, origin, api) {
  * provider (it has no Primary Agent). The id is the Group Chat store's (`g-<8hex>`,
  * mods/chat/groups.js newGroupId), so the pane and `<stateDir>/groups/<id>.json` name the same group.
  */
-export async function splitNewGroup(origin, api) {
-  const made = await splitPane(origin, api, (cwd) => ({ chat: api.newGroupId(), mode: "group", ...(cwd ? { cwd } : {}) }));
+export async function splitNewGroup(origin, api, options = {}) {
+  const made = await splitPane(origin, api, (cwd) => ({ chat: api.newGroupId(), mode: "group", ...(cwd ? { cwd } : {}) }), {
+    direction: options?.direction,
+  });
   await api.rememberLast("group");
   return made;
+}
+
+/** Split a terminal or provider CLI right or down from the captured source pane. */
+export async function splitNewTerminal(origin, api, { direction = "right", argv = null, rememberId = "terminal" } = {}) {
+  const dir = normalizeDirection(direction);
+  const { source, remote, chatCwd } = await splitTarget(origin, api, { allowRemote: true, direction: dir });
+  const cmd = Array.isArray(argv) && argv.length ? argv.map(String) : null;
+  if (!remote && source.mod === "chat" && chatCwd) {
+    api.run("terminal.open", { place: dir, folder: chatCwd, ...(cmd ? { argv: cmd } : {}) });
+  } else {
+    api.run("pane.split", { direction: dir, pane: source.pane, ...(cmd ? { argv: cmd } : {}) });
+  }
+  await api.rememberLast(rememberId);
+  return { pane: source.pane, direction: dir, ...(cmd ? { argv: cmd } : {}) };
 }

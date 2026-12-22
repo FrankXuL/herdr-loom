@@ -156,6 +156,10 @@ test("Quartz layout binds Omni Search without changing other shortcuts", async (
   assert.deepEqual(Object.fromEntries(Object.entries(keys).filter(([key]) => key.startsWith("mod:"))), {
     "mod:ide-editor": { "cmd-f": "ide-editor.find" },
     "mod:chat": { "cmd-f": "chat.find" },
+    "mod:new-chat": {
+      "cmd-enter": "new-chat.split-right",
+      "cmd-shift-enter": "new-chat.split-down",
+    },
   });
 });
 

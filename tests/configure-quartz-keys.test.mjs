@@ -77,6 +77,10 @@ test("a fresh install adds Quartz find routes and leaves terminal and global bin
     assert.equal(first["layout:quartz"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
     assert.deepEqual(first["mod:chat"], { "cmd-f": "chat.find" });
+    assert.deepEqual(first["mod:new-chat"], {
+      "cmd-enter": "new-chat.split-right",
+      "cmd-shift-enter": "new-chat.split-down",
+    });
     assert.deepEqual(first.global, initialKeys.global);
     assert.deepEqual(first.terminal, initialKeys.terminal);
 
@@ -100,6 +104,7 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
     },
     "mod:ide-editor": { "cmd-f": "terminal.search", "cmd-s": "user.editor.save" },
     "mod:chat": { "cmd-f": "terminal.search", "cmd-k": "user.chat.action" },
+    "mod:new-chat": { "cmd-enter": "user.custom.right" },
     "mod:other": { "cmd-f": "user.mod.find" },
   };
   const fixture = await scratchConfig(initialKeys);
@@ -117,6 +122,10 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
     assert.deepEqual(first["mod:chat"], {
       "cmd-f": "terminal.search",
       "cmd-k": "user.chat.action",
+    });
+    assert.deepEqual(first["mod:new-chat"], {
+      "cmd-enter": "user.custom.right",
+      "cmd-shift-enter": "new-chat.split-down",
     });
     assert.deepEqual(first.global, initialKeys.global);
     assert.deepEqual(first.terminal, initialKeys.terminal);
@@ -170,6 +179,10 @@ test("the repository baseline owns mod find bindings and all of its mod chords a
   const baseline = await readJson(join(projectRoot, "keys.json"));
   assert.deepEqual(baseline["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
   assert.deepEqual(baseline["mod:chat"], { "cmd-f": "chat.find" });
+  assert.deepEqual(baseline["mod:new-chat"], {
+    "cmd-enter": "new-chat.split-right",
+    "cmd-shift-enter": "new-chat.split-down",
+  });
 
   const initialKeys = {
     global: { "cmd-q": "app.quit" },

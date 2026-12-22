@@ -31,7 +31,7 @@ import * as fs from "fs/promises";
 import { randomBytes, randomUUID } from "crypto";
 import os from "os";
 import { UpdateQuestion, checkHosts, checkRelease, checkRunning } from "./update.js";
-import { captureSplitOrigin, splitNewChat, splitNewGroup } from "./split-chat.js";
+import { captureSplitOrigin, splitNewChat, splitNewGroup, splitNewTerminal } from "./split-chat.js";
 import { providerChoices, readProviderRegistry } from "./providers.js";
 import { GROUP_TITLE } from "./group-rules.js";
 
@@ -75,18 +75,33 @@ const choiceIcon = (c) => c.iconPath ?? (c.isTerminal || !c.icon
 const openChoice = (c) => (c.isGroup ? openGroup() : c.isTerminal ? openTerminal() : openChat(c.id));
 const failTitle = (c) => (c?.isGroup ? "New Group Chat" : c?.isTerminal ? "New terminal" : "New chat");
 
-async function rememberLast(id) {
+const MAC = os.platform() === "darwin";
+const normalizeMode = (value) => (value === "cli" ? "cli" : "chat");
+
+async function rememberLast(id, mode = "chat") {
   await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
-  await fs.writeFile(PREFS(), JSON.stringify({ last: id }));
+  await fs.writeFile(PREFS(), JSON.stringify({ last: id, mode: normalizeMode(mode) }));
 }
 
 /** A shell in a new tab (the default shell, as Herdr's own new tab), in the focused terminal's folder (else the space's). */
-async function openTerminal() {
+async function openTerminal(mode = "chat") {
   const f = focused();
   const space = spaces().find((s) => s.id === f?.space);
   const folder = f?.cwd || space?.folder || null;
   run("tab.new", { ...(space ? { space: space.id } : {}), ...(folder ? { folder } : {}) });
-  await rememberLast("terminal");
+  await rememberLast("terminal", mode);
+}
+
+/** A provider CLI in a new tab, in the focused terminal's folder (else the space's). */
+async function openCli(choice) {
+  const f = focused();
+  const space = spaces().find((s) => s.id === f?.space);
+  const folder = f?.cwd || space?.folder || null;
+  const argv = space?.machine
+    ? (choice.remoteCliArgv ?? (choice.command ? [choice.command] : [choice.id]))
+    : (choice.cliArgv ?? (choice.resolvedCommand ? [choice.resolvedCommand] : [choice.command || choice.id]));
+  run("tab.new", { ...(space ? { space: space.id } : {}), ...(folder ? { folder } : {}), argv });
+  await rememberLast(choice.id, "cli");
 }
 
 /** A chat with `provider` in a new tab, in the focused terminal's folder (else the space's). */
@@ -100,7 +115,7 @@ async function openChat(provider) {
   const cwd = f?.cwd || space?.folder || null;
   const chat = `c-${hexId(8)}`;
   run("tab.new", { name: provider, mod: "chat", props: { chat, provider, ...(cwd ? { cwd } : {}) } });
-  await rememberLast(provider);
+  await rememberLast(provider, "chat");
 }
 
 /**
@@ -117,7 +132,7 @@ async function openGroup() {
   const cwd = f?.cwd || space?.folder || null;
   const chat = newGroupId();
   run("tab.new", { name: GROUP.label, mod: "chat", props: { chat, mode: "group", ...(cwd ? { cwd } : {}) } });
-  await rememberLast(GROUP.id);
+  await rememberLast(GROUP.id, "chat");
 }
 
 // Each toast this mod posts, also as a JSON line in <appHome>/data/herdr-chat/debug/new-chat-toasts.jsonl while
@@ -186,9 +201,11 @@ async function chatConfig() {
 async function launcherChoices() {
   let cfg = {};
   try { cfg = JSON.parse((await readTextFile(`${appHome()}/mods/chat/config.json`)) ?? "{}"); } catch {}
+  const f = focused();
+  const space = spaces().find((s) => s.id === f?.space);
   const [records, known] = await Promise.all([
     readProviderRegistry({ exec, appHome: appHome(), node: cfg.node || "node" }),
-    knownAgents().catch(() => []),
+    knownAgents(space?.machine ? { on: space.machine } : undefined).catch(() => []),
   ]);
   setShared(PROVIDER_REGISTRY_CACHE, records);
   return [...providerChoices(records, known), GROUP, TERMINAL];
@@ -402,6 +419,7 @@ export default class NewChat extends View {
       return;
     }
     this.splitOrigin = captureSplitOrigin({ focused, panes, spaces }); // before the overlay takes focus
+    this.mode = "chat";
     this.picked = null; // the row the person moved to with ↑↓ (an id), else null
     this.last = null; // the last choice (launcher.json)
     this.done = false;
@@ -410,7 +428,9 @@ export default class NewChat extends View {
     this.handle = cx.focus_handle();
     cx.spawn(async (cx) => {
       try {
-        this.last = JSON.parse((await readTextFile(PREFS())) ?? "{}").last ?? null;
+        const prefs = JSON.parse((await readTextFile(PREFS())) ?? "{}");
+        this.last = prefs.last ?? null;
+        this.mode = normalizeMode(prefs.mode);
       } catch {}
       this.handle.focus();
       cx.notify();
@@ -429,14 +449,31 @@ export default class NewChat extends View {
         if (c === "focus") this.handle.focus();
         else if (c.startsWith("pick:")) this.open(this.visible().findIndex((x) => x.id === c.slice(5)), cx);
         else if (c === "enter") this.open(this.selected(this.visible()), cx);
+        else if (c === "split-right") this.split(this.selected(this.visible()), "right", cx);
+        else if (c === "split-down") this.split(this.selected(this.visible()), "down", cx);
+        else if (c === "mode:chat") this.setMode("chat", cx);
+        else if (c === "mode:cli") this.setMode("cli", cx);
+        else if (c === "mode:toggle") this.toggleMode(cx);
         cx.notify();
       }
     });
   }
 
-  // Keep the Registry's order, with Terminal always last.
+  setMode(mode, cx) {
+    const next = normalizeMode(mode);
+    if (this.mode === next) return;
+    this.mode = next;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  toggleMode(cx) {
+    this.setMode(this.mode === "cli" ? "chat" : "cli", cx);
+  }
+
+  // Keep the Registry's order, with Terminal always last; CLI mode hides Group Chat.
   visible() {
-    return this.choices.filter((c) => c.isTerminal || c.installed !== false);
+    return this.choices.filter((c) => (c.isTerminal || c.installed !== false) && (this.mode !== "cli" || !c.isGroup));
   }
 
   // The highlighted row of `list`: the one moved to, else the last choice, else the first. By id, so it
@@ -454,32 +491,63 @@ export default class NewChat extends View {
     if (this.done || i < 0 || i >= list.length) return;
     this.done = true;
     const choice = list[i];
+    const mode = this.mode;
     const overlay = props()?.overlay;
     cx.spawn(async () => {
       try {
-        await openChoice(choice);
+        if (mode === "cli") {
+          if (choice.isTerminal) await openTerminal("cli");
+          else await openCli(choice);
+        } else {
+          await openChoice(choice);
+        }
       } catch (e) {
-        toast({ title: failTitle(choice), body: String(e?.message ?? e), level: "error" });
+        const title = mode === "cli" && !choice.isTerminal ? "New CLI" : failTitle(choice);
+        toast({ title, body: String(e?.message ?? e), level: "error" });
       } finally {
         if (overlay) closeOverlay(overlay);
       }
     });
   }
 
-  // quartz-chat-split-launcher: a sibling action keeps the ordinary row click/Enter as a new tab.
-  split(i, cx) {
+  // quartz-chat-split-launcher: split right or down keeps ordinary row click/Enter as a new tab.
+  split(i, direction = "right", cx) {
+    if (typeof direction !== "string") {
+      cx = direction;
+      direction = "right";
+    }
+    const dir = direction === "down" ? "down" : "right";
     const list = this.visible();
-    if (this.done || i < 0 || i >= list.length || list[i].isTerminal) return;
+    if (this.done || i < 0 || i >= list.length) return;
     this.done = true;
     const choice = list[i];
+    const mode = this.mode;
     const overlay = props()?.overlay;
     cx.spawn(async (cx) => {
-      const api = { panes, spaces, run, hexId, newGroupId, sleep: (ms) => cx.sleep(ms), rememberLast, win: WIN, exec, appHome, readTextFile, fs };
+      const api = {
+        panes, spaces, run, hexId, newGroupId, sleep: (ms) => cx.sleep(ms),
+        rememberLast: (id) => rememberLast(id, mode),
+        win: WIN, exec, appHome, readTextFile, fs,
+      };
       try {
-        if (choice.isGroup) await splitNewGroup(this.splitOrigin, api);
-        else await splitNewChat(choice.id, this.splitOrigin, api);
+        if (choice.isTerminal) {
+          await splitNewTerminal(this.splitOrigin, api, { direction: dir, rememberId: "terminal" });
+        } else if (mode === "cli") {
+          const isRemote = Boolean(this.splitOrigin?.machine || spaces().find((s) => s.id === this.splitOrigin?.space)?.machine);
+          const argv = isRemote ? choice.remoteCliArgv : choice.cliArgv;
+          await splitNewTerminal(this.splitOrigin, api, {
+            direction: dir,
+            argv: argv ?? [choice.command || choice.id],
+            rememberId: choice.id,
+          });
+        } else if (choice.isGroup) {
+          await splitNewGroup(this.splitOrigin, api, { direction: dir });
+        } else {
+          await splitNewChat(choice.id, this.splitOrigin, api, { direction: dir });
+        }
       } catch (e) {
-        toast({ title: choice.isGroup ? "Split Group Chat right" : "Split chat right", body: String(e?.message ?? e), level: "error" });
+        const what = choice.isGroup ? "Group Chat" : choice.isTerminal ? "terminal" : mode === "cli" ? "CLI" : "chat";
+        toast({ title: `Split ${what} ${dir}`, body: String(e?.message ?? e), level: "error" });
       }
       if (overlay) closeOverlay(overlay);
     });
@@ -495,7 +563,10 @@ export default class NewChat extends View {
       if (list[idx]) this.open(idx, cx);
     }
     else if (k === "up") this.picked = list[(this.selected(list) + list.length - 1) % list.length].id;
-    else if (k === "down" || k === "tab") this.picked = list[(this.selected(list) + 1) % list.length].id;
+    else if (k === "down") this.picked = list[(this.selected(list) + 1) % list.length].id;
+    else if (k === "tab") this.toggleMode(cx);
+    else if (k === "cmd-enter" || k === "ctrl-enter") this.split(this.selected(list), "right", cx);
+    else if (k === "cmd-shift-enter" || k === "ctrl-shift-enter") this.split(this.selected(list), "down", cx);
     else if (k === "enter") this.open(this.selected(list), cx);
     else if (k === "escape") { const o = props()?.overlay; if (o) closeOverlay(o); }
     cx.notify();
@@ -510,24 +581,41 @@ export default class NewChat extends View {
       return (c.tint && !RASTER_ICON_RE.test(path) ? svg(path).text_color(t.foreground) : image(path)).size(18).flex_none();
     };
     const badge = (text) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(text);
+    const modeTab = (mode, label) => {
+      const active = this.mode === mode;
+      return h_flex().id(`mode-${mode}`).h(20).px(8).rounded(5).items_center().justify_center().text_size(11).cursor_pointer()
+        .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+        .when(!active, (e) => e.text_color(t.dim).hover((s) => s.text_color(t.foreground)))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.setMode(mode, cx); })
+        .child(label);
+    };
+    const splitButton = (c, i, dir) => {
+      const right = dir === "right";
+      const shortcut = right ? (MAC ? "⌘↵" : "Ctrl+↵") : (MAC ? "⇧⌘↵" : "Ctrl+⇧↵");
+      return h_flex().id(`split-${dir}-${c.id}`).h(28).w(28).flex_none().items_center().justify_center().rounded(7).cursor_pointer()
+        .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(`Split ${dir} (${shortcut})`).on_click((_e, cx) => { cx.stop_propagation(); this.split(i, dir, cx); })
+        .child(svg(`mods/pane/split-${dir}.svg`).size(13));
+    };
     const list = this.visible();
     const sel = this.selected(list);
-    const nums = list.map((_c, i) => String(i + 1)).join("/");
-    const letters = list.filter((c) => c.letter).map((c) => c.letter.toUpperCase()).join(" ");
+    const splitHint = MAC ? "⌘↵ Right · ⇧⌘↵ Down" : "Ctrl+↵ Right · Ctrl+⇧↵ Down";
     return v_flex().id("launcher").w_full().min_h(0).p(8).gap(2).bg(t.popover).text_color(t.foreground)
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      .child(div().px(8).pt(4).pb(6).text_size(11.5).text_color(t.dim).child("New chat"))
-      .children(list.map((c, i) => h_flex().id(`choice-row-${c.id}`).h(36).gap(4).items_center()
+      .child(h_flex().px(8).pt(4).pb(6).gap(8).items_center().justify_between()
+        .child(div().text_size(11.5).text_color(t.dim).child(this.mode === "cli" ? "New CLI" : "New chat"))
+        .child(h_flex().id("mode-toggle").p(2).gap(2).rounded(7).bg(t.raised).border_1().border_color(t.border)
+          .child(modeTab("chat", "Chat"))
+          .child(modeTab("cli", "CLI"))))
+      .children(list.map((c, i) => h_flex().id(`choice-row-${c.id}`).h(36).gap(2).items_center()
         .child(h_flex().id(`choice-${c.id}`).flex_1().min_w(0).h(36).px(8).gap(10).items_center().rounded(8).cursor_pointer()
           .when(i === sel, (e) => e.bg(t.selected))
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.open(i, cx))
           .child(mark(c))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(c.label))
+          .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(c.label))
           .child(h_flex().gap(4).items_center().child(badge(String(i + 1))).when(Boolean(c.letter), (row) => row.child(badge(c.letter.toUpperCase())))))
-        .when(!c.isTerminal, (row) => row.child(h_flex().id(`split-${c.id}`).h(28).px(7).flex_none().items_center().justify_center().rounded(7).cursor_pointer()
-          .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Split right").on_click((_e, cx) => this.split(i, cx))
-          .child("Split right")))))
-      .child(div().px(8).pt(6).text_size(10.5).text_color(t.dim).child(`${nums}, ${letters} or ↑↓ Enter · Esc`));
+        .child(splitButton(c, i, "right"))
+        .child(splitButton(c, i, "down"))))
+      .child(div().px(8).pt(6).whitespace_normal().text_size(10.5).text_color(t.dim).child(`Tab Chat/CLI · ↵ Tab · ${splitHint} · Esc`));
   }
 }

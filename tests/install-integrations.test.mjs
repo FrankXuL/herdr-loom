@@ -183,7 +183,7 @@ async function assertInstalledState(fixture, customQuartzKeys = initialKeys["lay
   assert.deepEqual(keys["layout:quartz"], expectedQuartz);
   assert.deepEqual(keys.global, initialKeys.global);
   assert.deepEqual(keys["layout:other"], initialKeys["layout:other"]);
-  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor"]);
+  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat"]);
   await assertConfigLinks(fixture);
 }
 

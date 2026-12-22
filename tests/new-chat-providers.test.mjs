@@ -26,15 +26,20 @@ function loadNewChatModule(dependencies) {
     "View", "div", "image", "svg", "v_flex", "h_flex", "appHome", "closeOverlay", "exec", "focused", "hc",
     "knownAgents", "nextCommand", "notify", "openOverlay", "panes", "props", "readTextFile", "run", "setShared",
     "shared", "spaces", "terminals", "theme", "fs", "randomBytes", "randomUUID", "os", "UpdateQuestion",
-    "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "splitNewGroup", "providerChoices",
+    "checkHosts", "checkRelease", "checkRunning", "captureSplitOrigin", "splitNewChat", "splitNewGroup", "splitNewTerminal", "providerChoices",
     "readProviderRegistry", "GROUP_TITLE",
   ];
   const values = {
-    View: class {}, div() {}, image() {}, svg() {}, v_flex() {}, h_flex() {},
+    View: class {},
+    div: dependencies.div ?? (() => {}),
+    image: dependencies.image ?? (() => {}),
+    svg: dependencies.svg ?? (() => {}),
+    v_flex: dependencies.v_flex ?? (() => {}),
+    h_flex: dependencies.h_flex ?? (() => {}),
     appHome: () => "/app", closeOverlay() {}, exec: dependencies.exec,
     focused: dependencies.focused ?? (() => null),
     hc: async () => ({ code: 0, stdout: "{}", stderr: "" }),
-    knownAgents: dependencies.knownAgents ?? (async () => [{ key: "pi", installed: true }, { key: "claude-code", installed: false }, { key: "codex", installed: false }]),
+    knownAgents: dependencies.knownAgents ?? (async () => [{ key: "pi", installed: true }, { key: "claude-code", installed: false }, { key: "codex", installed: false, run: ["codex", "--no-daemon"] }]),
     nextCommand: dependencies.nextCommand ?? (async () => { throw new Error("end command loop"); }), notify() {}, openOverlay() {}, panes: () => [], props: dependencies.props ?? (() => ({})),
     readTextFile: dependencies.readTextFile, run: dependencies.run ?? (() => {}), setShared() {}, shared: () => null,
     spaces: dependencies.spaces ?? (() => []), terminals: () => [], theme: () => ({}),
@@ -42,6 +47,7 @@ function loadNewChatModule(dependencies) {
     checkRunning: async () => false, captureSplitOrigin: () => null,
     splitNewChat: dependencies.splitNewChat ?? (async () => ({})),
     splitNewGroup: dependencies.splitNewGroup ?? (async () => ({})),
+    splitNewTerminal: dependencies.splitNewTerminal ?? (async () => ({})),
     providerChoices: dependencies.providerChoices, readProviderRegistry: dependencies.readProviderRegistry,
     GROUP_TITLE,
   };
@@ -59,12 +65,14 @@ function loadProviderHelpers() {
   return new Function(`${source}\nreturn { providerChoices, readProviderRegistry };`)();
 }
 
-async function mountLauncher({ registryRecords = records, runCalls = [], splitCalls = [], groupSplits = [], focused = () => null, spaces = () => [], writes = [], last = null } = {}) {
+async function mountLauncher({ registryRecords = records, runCalls = [], splitCalls = [], groupSplits = [], terminalSplits = [], focused = () => null, spaces = () => [], writes = [], last = null, mode = null, knownAgents = undefined, builders = {} } = {}) {
   const calls = [];
   const tasks = [];
   const readTextFile = async (path) => path.endsWith("/mods/chat/config.json")
     ? JSON.stringify({ host: "/unused/host", node: "/runtime/node" })
-    : path.endsWith("/data/herdr-chat/launcher.json") && last ? JSON.stringify({ last }) : null;
+    : path.endsWith("/data/herdr-chat/launcher.json") && (last || mode)
+      ? JSON.stringify({ ...(last ? { last } : {}), ...(mode ? { mode } : {}) })
+      : null;
   const exec = async (command, args) => {
     calls.push({ command, args });
     if (args.some((arg) => arg.endsWith("/data/quartz/providers/registry.mjs"))) {
@@ -76,11 +84,14 @@ async function mountLauncher({ registryRecords = records, runCalls = [], splitCa
     exec,
     readTextFile,
     run: (...args) => runCalls.push(args),
-    splitNewChat: async (provider) => { splitCalls.push(provider); },
-    splitNewGroup: async (origin) => { groupSplits.push(origin); },
+    splitNewChat: async (provider, _origin, _api, options) => { splitCalls.push({ provider, direction: options?.direction ?? "right" }); },
+    splitNewGroup: async (origin, _api, options) => { groupSplits.push({ origin, direction: options?.direction ?? "right" }); },
+    splitNewTerminal: async (origin, _api, options) => { terminalSplits.push({ origin, ...options }); },
+    knownAgents,
     focused,
     spaces,
     fs: { mkdir: async () => {}, writeFile: async (path, text) => writes.push([path, text]) },
+    ...builders,
     ...loadProviderHelpers(),
   });
   const view = new NewChat();
@@ -92,7 +103,7 @@ async function mountLauncher({ registryRecords = records, runCalls = [], splitCa
   };
   view.init({}, cx);
   await Promise.allSettled(tasks.map((task) => task(cx)));
-  return { view, cx, tasks, calls, runCalls, splitCalls, groupSplits, writes };
+  return { view, cx, tasks, calls, runCalls, splitCalls, groupSplits, terminalSplits, writes };
 }
 
 test("launcher loads Registry providers, keeps known or executable agents, and applies display fallbacks", async () => {
@@ -130,7 +141,7 @@ test("Registry provider ids open the matching Chat and split actions", async () 
     const callsBefore = splitCalls.length;
     splitLauncher.view.split(splitIndex, splitLauncher.cx);
     await splitLauncher.tasks[splitBefore](splitLauncher.cx);
-    assert.equal(splitCalls[callsBefore], provider, `${provider} reaches the right-split action`);
+    assert.deepEqual(splitCalls[callsBefore], { provider, direction: "right" }, `${provider} reaches the right-split action`);
   }
 });
 
@@ -281,7 +292,7 @@ test("Group Chat opens a peer Chat tab in the focused folder and remembers the c
   assert.match(tab?.[1]?.props?.chat ?? "", /^g-[0-9a-f]{8}$/, "a new group id, minted like the Group Chat store's");
   assert.equal(tab?.[1]?.props?.mode, "group", "and it says it is not a Primary Chat");
   assert.equal(tab?.[1]?.props?.cwd, "/work/repo");
-  assert.deepEqual(JSON.parse(writes[beforeWrites]?.[1] ?? "{}"), { last: "group" }, "the launcher remembers the choice");
+  assert.deepEqual(JSON.parse(writes[beforeWrites]?.[1] ?? "{}"), { last: "group", mode: "chat" }, "the launcher remembers the choice and mode");
 });
 
 test("Group Chat Split right splits a peer Chat pane instead of a new tab", async () => {
@@ -337,4 +348,142 @@ test("the launcher comes back on the last choice, a Group Chat included", async 
 
   const other = await mountLauncher({ last: "codex" });
   assert.equal(other.view.visible()[other.view.selected(other.view.visible())].id, "codex");
+});
+
+test("CLI mode hides Group Chat, falls back selection from group, preserves resolved argv, and remembers mode", async () => {
+  const cliRecords = [
+    { id: "codex", label: "Codex", icon: "codex", shortcutLetter: "x", command: "codex", installed: true, resolvedCommand: "/opt/codex" },
+    { id: "myflicker", label: "MyFlicker", icon: "myflicker.png", tint: false, shortcutLetter: "m", command: "myflicker", installed: true, resolvedCommand: "/home/u/.myflicker/bin/myflicker" },
+  ];
+  const runCalls = [], writes = [];
+  const { view, cx, tasks } = await mountLauncher({
+    registryRecords: cliRecords,
+    runCalls,
+    writes,
+    last: "group",
+    mode: "cli",
+    focused: () => ({ cwd: "/work/repo", space: "space-1", pane: "pane-1" }),
+    spaces: () => [{ id: "space-1", folder: "/work/repo", machine: null }],
+    knownAgents: async () => [{ key: "codex", installed: true, run: ["codex", "--no-daemon"] }],
+  });
+
+  assert.equal(view.mode, "cli");
+  assert.deepEqual(view.visible().map((c) => c.id), ["codex", "myflicker", "terminal"]);
+  assert.equal(view.visible()[view.selected(view.visible())].id, "codex", "falls back to first choice when last was group");
+
+  const beforeCodex = tasks.length;
+  view.open(0, cx);
+  await tasks[beforeCodex](cx);
+  const codexTab = runCalls.find(([command]) => command === "tab.new");
+  assert.deepEqual(codexTab?.[1]?.argv, ["/opt/codex", "--no-daemon"]);
+  assert.deepEqual(JSON.parse(writes[0]?.[1] ?? "{}"), { last: "codex", mode: "cli" });
+
+  // Tab toggles back to Chat mode (Group Chat visible again) and back to CLI.
+  view.done = false;
+  view.key({ keystroke: "tab" }, cx);
+  assert.equal(view.mode, "chat");
+  assert.equal(view.visible().some((c) => c.id === "group"), true);
+  view.key({ keystroke: "tab" }, cx);
+  assert.equal(view.mode, "cli");
+  assert.equal(view.visible().some((c) => c.id === "group"), false);
+});
+
+test("keyboard split chords and terminal splits work right and down in both Chat and CLI modes", async () => {
+  const cliRecords = [
+    { id: "codex", label: "Codex", icon: "codex", shortcutLetter: "x", command: "codex", installed: true, resolvedCommand: "/opt/codex" },
+    { id: "myflicker", label: "MyFlicker", icon: "myflicker.png", tint: false, shortcutLetter: "m", command: "myflicker", installed: true, resolvedCommand: "/home/u/.myflicker/bin/myflicker" },
+  ];
+
+  // cmd-enter splits right, cmd-shift-enter splits down (Chat mode).
+  const rightChat = await mountLauncher({ registryRecords: cliRecords, last: "codex" });
+  const beforeRight = rightChat.tasks.length;
+  rightChat.view.key({ keystroke: "cmd-enter" }, rightChat.cx);
+  await rightChat.tasks[beforeRight](rightChat.cx);
+  assert.deepEqual(rightChat.splitCalls, [{ provider: "codex", direction: "right" }]);
+
+  const downChat = await mountLauncher({ registryRecords: cliRecords, last: "myflicker" });
+  const beforeDown = downChat.tasks.length;
+  downChat.view.key({ keystroke: "cmd-shift-enter" }, downChat.cx);
+  await downChat.tasks[beforeDown](downChat.cx);
+  assert.deepEqual(downChat.splitCalls, [{ provider: "myflicker", direction: "down" }]);
+
+  // Terminal row splits right/down in both Chat and CLI modes.
+  for (const mode of ["chat", "cli"]) {
+    const termLauncher = await mountLauncher({ registryRecords: cliRecords, mode, last: "terminal" });
+    const idx = termLauncher.view.visible().findIndex((c) => c.id === "terminal");
+    const before = termLauncher.tasks.length;
+    termLauncher.view.split(idx, "down", termLauncher.cx);
+    await termLauncher.tasks[before](termLauncher.cx);
+    assert.equal(termLauncher.terminalSplits.length, 1);
+    assert.equal(termLauncher.terminalSplits[0].direction, "down");
+    assert.equal(termLauncher.terminalSplits[0].rememberId, "terminal");
+    assert.equal(termLauncher.terminalSplits[0].argv, undefined);
+  }
+
+  // CLI mode ctrl-shift-enter splits CLI down with argv.
+  const cliDown = await mountLauncher({
+    registryRecords: cliRecords,
+    mode: "cli",
+    last: "codex",
+    knownAgents: async () => [{ key: "codex", installed: true, run: ["codex", "--no-daemon"] }],
+  });
+  const beforeCliDown = cliDown.tasks.length;
+  cliDown.view.key({ keystroke: "ctrl-shift-enter" }, cliDown.cx);
+  await cliDown.tasks[beforeCliDown](cliDown.cx);
+  assert.equal(cliDown.terminalSplits.length, 1);
+  assert.equal(cliDown.terminalSplits[0].direction, "down");
+  assert.deepEqual(cliDown.terminalSplits[0].argv, ["/opt/codex", "--no-daemon"]);
+
+  // Overlay nextCommand("split-right") / nextCommand("split-down") dispatch to the selected row.
+  for (const [cmd, expectedDir] of [["split-right", "right"], ["split-down", "down"]]) {
+    const splitCalls = [];
+    const tasks = [];
+    const queue = [cmd];
+    const NewChat = loadNewChat({
+      ...loadProviderHelpers(),
+      exec: async (_command, args) => args[0].endsWith("registry.mjs")
+        ? { code: 0, stdout: JSON.stringify(cliRecords), stderr: "" }
+        : { code: 0, stdout: "", stderr: "" },
+      readTextFile: async (p) => p.endsWith("launcher.json") ? JSON.stringify({ last: "myflicker" }) : null,
+      splitNewChat: async (provider, _origin, _api, options) => { splitCalls.push({ provider, direction: options?.direction }); },
+      fs: { mkdir: async () => {}, writeFile: async () => {} },
+      nextCommand: async () => {
+        const next = queue.shift();
+        if (next) return next;
+        throw new Error("end command loop");
+      },
+    });
+    const view = new NewChat();
+    const cx = { spawn: (task) => tasks.push(task), timer: { after() {}, every() {} }, focus_handle: () => ({ focus() {} }), notify() {} };
+    view.init({}, cx);
+    await Promise.allSettled([tasks[0](cx), tasks[1](cx)]);
+    await Promise.allSettled([tasks[2](cx)]);
+    await Promise.allSettled(tasks.slice(3).map((task) => task(cx)));
+    assert.deepEqual(splitCalls, [{ provider: "myflicker", direction: expectedDir }]);
+  }
+});
+
+test("render includes Chat/CLI toggle and right/down split buttons on every row including Terminal", async () => {
+  const ids = [];
+  const makeEl = () => {
+    const el = new Proxy({}, {
+      get(_target, prop) {
+        if (prop === "id") return (id) => { ids.push(id); return el; };
+        if (prop === "when") return (cond, fn) => { if (cond) fn(el); return el; };
+        if (prop === "hover") return () => el;
+        return () => el;
+      },
+    });
+    return el;
+  };
+  const { view } = await mountLauncher({
+    builders: { div: makeEl, image: makeEl, svg: makeEl, v_flex: makeEl, h_flex: makeEl },
+  });
+  view.render();
+  assert.equal(ids.includes("mode-chat"), true);
+  assert.equal(ids.includes("mode-cli"), true);
+  for (const choice of view.visible()) {
+    assert.equal(ids.includes(`split-right-${choice.id}`), true, `${choice.id} has split-right button`);
+    assert.equal(ids.includes(`split-down-${choice.id}`), true, `${choice.id} has split-down button`);
+  }
 });

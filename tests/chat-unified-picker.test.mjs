@@ -39,6 +39,7 @@ class FakeElement {
   items_center() { return this; }
   justify_center() { return this; }
   justify_end() { return this; }
+  text_right() { return this; }
   truncate() { return this; }
   overflow_hidden() { return this; }
   overflow_y_scroll() { this.scrollable = true; return this; }
@@ -79,6 +80,13 @@ function findById(node, id) {
   return null;
 }
 
+function collectIds(node, prefix, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (typeof node.idValue === "string" && node.idValue.startsWith(prefix)) out.push(node.idValue);
+  for (const child of node.nodes ?? []) collectIds(child, prefix, out);
+  return out;
+}
+
 function textIn(node) {
   if (typeof node === "string") return node;
   return node?.nodes?.map(textIn).join("") ?? "";
@@ -87,18 +95,17 @@ function textIn(node) {
 function loadPicker() {
   const helpers = block(menusSource, "function windowOf(", "export function slashItems(").replaceAll("export function", "function");
   const card = block(menusSource, "function card(", "// menu: {kind");
-  const pickerHeader = block(menusSource, "function renderRailGlyph(", null);
+  const pickerClass = block(menusSource, "export class Picker {", null).replace("export class", "class");
   const el = (kind) => () => new FakeElement(kind);
   return new Function(
-    "div", "v_flex", "h_flex", "InputState", "Input", "alpha", "icon", "providerIcon", "rank", "PLATFORM", "ROWS", "ROW_H", "ROW_H_WORKBENCH", "uiScale",
-    `${helpers}\n${card}\n${pickerHeader.replace("export class", "class")}\nreturn Picker;`,
+    "div", "v_flex", "h_flex", "InputState", "Input", "alpha", "icon", "rank", "PLATFORM", "ROWS", "ROW_H", "ROW_H_COMPACT", "uiScale",
+    `${helpers}\n${card}\n${pickerClass}\nreturn Picker;`,
   )(
     el("div"), el("v_flex"), el("h_flex"),
     { new: () => ({ value: () => "", on() {}, focus() {}, replace() {}, set_value() {} }) },
     { new: () => new FakeElement("input") },
     (color, opacity) => ({ color, opacity }),
     (name) => Object.assign(new FakeElement("icon"), { iconName: name }),
-    (provider) => Object.assign(new FakeElement("provider"), { provider }),
     (text, query) => text.toLowerCase().includes(query.toLowerCase()) ? 1 : 0,
     { pasteChords: [] },
     8,
@@ -114,95 +121,102 @@ const theme = {
   accent: "accent", solid: "solid", solid_foreground: "solid_fg", blocked: "amber", ansi1: "red",
 };
 
-test("Picker workbench renders left rail, group headers, favorite stars, right list pane, pinned Apply, and inline error", () => {
+test("two-level Picker renders compact root with no rail, bounded sub-panes, back navigation, favorites, and inline error", () => {
   const Picker = loadPicker();
   const events = [];
-  let activeTab = "__all__";
-  const items = [
-    { value: "agy/orch-neon", label: "Orchestrator (Neon)", groupId: "orchestrator", groupTitle: "Orchestrator", meta: "Neon → Helium", favorite: true },
-    { value: "agy/claude-opus", label: "Claude Opus 4", groupId: "claude", groupTitle: "Claude", favorite: false },
-  ];
+  let sub = null;
+  let dirty = true;
+  let favoritesOnly = false;
+  const cx = { stop_propagation() {}, notify() {} };
+
   const picker = new Picker(
     "model",
     "Model & settings",
-    [],
-    (it, _cx, meta) => events.push(["choose", it.value, meta.via]),
+    [
+      { id: "models", label: "Model", value: "Orchestrator (Neon)" },
+      { id: "planner", label: "Planner", value: "Gemini Carbon High", dirty: true },
+      { id: "executor", label: "Executor", value: "Gemini Helium High" },
+    ],
+    (it, _cx, meta) => events.push(["choose", it.id ?? it.value, meta.via]),
     {
-      workbench: true,
-      stayOpenOnClick: true,
-      isCurrent: (it) => it.value === "agy/claude-opus",
-      rail: () => ({
-        activeId: activeTab,
-        tabs: [
-          { id: "__favorites__", label: "Favorites", glyph: "favorites", isFavorite: true },
-          { id: "__all__", label: "Antigravity", glyph: "agent", agentProvider: "agy", isAll: true, dividerBefore: true },
-          { id: "claude", label: "Claude", glyph: "claude", dividerBefore: true },
-        ],
-        onSelect: (id) => { activeTab = id; events.push(["rail", id]); },
-      }),
+      twoLevel: true,
+      getSubPane: () => sub,
+      onBack: () => {
+        if (!sub) return false;
+        events.push(["back", sub.id]);
+        sub = null;
+        return true;
+      },
       onToggleFavorite: (it) => events.push(["fav", it.value]),
-      getError: () => "Switch rejected by agent",
-      getFooterAction: () => ({
+      getError: () => "Reload failed",
+      getFooterAction: () => !sub && dirty ? {
         hint: "Pending · 1 reload on Apply",
-        secondaryAction: { id: "orch-reset", label: "Reset", onClick: () => events.push(["reset"]) },
+        secondaryAction: { id: "orch-reset", label: "Reset", onClick: () => { dirty = false; events.push(["reset"]); } },
         action: { id: "orch-apply", label: "Apply", primary: true, disabled: false, onClick: () => events.push(["apply"]) },
-      }),
-      sections: () => [
-        {
-          id: "planner",
-          label: "Planner",
-          layout: "list",
-          options: [
-            { value: "neon", label: "Gemini Neon High", selected: true, onSelect: () => events.push(["planner", "neon"]) },
-            { value: "carbon", label: "Gemini Carbon High", selected: false, onSelect: () => events.push(["planner", "carbon"]) },
-          ],
-        },
-        {
-          id: "executor",
-          label: "Executor",
-          layout: "list",
-          options: [{ value: "helium", label: "Gemini Helium High", selected: true }],
-        },
-      ],
+      } : null,
     },
   );
-  picker.setItems(items, { grouped: true });
 
-  const wide = picker.view(theme, () => {}, { width: 640 });
-  assert.equal(findById(wide, "picker-card").width, 580, "wide workbench caps cleanly at 580px");
-  assert.ok(findById(wide, "picker-rail"), "renders left icon rail");
-  assert.ok(findById(wide, "picker-models").wheelHandler, "scroll wheel stays scoped to the middle model column");
-  assert.equal(findById(wide, "picker-card").wheelHandler, undefined, "outer card does not hijack right panel scrolling");
-  assert.ok(findById(wide, "pick-group-orchestrator"), "renders group headers on All tab");
-  assert.ok(findById(wide, "pick-group-claude"));
-  assert.ok(findById(wide, "picker-sections"), "renders right settings column");
-  assert.ok(findById(wide, "picker-footer-action"), "renders pinned Reset/Apply footer");
-  assert.match(textIn(findById(wide, "picker-error")), /Switch rejected/);
+  const rootTree = picker.view(theme, () => {}, { width: 640 });
+  assert.equal(findById(rootTree, "picker-card").width, 272, "root pane stays compact at 272px");
+  assert.equal(findById(rootTree, "picker-rail"), null, "no left icon rail");
+  assert.ok(findById(rootTree, "picker-root-models"));
+  assert.ok(findById(rootTree, "picker-root-planner"));
+  assert.ok(findById(rootTree, "picker-root-executor"));
+  assert.ok(findById(rootTree, "picker-footer-action"));
+  assert.match(textIn(findById(rootTree, "picker-error")), /Reload failed/);
+  assert.equal(picker.back(cx), false, "Esc on root returns false so caller closes picker");
 
-  const narrow = picker.view(theme, () => {}, { width: 420 });
-  assert.equal(findById(narrow, "picker-card").width, 360, "narrow viewport stacks inside compact width");
+  findById(rootTree, "orch-reset").clickHandler(null, cx);
+  findById(rootTree, "orch-apply").clickHandler(null, cx);
 
-  const cx = { stop_propagation() {}, notify() {} };
-  findById(wide, "pick-fav-0").clickHandler(null, cx);
-  findById(wide, "pick-1").clickHandler(null, cx);
-  picker.choose(null, cx);
-  findById(wide, "planner-opt-1").clickHandler(null, cx);
-  findById(wide, "orch-reset").clickHandler(null, cx);
-  findById(wide, "orch-apply").clickHandler(null, cx);
-  picker.tab(cx);
+  // Drill into models sub-pane with 30 models — row count MUST stay bounded at <= 9.
+  sub = {
+    id: "models",
+    title: "Model",
+    width: 340,
+    maxRows: 9,
+    canGoBack: true,
+    searchable: true,
+    allowFavorite: true,
+    favoriteToggle: { active: favoritesOnly, count: 1, onToggle: () => { favoritesOnly = !favoritesOnly; events.push(["favToggle", favoritesOnly]); } },
+  };
+  const manyModels = Array.from({ length: 30 }, (_, idx) => ({
+    value: `m-${idx}`,
+    label: `Model ${idx}`,
+    groupId: idx < 2 ? "orchestrator" : "gemini",
+    groupTitle: idx < 2 ? "Orchestrator" : "Gemini",
+    favorite: idx === 0,
+  }));
+  picker.setItems(manyModels, { grouped: true });
+
+  const modelsTree = picker.view(theme, () => {}, { width: 640 });
+  assert.equal(findById(modelsTree, "picker-card").width, 340);
+  assert.ok(findById(modelsTree, "picker-back"));
+  assert.ok(findById(modelsTree, "picker-card").wheelHandler, "single-column sub-pane handles wheel scrolling");
+  assert.equal(collectIds(modelsTree, "pick-fav-").length, 9, "model list strictly bounded to 9 visible rows");
+  assert.ok(findById(modelsTree, "pick-group-orchestrator"));
+  findById(modelsTree, "pick-fav-0").clickHandler(null, cx);
+  findById(modelsTree, "picker-fav-toggle").clickHandler(null, cx);
+  assert.equal(picker.back(cx), true, "Esc on models sub-pane returns to root");
+
+  // Drill into executor sub-pane with 15 Antigravity options — bounded at <= 8 rows.
+  sub = { id: "executor", title: "Executor", width: 290, maxRows: 8, canGoBack: true, searchable: true };
+  picker.setItems(Array.from({ length: 15 }, (_, idx) => ({ value: `exec-${idx}`, label: `Executor ${idx}` })));
+  const execTree = picker.view(theme, () => {}, { width: 640 });
+  assert.equal(findById(execTree, "picker-card").width, 290);
+  assert.equal(collectIds(execTree, "pick-").length, 8, "executor list strictly bounded to 8 visible rows");
 
   assert.deepEqual(events, [
-    ["fav", "agy/orch-neon"],
-    ["choose", "agy/claude-opus", "click"],
-    ["choose", "agy/claude-opus", "enter"],
-    ["planner", "carbon"],
     ["reset"],
     ["apply"],
-    ["rail", "claude"],
+    ["fav", "m-0"],
+    ["favToggle", true],
+    ["back", "models"],
   ]);
 });
 
-test("legacy non-workbench Picker still supports inline sections and click vs Enter", () => {
+test("legacy non-compact Picker still supports inline sections and click vs Enter", () => {
   const Picker = loadPicker();
   const events = [];
   const items = Array.from({ length: 12 }, (_, idx) => ({ value: `m${idx}`, label: `Model ${idx}`, current: idx === 0 }));

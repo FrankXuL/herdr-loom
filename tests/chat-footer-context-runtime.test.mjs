@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import {
-  ALL_TAB,
-  buildModelRail,
   favoriteSetFor,
+  filterModels,
   groupModelRows,
-  modelsForRailTab,
   normalizeFavorites,
+  providerScopesOf,
   resolveRetainedThinking,
+  shouldShowSearch,
   toggleFavorite,
 } from "../mods/chat/model-picker.js";
 
@@ -101,11 +101,11 @@ function mainHarness() {
   }
   return new Function(
     "View", "Picker", "message", "PROVIDER_NAMES", "DEFAULT_PROVIDER",
-    "ALL_TAB", "buildModelRail", "favoriteSetFor", "groupModelRows", "modelsForRailTab", "normalizeFavorites", "resolveRetainedThinking", "toggleFavorite", "savePrefs",
+    "favoriteSetFor", "filterModels", "groupModelRows", "normalizeFavorites", "providerScopesOf", "resolveRetainedThinking", "shouldShowSearch", "toggleFavorite", "savePrefs",
     `${chatClass}\nreturn HerdrChat;`,
   )(
     class View {}, PickerHarness, (e) => String(e?.message ?? e), { myflicker: "MyFlicker" }, "myflicker",
-    ALL_TAB, buildModelRail, favoriteSetFor, groupModelRows, modelsForRailTab, normalizeFavorites, resolveRetainedThinking, toggleFavorite, () => {},
+    favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite, () => {},
   );
 }
 
@@ -711,7 +711,7 @@ test("/orchestrator pair client command sends one atomic pair switch and awaits 
   );
 });
 
-test("unified openModelPicker opens synchronously with workbench rail, favorites, retained thinking, and inline errors", async () => {
+test("two-level openModelPicker navigates root/sub-panes, supports favorites, keeps inline errors, and applies Orchestrator pair once", async () => {
   const mf = chatFixture({
     caps: { thinkingLevels: ["low", "high"], contextWindow, providerRuntime },
   });
@@ -719,7 +719,7 @@ test("unified openModelPicker opens synchronously with workbench rail, favorites
   mf.chat.providerName = () => "MyFlicker";
   mf.chat.thinkingLevels = () => ["low", "high"];
   mf.chat.prefs = { hiddenStatuses: [], widgetsOpen: {}, favoriteModels: [] };
-  mf.chat.store.state.model = { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public" };
+  mf.chat.store.state.model = { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public", name: "wanqing/deepseek-v4-1-flash-public" };
   mf.chat.store.state.thinking = "high";
   mf.chat.req = async (op, args) => {
     mf.calls.push([op, args]);
@@ -741,42 +741,46 @@ test("unified openModelPicker opens synchronously with workbench rail, favorites
     }
   };
   mf.chat.openModelPicker(mf.cx);
-  assert.equal(mf.opened.length, 1, "opens synchronously before models RPC returns");
-  assert.equal(mf.opened[0].kind, "model");
-  assert.equal(mf.opened[0].options.workbench, true);
-  assert.equal(mf.opened[0].options.stayOpenOnClick, true);
-  assert.deepEqual(mf.opened[0].options.sections().map((s) => s.id), ["thinking", "contextWindow", "providerRuntime"]);
+  const mfPicker = mf.opened[0];
+  assert.equal(mfPicker.kind, "model");
+  assert.equal(mfPicker.options.twoLevel, true);
+  assert.equal(mfPicker.options.getSubPane(), null, "opens on root pane");
+  assert.deepEqual(mfPicker.items.map((item) => item.id), ["models", "thinking", "contextWindow", "providerRuntime"]);
   await flush();
-  assert.ok(mf.opened[0].options.rail().tabs.some((tab) => tab.id === "deepseek"), "multi-family MF catalog enables family rail");
-  const deepseekItem = mf.opened[0].items.find((item) => item.m.id === "wanqing/deepseek-v4-1-flash-public");
+
+  // Drill into models sub-pane.
+  mfPicker.onChoose(mfPicker.items.find((item) => item.id === "models"), mf.cx, { via: "click" });
+  assert.equal(mfPicker.options.getSubPane()?.id, "models");
+  const deepseekItem = mfPicker.items.find((item) => item.m.id === "wanqing/deepseek-v4-1-flash-public");
   assert.equal(deepseekItem.label, "wanqing/deepseek-v4-1-flash-public", "preserves full model prefix");
 
   // Favorite star toggles without selecting or closing.
-  mf.opened[0].options.onToggleFavorite(deepseekItem, mf.cx);
-  assert.equal(mf.chat.picker, mf.opened[0]);
+  mfPicker.options.onToggleFavorite(deepseekItem, mf.cx);
+  assert.equal(mf.chat.picker, mfPicker);
   assert.equal(mf.calls.filter(([op]) => op === "set_model").length, 0);
   assert.equal(mf.chat.favoriteModels().length, 1);
 
-  // Rejection surfaces inline error without closing the configurator.
-  const qwenItem = mf.opened[0].items.find((item) => item.m.id === "qwen-3.8-max");
-  mf.opened[0].onChoose(qwenItem, mf.cx, { via: "enter" });
+  // Rejection surfaces inline error without closing.
+  const qwenItem = mfPicker.items.find((item) => item.m.id === "qwen-3.8-max");
+  mfPicker.onChoose(qwenItem, mf.cx, { via: "enter" });
   await flush();
-  assert.equal(mf.chat.picker, mf.opened[0], "failed set_model keeps configurator open");
-  assert.match(mf.opened[0].options.getError(), /Model quota exceeded/);
+  assert.equal(mf.chat.picker, mfPicker);
+  assert.match(mfPicker.options.getError(), /Model quota exceeded/);
 
-  // Click keeps configurator open.
-  const claudeItem = mf.opened[0].items.find((item) => item.m.id === "claude-opus-5.5");
-  mf.opened[0].onChoose(claudeItem, mf.cx, { via: "click" });
+  // Click selects model and returns to root.
+  const claudeItem = mfPicker.items.find((item) => item.m.id === "claude-opus-5.5");
+  mfPicker.onChoose(claudeItem, mf.cx, { via: "click" });
   await flush();
-  assert.equal(mf.chat.picker, mf.opened[0], "row click keeps workbench configurator open");
+  assert.equal(mfPicker.options.getSubPane(), null, "click returns to root");
   assert.deepEqual(mf.calls.at(-1), ["set_model", { provider: "myflicker", modelId: "claude-opus-5.5" }]);
 
-  // Enter closes configurator.
-  mf.opened[0].onChoose(deepseekItem, mf.cx, { via: "enter" });
+  // Enter on models sub-pane selects and closes.
+  mfPicker.onChoose(mfPicker.items.find((item) => item.id === "models"), mf.cx, { via: "click" });
+  mfPicker.onChoose(mfPicker.items.find((item) => item.m.id === "wanqing/deepseek-v4-1-flash-public"), mf.cx, { via: "enter" });
   await flush();
-  assert.equal(mf.chat.picker, null, "Enter closes workbench configurator on success");
+  assert.equal(mf.chat.picker, null, "Enter closes two-level picker on success");
 
-  // Orchestrator renders vertical list sections and pinned Apply sends 1 atomic pair command.
+  // Antigravity Orchestrator: drill Planner & Executor, stage draft on root, Apply once.
   const agy = chatFixture({ caps: orchestratorCaps() });
   agy.chat.providerId = () => "antigravity";
   agy.chat.providerName = () => "Antigravity";
@@ -786,17 +790,28 @@ test("unified openModelPicker opens synchronously with workbench rail, favorites
     if (op === "models") return { models: [{ provider: "antigravity", id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", enabled: true }] };
   };
   agy.chat.openModelPicker(agy.cx);
+  const agyPicker = agy.opened[0];
   await flush();
-  let sections = agy.opened[0].options.sections();
-  assert.deepEqual(sections.map((s) => s.id), ["orchestrator-planner", "orchestrator-executor", "contextWindow", "providerRuntime"]);
-  assert.equal(sections[0].layout, "list");
-  assert.equal(sections[1].layout, "list");
-  assert.equal(agy.opened[0].options.getFooterAction().action.disabled, true);
-  sections[0].options.find((o) => o.value === "gemini-carbon-high").onSelect(agy.cx);
-  sections = agy.opened[0].options.sections();
-  sections[1].options.find((o) => o.value === "gemini-hydrogen-high").onSelect(agy.cx);
+  assert.deepEqual(agyPicker.items.map((item) => item.id), ["models", "planner", "executor", "contextWindow", "providerRuntime"]);
+  assert.equal(agyPicker.options.getFooterAction(), null, "no Apply bar before staging changes");
+
+  // Esc back from sub-pane returns to root, Esc on root returns false.
+  agyPicker.onChoose(agyPicker.items.find((item) => item.id === "planner"), agy.cx, { via: "click" });
+  assert.equal(agyPicker.options.getSubPane()?.id, "planner");
+  assert.equal(agyPicker.options.onBack(agy.cx), true);
+  assert.equal(agyPicker.options.getSubPane(), null);
+  assert.equal(agyPicker.options.onBack(agy.cx), false);
+
+  // Stage Planner & Executor.
+  agyPicker.onChoose(agyPicker.items.find((item) => item.id === "planner"), agy.cx, { via: "click" });
+  agyPicker.onChoose(agyPicker.items.find((item) => item.value === "gemini-carbon-high"), agy.cx, { via: "click" });
+  assert.equal(agyPicker.options.getSubPane(), null, "staging planner returns to root");
+  agyPicker.onChoose(agyPicker.items.find((item) => item.id === "executor"), agy.cx, { via: "click" });
+  agyPicker.onChoose(agyPicker.items.find((item) => item.value === "gemini-hydrogen-high"), agy.cx, { via: "click" });
+  assert.equal(agyPicker.options.getSubPane(), null, "staging executor returns to root");
   assert.equal(agy.calls.filter(([op]) => op === "send").length, 0, "staging sends nothing before Apply");
-  const footerAction = agy.opened[0].options.getFooterAction();
+
+  const footerAction = agyPicker.options.getFooterAction();
   assert.equal(footerAction.action.disabled, false);
   assert.ok(footerAction.secondaryAction, "Reset appears while draft differs");
   footerAction.action.onClick(agy.cx);
@@ -805,6 +820,6 @@ test("unified openModelPicker opens synchronously with workbench rail, favorites
     agy.calls.filter(([op]) => op === "send"),
     [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]],
   );
-  assert.equal(agy.opened[0].options.getFooterAction().action.disabled, true, "draft clears after successful apply");
+  assert.equal(agyPicker.options.getFooterAction(), null, "Apply bar clears after successful apply");
 });
 

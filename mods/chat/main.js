@@ -55,7 +55,7 @@ import { openFile as openInExternalEditor } from "./files.js";
 import { openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
-import { ALL_TAB, buildModelRail, favoriteSetFor, groupModelRows, modelsForRailTab, normalizeFavorites, resolveRetainedThinking, toggleFavorite } from "./model-picker.js";
+import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
@@ -2352,22 +2352,33 @@ export default class HerdrChat extends View {
   }
 
   openModelPicker(cx) {
+    let pane = "root";
     let allModels = [];
-    let activeTab = ALL_TAB;
-    let railMode = "family";
-    let railTabs = [];
+    let modelsLoading = true;
+    let favoritesOnly = false;
+    let activeProvider = null;
     let orchestratorDraft = null;
     let pendingModel = null;
     let pickerError = null;
     const hint = typeof keyHint === "function" ? keyHint("model") : null;
     const tabLabel = (p) => (typeof modelTab === "function" ? modelTab(p) : p);
-    const isCurrent = (it) => {
+    const labelOf = (options, value, fallback = "") => (Array.isArray(options)
+      ? options.find((opt) => String(opt.value) === String(value))?.label
+      : null) ?? value ?? fallback;
+    const currentModelOf = () => {
       const cur = this.store.state.model;
       if (pendingModel && cur && cur.provider === pendingModel.provider && cur.id === pendingModel.id) {
         pendingModel = null;
       }
-      const target = pendingModel ?? cur;
-      return Boolean(target && target.provider === it.m.provider && target.id === it.m.id);
+      return pendingModel ?? cur;
+    };
+    const isCurrent = (it) => {
+      if (pane === "root") return false;
+      if (pane === "models") {
+        const target = currentModelOf();
+        return Boolean(target && target.provider === it.m.provider && target.id === it.m.id);
+      }
+      return Boolean(it.current);
     };
     const orchestratorDraftInfo = () => {
       const orchestratorCap = this.caps()?.orchestrator ?? null;
@@ -2376,272 +2387,380 @@ export default class HerdrChat extends View {
       const liveExecutor = orchestratorCap.executor;
       const selPlanner = orchestratorDraft?.planner ?? livePlanner;
       const selExecutor = orchestratorDraft?.executor ?? liveExecutor;
-      const dirty = Boolean(orchestratorDraft)
-        && (String(selPlanner) !== String(livePlanner) || String(selExecutor) !== String(liveExecutor));
+      const plannerDirty = String(selPlanner) !== String(livePlanner);
+      const executorDirty = String(selExecutor) !== String(liveExecutor);
+      const dirty = Boolean(orchestratorDraft) && (plannerDirty || executorDirty);
       const busy = Boolean(this.store.working?.() || this.switchingControl || this.cloningSession);
       const orchestratorSwitching = this.switchingControl?.kind === "orchestrator";
-      return { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor, dirty, busy, orchestratorSwitching };
+      return { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor, plannerDirty, executorDirty, dirty, busy, orchestratorSwitching };
     };
-    const buildSections = () => {
+    const rootEntries = () => {
       const s = this.store.state;
       const caps = this.caps();
-      const busy = Boolean(this.store.working?.() || this.switchingControl || this.cloningSession);
-      const sections = [];
+      const cur = currentModelOf();
+      const curName = cur?.name ?? cur?.id ?? "Model";
+      const entries = [{ id: "models", value: "models", label: "Model", tip: "Choose model" }];
+      entries[0].value = curName;
       const orch = orchestratorDraftInfo();
       if (orch) {
-        const { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor } = orch;
-        const stageRole = (role, value, cx) => {
-          if (orch.busy) return this.guardControlSwitch("Orchestrator", cx);
-          const next = { planner: selPlanner, executor: selExecutor, [role]: value };
-          orchestratorDraft = (String(next.planner) === String(livePlanner) && String(next.executor) === String(liveExecutor))
-            ? null
-            : next;
-          pickerError = null;
-          cx.notify();
-        };
-        sections.push({
-          id: "orchestrator-planner",
+        entries.push({
+          id: "planner",
           label: "Planner",
-          layout: "list",
+          value: labelOf(orch.orchestratorCap.planners, orch.selPlanner),
+          dirty: orch.plannerDirty,
           switching: orch.orchestratorSwitching,
-          disabled: orch.busy,
-          options: (orchestratorCap.planners ?? []).map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            selected: String(opt.value) === String(selPlanner),
-            tip: `Stage Planner: ${opt.label}`,
-            onSelect: (cx) => stageRole("planner", opt.value, cx),
-          })),
+          tip: "Choose Orchestrator Planner",
         });
-        sections.push({
-          id: "orchestrator-executor",
+        entries.push({
+          id: "executor",
           label: "Executor",
-          layout: "list",
-          disabled: orch.busy,
-          options: (orchestratorCap.executors ?? []).map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            selected: String(opt.value) === String(selExecutor),
-            tip: `Stage Executor: ${opt.label}`,
-            onSelect: (cx) => stageRole("executor", opt.value, cx),
-          })),
+          value: labelOf(orch.orchestratorCap.executors, orch.selExecutor),
+          dirty: orch.executorDirty,
+          switching: orch.orchestratorSwitching,
+          tip: "Choose Orchestrator Executor",
         });
-      }
-      const levels = !orch ? (this.thinkingLevels?.() ?? []) : [];
-      if (levels.length > 0) {
-        const curLevel = s.thinking ?? "default";
-        sections.push({
-          id: "thinking",
-          label: "Thinking",
-          options: levels.map((level) => ({
-            value: level,
-            label: level,
-            selected: level === curLevel,
-            tip: `Thinking level: ${level}`,
-            onSelect: (cx) => {
-              this.retainedThinking = level;
-              pickerError = null;
-              cx.spawn(async (cx) => {
-                try {
-                  await this.req("set_thinking", { level }, cx);
-                } catch (e) {
-                  if (this.picker === picker) pickerError = message(e);
-                  else this.flash(`set_thinking: ${message(e)}`, cx);
-                }
-                cx.notify();
-              });
-            },
-          })),
-        });
+      } else {
+        const levels = this.thinkingLevels?.() ?? [];
+        if (levels.length > 0) {
+          entries.push({ id: "thinking", label: "Thinking", value: s.thinking ?? "default", tip: "Choose thinking level" });
+        }
       }
       const contextCap = caps?.contextWindow ?? null;
       if ((contextCap?.options?.length ?? 0) > 1) {
-        sections.push({
+        entries.push({
           id: "contextWindow",
           label: "Context window",
+          value: contextCap.label ?? String(contextCap.current ?? ""),
           switching: this.switchingControl?.kind === "contextWindow",
-          disabled: busy,
-          options: contextCap.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            selected: String(opt.value) === String(contextCap.current),
-            tip: `Context window: ${opt.label}`,
-            onSelect: (cx) => {
-              if (String(opt.value) === String(contextCap.current)) return;
-              pickerError = null;
-              this.switchControl("contextWindow", { value: opt.value, label: opt.label }, cx, {
-                onDone: (ok, cx, err) => {
-                  if (!ok && err && this.picker === picker) { pickerError = err; cx.notify(); }
-                },
-              });
-            },
-          })),
+          tip: "Choose context window",
         });
       }
       const runtimeCap = caps?.providerRuntime ?? null;
       if ((runtimeCap?.options?.length ?? 0) > 1) {
-        sections.push({
+        entries.push({
           id: "providerRuntime",
           label: "Provider Runtime",
-          hint: "Internal execution backend",
+          value: runtimeCap.label ?? runtimeCap.current ?? "",
           switching: this.switchingControl?.kind === "providerRuntime",
-          disabled: busy,
-          options: runtimeCap.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            selected: String(opt.value) === String(runtimeCap.current),
-            tip: `${this.providerName()}'s internal execution backend, not the Chat's Primary Agent`,
-            onSelect: (cx) => {
-              if (String(opt.value) === String(runtimeCap.current)) return;
-              pickerError = null;
-              this.switchControl("providerRuntime", { value: opt.value, label: opt.label }, cx, {
-                onDone: (ok, cx, err) => {
-                  if (!ok && err && this.picker === picker) { pickerError = err; cx.notify(); }
-                },
-              });
-            },
-          })),
+          tip: `${this.providerName()}'s internal execution backend, not the Chat's Primary Agent`,
         });
       }
       const serviceTiers = caps?.serviceTiers ?? [];
       if (serviceTiers.some((tier) => tier.id !== "default")) {
-        const curTier = s.serviceTier ?? "default";
-        sections.push({
+        const curTier = serviceTiers.find((tier) => tier.id === (s.serviceTier ?? "default"));
+        entries.push({
           id: "serviceTier",
           label: "Speed",
-          options: serviceTiers.map((tier) => ({
-            value: tier.id,
-            label: tier.label ?? tier.id,
-            selected: tier.id === curTier,
-            tip: tier.description || `${tier.label ?? tier.id} service tier`,
-            onSelect: (cx) => {
-              pickerError = null;
-              cx.spawn(async (cx) => {
-                try {
-                  await this.req("set_service_tier", { tier: tier.id }, cx);
-                } catch (e) {
-                  if (this.picker === picker) pickerError = message(e);
-                  else this.flash(`set_service_tier: ${message(e)}`, cx);
-                }
-                cx.notify();
-              });
-            },
-          })),
+          value: curTier?.label ?? s.serviceTier ?? "Standard",
+          tip: "Choose service tier",
         });
       }
-      return sections;
+      return entries;
+    };
+    const hasRoot = () => rootEntries().length > 1;
+    let picker = null;
+    const syncModelsList = (cx) => {
+      const favSet = favoriteSetFor(this.favoriteModels(), this.providerId());
+      const scopes = providerScopesOf(allModels, tabLabel);
+      if (scopes.length) {
+        const scopeIdx = Math.max(0, scopes.findIndex((s) => s.provider === activeProvider));
+        picker.scopes = {
+          labels: scopes.map((s) => s.label),
+          index: scopeIdx,
+          onChange: (i, cx) => {
+            activeProvider = scopes[i]?.provider ?? null;
+            favoritesOnly = false;
+            syncModelsList(cx);
+          },
+        };
+      } else {
+        activeProvider = null;
+        picker.scopes = null;
+      }
+      const filtered = filterModels(allModels, { favoritesOnly, provider: activeProvider, favoriteSet: favSet });
+      const { rows, showGroupHeaders } = groupModelRows(filtered, {
+        favoritesOnly,
+        provider: activeProvider,
+        favoriteSet: favSet,
+        currentModel: currentModelOf(),
+      });
+      picker.setItems(rows, { grouped: showGroupHeaders }, cx);
+    };
+    const enterPane = (nextPane, cx) => {
+      pane = nextPane;
+      picker.query = "";
+      picker.input?.set_value?.("");
+      picker.scopes = null;
+      pickerError = null;
+      const caps = this.caps();
+      if (nextPane === "root") {
+        picker.setItems(rootEntries(), { grouped: false }, cx);
+      } else if (nextPane === "models") {
+        if (modelsLoading) {
+          picker.all = [];
+          picker.grouped = false;
+          picker.loading = true;
+          picker.stale = true;
+        } else {
+          syncModelsList(cx);
+        }
+      } else if (nextPane === "planner" || nextPane === "executor") {
+        const orch = orchestratorDraftInfo();
+        const options = nextPane === "planner" ? (orch?.orchestratorCap.planners ?? []) : (orch?.orchestratorCap.executors ?? []);
+        const selected = nextPane === "planner" ? orch?.selPlanner : orch?.selExecutor;
+        picker.setItems(options.map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+          current: String(opt.value) === String(selected),
+        })), { grouped: false }, cx);
+      } else if (nextPane === "thinking") {
+        const curLevel = this.store.state.thinking ?? "default";
+        picker.setItems((this.thinkingLevels?.() ?? []).map((level) => ({
+          value: level,
+          label: level,
+          current: level === curLevel,
+        })), { grouped: false }, cx);
+      } else if (nextPane === "contextWindow") {
+        const contextCap = caps?.contextWindow ?? null;
+        picker.setItems((contextCap?.options ?? []).map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+          current: String(opt.value) === String(contextCap.current),
+        })), { grouped: false }, cx);
+      } else if (nextPane === "providerRuntime") {
+        const runtimeCap = caps?.providerRuntime ?? null;
+        picker.setItems((runtimeCap?.options ?? []).map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+          current: String(opt.value) === String(runtimeCap.current),
+        })), { grouped: false }, cx);
+      } else if (nextPane === "serviceTier") {
+        const curTier = this.store.state.serviceTier ?? "default";
+        picker.setItems((caps?.serviceTiers ?? []).map((tier) => ({
+          value: tier.id,
+          label: tier.label ?? tier.id,
+          detail: tier.description ?? "",
+          current: tier.id === curTier,
+        })), { grouped: false }, cx);
+      }
+      this.debug.mark();
+      cx.notify();
     };
     const buildFooterAction = () => {
+      if (pane !== "root") return null;
       const orch = orchestratorDraftInfo();
-      if (!orch) return null;
-      const { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor, dirty, busy, orchestratorSwitching } = orch;
+      if (!orch || (!orch.dirty && !orch.orchestratorSwitching)) return null;
       const applyDraft = (cx) => {
-        if (!dirty) return;
+        if (!orch.dirty) return;
         if (!this.guardControlSwitch("Orchestrator", cx)) return;
         pickerError = null;
-        const plannerChanged = String(selPlanner) !== String(livePlanner);
-        const executorChanged = String(selExecutor) !== String(liveExecutor);
-        const plannerTarget = (orchestratorCap.planners ?? []).find((opt) => String(opt.value) === String(selPlanner));
-        const executorTarget = (orchestratorCap.executors ?? []).find((opt) => String(opt.value) === String(selExecutor));
+        const plannerTarget = (orch.orchestratorCap.planners ?? []).find((opt) => String(opt.value) === String(orch.selPlanner));
+        const executorTarget = (orch.orchestratorCap.executors ?? []).find((opt) => String(opt.value) === String(orch.selExecutor));
         const onDone = (ok, cx, err) => {
           if (ok) orchestratorDraft = null;
           else if (err && this.picker === picker) pickerError = err;
+          if (this.picker === picker && pane === "root") picker.setItems(rootEntries(), { grouped: false }, cx);
           cx.notify();
         };
-        if (plannerChanged && executorChanged && plannerTarget && executorTarget) {
+        if (orch.plannerDirty && orch.executorDirty && plannerTarget && executorTarget) {
           this.switchOrchestratorPair(plannerTarget, executorTarget, cx, { onDone });
-        } else if (plannerChanged && plannerTarget) {
+        } else if (orch.plannerDirty && plannerTarget) {
           this.switchOrchestrator("planner", plannerTarget, cx, { onDone });
-        } else if (executorChanged && executorTarget) {
+        } else if (orch.executorDirty && executorTarget) {
           this.switchOrchestrator("executor", executorTarget, cx, { onDone });
         }
       };
       return {
-        hint: dirty ? "Pending · 1 reload on Apply" : "Reloads Antigravity once on Apply",
-        secondaryAction: dirty && !orchestratorSwitching
-          ? { id: "orchestrator-reset", label: "Reset", onClick: (cx) => { orchestratorDraft = null; pickerError = null; cx.notify(); } }
+        hint: orch.orchestratorSwitching ? "Reloading Antigravity…" : "Pending · 1 reload on Apply",
+        secondaryAction: orch.dirty && !orch.orchestratorSwitching
+          ? {
+            id: "orchestrator-reset",
+            label: "Reset",
+            onClick: (cx) => {
+              orchestratorDraft = null;
+              pickerError = null;
+              picker.setItems(rootEntries(), { grouped: false }, cx);
+              cx.notify();
+            },
+          }
           : null,
         action: {
           id: "orchestrator-apply",
-          label: orchestratorSwitching ? "Applying…" : "Apply",
-          primary: dirty && !busy,
-          disabled: !dirty || busy,
+          label: orch.orchestratorSwitching ? "Applying…" : "Apply",
+          primary: orch.dirty && !orch.busy,
+          disabled: !orch.dirty || orch.busy,
           onClick: applyDraft,
         },
       };
     };
-    const rebuildList = (cx) => {
-      const favSet = favoriteSetFor(this.favoriteModels(), this.providerId());
-      const built = buildModelRail(allModels, {
-        agentProvider: this.providerId(),
-        agentLabel: this.providerName(),
-        favoriteCount: favSet.size,
-        tabLabel,
-      });
-      railMode = built.mode;
-      railTabs = built.tabs;
-      if (!railTabs.length || !railTabs.some((tab) => tab.id === activeTab)) activeTab = ALL_TAB;
-      const filtered = modelsForRailTab(allModels, activeTab, { mode: railMode, favoriteSet: favSet });
-      const { rows, showGroupHeaders } = groupModelRows(filtered, {
-        tabId: activeTab,
-        mode: railMode,
-        tabLabel,
-        favoriteSet: favSet,
-        currentModel: pendingModel ?? this.store.state.model,
-      });
-      picker.setItems(rows, { grouped: showGroupHeaders }, cx);
+    const getSubPane = () => {
+      if (pane === "root") return null;
+      const canGoBack = hasRoot();
+      if (pane === "models") {
+        const favCount = favoriteSetFor(this.favoriteModels(), this.providerId()).size;
+        return {
+          id: "models",
+          title: "Model",
+          width: 340,
+          maxRows: 9,
+          canGoBack,
+          hint,
+          searchable: shouldShowSearch(allModels.length),
+          allowFavorite: true,
+          favoriteToggle: (favCount > 0 || favoritesOnly)
+            ? {
+              active: favoritesOnly,
+              count: favCount,
+              onToggle: (cx) => {
+                favoritesOnly = !favoritesOnly;
+                if (favoritesOnly) activeProvider = null;
+                syncModelsList(cx);
+                this.debug.mark();
+                cx.notify();
+              },
+            }
+            : null,
+        };
+      }
+      if (pane === "planner" || pane === "executor") {
+        const orch = orchestratorDraftInfo();
+        const opts = pane === "planner" ? (orch?.orchestratorCap.planners ?? []) : (orch?.orchestratorCap.executors ?? []);
+        return {
+          id: pane,
+          title: pane === "planner" ? "Planner" : "Executor",
+          width: 290,
+          maxRows: 8,
+          canGoBack,
+          searchable: shouldShowSearch(opts.length),
+        };
+      }
+      const meta = {
+        thinking: { title: "Thinking", width: 250, maxRows: 8 },
+        contextWindow: { title: "Context window", width: 250, maxRows: 8 },
+        providerRuntime: { title: "Provider Runtime", width: 260, maxRows: 8, subtitle: "Internal execution backend" },
+        serviceTier: { title: "Speed", width: 250, maxRows: 8 },
+      }[pane];
+      return { id: pane, ...(meta ?? { title: pane, width: 260, maxRows: 8 }), canGoBack, searchable: false };
     };
-    const picker = new Picker("model", "Model & settings", [], (it, cx, { via = "enter" } = {}) => {
-      pickerError = null;
-      orchestratorDraft = null;
-      pendingModel = { provider: it.m.provider, id: it.m.id };
-      cx.spawn(async (cx) => {
-        try {
-          await this.req("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
-          const nextThinking = resolveRetainedThinking(
-            this.retainedThinking,
-            this.caps()?.orchestrator?.active ? [] : (this.thinkingLevels?.() ?? []),
-          );
-          if (nextThinking && nextThinking !== this.store.state.thinking) {
-            try { await this.req("set_thinking", { level: nextThinking }, cx); } catch {}
+
+    const initialPane = hasRoot() ? "root" : "models";
+    pane = initialPane;
+    picker = new Picker("model", "Model & settings", initialPane === "root" ? rootEntries() : [], (it, cx, { via = "enter" } = {}) => {
+      if (pane === "root") {
+        enterPane(it.id, cx);
+        return;
+      }
+      if (pane === "models") {
+        pickerError = null;
+        orchestratorDraft = null;
+        pendingModel = { provider: it.m.provider, id: it.m.id };
+        cx.spawn(async (cx) => {
+          try {
+            await this.req("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
+            const nextThinking = resolveRetainedThinking(
+              this.retainedThinking,
+              this.caps()?.orchestrator?.active ? [] : (this.thinkingLevels?.() ?? []),
+            );
+            if (nextThinking && nextThinking !== this.store.state.thinking) {
+              try { await this.req("set_thinking", { level: nextThinking }, cx); } catch {}
+            }
+            if (this.picker === picker) {
+              if (via === "enter" || !hasRoot()) {
+                this.closePicker(cx);
+                return;
+              }
+              enterPane("root", cx);
+            }
+          } catch (e) {
+            pendingModel = null;
+            if (this.picker === picker) pickerError = message(e);
+            else this.flash(`set_model: ${message(e)}`, cx);
+            cx.notify();
           }
-          if (via === "enter" && this.picker === picker) {
-            this.closePicker(cx);
-            return;
+        });
+        return;
+      }
+      if (pane === "planner" || pane === "executor") {
+        const orch = orchestratorDraftInfo();
+        if (!orch) return enterPane("root", cx);
+        if (orch.busy) return this.guardControlSwitch("Orchestrator", cx);
+        const next = { planner: orch.selPlanner, executor: orch.selExecutor, [pane]: it.value };
+        orchestratorDraft = (String(next.planner) === String(orch.livePlanner) && String(next.executor) === String(orch.liveExecutor))
+          ? null
+          : next;
+        enterPane("root", cx);
+        return;
+      }
+      if (pane === "thinking") {
+        this.retainedThinking = it.value;
+        pickerError = null;
+        cx.spawn(async (cx) => {
+          try {
+            await this.req("set_thinking", { level: it.value }, cx);
+            if (this.picker === picker) {
+              if (via === "enter") this.closePicker(cx);
+              else enterPane("root", cx);
+            }
+          } catch (e) {
+            if (this.picker === picker) pickerError = message(e);
+            else this.flash(`set_thinking: ${message(e)}`, cx);
+            cx.notify();
           }
-        } catch (e) {
-          pendingModel = null;
-          if (this.picker === picker) pickerError = message(e);
-          else this.flash(`set_model: ${message(e)}`, cx);
+        });
+        return;
+      }
+      if (pane === "contextWindow" || pane === "providerRuntime") {
+        const targetPane = pane;
+        const cap = this.caps()?.[targetPane] ?? null;
+        if (cap && String(cap.current) === String(it.value)) {
+          enterPane("root", cx);
+          return;
         }
-        this.debug.mark();
-        cx.notify();
-      });
+        pickerError = null;
+        this.switchControl(targetPane, { value: it.value, label: it.label }, cx, {
+          onDone: (ok, cx, err) => {
+            if (!ok && err && this.picker === picker) pickerError = err;
+            if (this.picker === picker && pane === "root") picker.setItems(rootEntries(), { grouped: false }, cx);
+            cx.notify();
+          },
+        });
+        if (this.switchingControl?.kind === targetPane) enterPane("root", cx);
+        return;
+      }
+      if (pane === "serviceTier") {
+        pickerError = null;
+        cx.spawn(async (cx) => {
+          try {
+            await this.req("set_service_tier", { tier: it.value }, cx);
+            if (this.picker === picker) {
+              if (via === "enter") this.closePicker(cx);
+              else enterPane("root", cx);
+            }
+          } catch (e) {
+            if (this.picker === picker) pickerError = message(e);
+            else this.flash(`set_service_tier: ${message(e)}`, cx);
+            cx.notify();
+          }
+        });
+      }
     }, {
       hint,
-      loading: true,
-      stayOpenOnClick: true,
-      workbench: true,
-      sections: buildSections,
+      loading: initialPane === "models",
+      twoLevel: true,
+      getSubPane,
+      onBack: (cx) => {
+        if (pane !== "root" && hasRoot()) {
+          enterPane("root", cx);
+          return true;
+        }
+        return false;
+      },
       isCurrent,
       getError: () => pickerError,
       getFooterAction: buildFooterAction,
-      totalCount: () => allModels.length,
-      rail: () => ({
-        tabs: railTabs,
-        activeId: activeTab,
-        onSelect: (id, cx) => {
-          activeTab = id;
-          picker.query = "";
-          picker.input?.set_value?.("");
-          rebuildList(cx);
-          this.debug.mark();
-          cx.notify();
-        },
-      }),
       onToggleFavorite: (it, cx) => {
         this.toggleFavoriteModel(it.m);
-        rebuildList(cx);
+        if (pane === "models") syncModelsList(cx);
         this.debug.mark();
         cx.notify();
       },
@@ -2653,14 +2772,18 @@ export default class HerdrChat extends View {
         const d = await this.req("models", {}, cx);
         if (this.picker !== picker) return;
         allModels = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
-        rebuildList(cx);
+        modelsLoading = false;
+        if (pane === "models") syncModelsList(cx);
         this.debug.mark();
         cx.notify();
       } catch (e) {
+        modelsLoading = false;
         if (this.picker === picker) {
           pickerError = `models: ${message(e)}`;
-          picker.loading = false;
-          picker.stale = false;
+          if (pane === "models") {
+            picker.loading = false;
+            picker.stale = false;
+          }
           cx.notify();
         } else {
           this.flash(`models: ${message(e)}`, cx);
@@ -3168,7 +3291,7 @@ export default class HerdrChat extends View {
       else if (a === "herdrchat_down") pk.move(1);
       else if (a === "herdrchat_enter") pk.choose(null, cx);
       else if (a === "herdrchat_tab") pk.tab(cx);
-      else if (a === "herdrchat_escape") this.closePicker(cx);
+      else if (a === "herdrchat_escape") { if (!pk.back?.(cx)) this.closePicker(cx); }
     } else if (a === "herdrchat_up" && m) this.composer.moveSel(-1);
     else if (a === "herdrchat_down" && m) this.composer.moveSel(1);
     else if (a === "herdrchat_enter" && m) return this.pickMenu(null, cx);
@@ -4886,7 +5009,7 @@ export default class HerdrChat extends View {
       dismissRecovery: (id, cx) => this.dismissDelegationRecovery(id, cx),
     }))
       .anchor("bottom_left").w_full()
-      .when(Boolean(menu), (e) => e.content(div().when(!this.picker?.isWorkbench, (w) => w.w(this.colW())).pb(8).child(menu)));
+      .when(Boolean(menu), (e) => e.content(div().when(!this.picker?.isCompactMenu, (w) => w.w(this.colW())).pb(8).child(menu)));
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
@@ -5005,12 +5128,11 @@ function pickerDump(pk) {
   const items = pk.items();
   const top = items.slice(0, 12);
   const sections = pk.sections?.() ?? [];
-  const rail = pk.getRail?.() ?? null;
   return {
     kind: pk.kind, sel: pk.sel, top: pk.top ?? 0, count: items.length, hint: pk.hint,
     items: top.map((x) => x.value), labels: top.map((x) => x.label), metas: top.map((x) => x.meta ?? null),
     scope: pk.scopes?.index ?? null, scopeLabels: pk.scopes?.labels ?? null, loading: pk.loading, stale: pk.stale, progress: pk.progress,
-    ...(rail?.tabs?.length ? { rail: { active: rail.activeId, tabs: rail.tabs.map((tab) => tab.id) } } : {}),
+    ...(pk.isCompactMenu ? { pane: pk.getSubPane?.()?.id ?? "root" } : {}),
     ...(sections.length ? { sections: sections.map((sec) => ({ id: sec.id, selected: sec.options?.find((opt) => opt.selected)?.value ?? null })) } : {}),
   };
 }

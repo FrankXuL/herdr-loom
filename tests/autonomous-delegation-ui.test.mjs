@@ -143,7 +143,7 @@ test("the footer chip really renders for a top-level Chat and disappears on Peek
     const rendered = footerControls(view, theme, { width });
     const chip = rendered.nodes.find((node) => node?.idValue === "chip-auto-delegate");
     assert.ok(chip, `the top-level Chat shows its chip at ${width}px`);
-    assert.ok(chip.bordered, "Auto toggle is rendered as a pill");
+    assert.equal(chip.bordered, undefined, "Auto toggle uses lightweight borderless dsh-acp-pro styling");
     assert.match(chip.tooltipText, /Autonomous delegation on/);
     assert.match(chip.tooltipText, /7\/10 runs left in this Chat/);
     assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-model"), "unified model pill survives");

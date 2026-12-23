@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import {
+  ALL_TAB,
+  buildModelRail,
+  favoriteSetFor,
+  groupModelRows,
+  modelsForRailTab,
+  normalizeFavorites,
+  resolveRetainedThinking,
+  toggleFavorite,
+} from "../mods/chat/model-picker.js";
 
 const root = new URL("../", import.meta.url);
 const chromeSource = await readFile(new URL("mods/chat/chrome.js", root), "utf8");
@@ -89,8 +99,13 @@ function mainHarness() {
     setItems(items) { this.items = items; }
     choose(value, cx) { this.onChoose(this.items.find((item) => item.value === value), cx); }
   }
-  return new Function("View", "Picker", "message", "PROVIDER_NAMES", "DEFAULT_PROVIDER", `${chatClass}\nreturn HerdrChat;`)(
+  return new Function(
+    "View", "Picker", "message", "PROVIDER_NAMES", "DEFAULT_PROVIDER",
+    "ALL_TAB", "buildModelRail", "favoriteSetFor", "groupModelRows", "modelsForRailTab", "normalizeFavorites", "resolveRetainedThinking", "toggleFavorite", "savePrefs",
+    `${chatClass}\nreturn HerdrChat;`,
+  )(
     class View {}, PickerHarness, (e) => String(e?.message ?? e), { myflicker: "MyFlicker" }, "myflicker",
+    ALL_TAB, buildModelRail, favoriteSetFor, groupModelRows, modelsForRailTab, normalizeFavorites, resolveRetainedThinking, toggleFavorite, () => {},
   );
 }
 
@@ -141,7 +156,8 @@ test("the unified model pill holds window and Provider Runtime while telemetry s
     assert.equal(chip(rendered, "chip-runtime"), undefined, `${tier} consolidates Provider Runtime into chip-model`);
     assert.equal(chip(rendered, "chip-context"), undefined, `${tier} hides context telemetry before turn 1`);
     const modelChip = chip(rendered, "chip-model");
-    assert.ok(modelChip?.bordered, `${tier} styles chip-model as a bordered pill`);
+    assert.ok(modelChip, `${tier} renders lightweight borderless chip-model`);
+    assert.equal(modelChip.bordered, undefined, `${tier} uses borderless dsh-acp-pro trigger styling`);
     const summaryVisible = tier === "md" || tier === "full";
     if (summaryVisible) {
       assert.match(textIn(modelChip), /wanqing\/deepseek-v4-1-flash-public/, `${tier} preserves the full model prefix`);
@@ -515,7 +531,8 @@ test("sm chips stay compact and reserve width before showing inline rate", () =>
   const { rendered } = footer({ width: 250, caps, model: { name: "Orchestrator (Carbon)" } });
   assert.equal(textIn(chip(rendered, "chip-model")), "Orch Carbon");
   const perm = chip(rendered, "chip-permission");
-  assert.ok(perm?.bordered, "sm keeps permission pill");
+  assert.ok(perm, "sm keeps permission trigger");
+  assert.equal(perm.bordered, undefined, "sm permission trigger uses borderless styling");
   assert.equal(perm.nodes.length, 1, "sm collapses permission label to icon");
   assert.equal(chip(rendered, "chip-orchestrator"), undefined);
   assert.equal(chip(rendered, "chip-runtime"), undefined);
@@ -694,10 +711,14 @@ test("/orchestrator pair client command sends one atomic pair switch and awaits 
   );
 });
 
-test("unified openModelPicker opens synchronously, keeps open on click, closes on Enter, and stages Orchestrator pair", async () => {
+test("unified openModelPicker opens synchronously with workbench rail, favorites, retained thinking, and inline errors", async () => {
   const mf = chatFixture({
     caps: { thinkingLevels: ["low", "high"], contextWindow, providerRuntime },
   });
+  mf.chat.providerId = () => "myflicker";
+  mf.chat.providerName = () => "MyFlicker";
+  mf.chat.thinkingLevels = () => ["low", "high"];
+  mf.chat.prefs = { hiddenStatuses: [], widgetsOpen: {}, favoriteModels: [] };
   mf.chat.store.state.model = { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public" };
   mf.chat.store.state.thinking = "high";
   mf.chat.req = async (op, args) => {
@@ -706,30 +727,60 @@ test("unified openModelPicker opens synchronously, keeps open on click, closes o
       return {
         models: [
           { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public", name: "wanqing/deepseek-v4-1-flash-public", enabled: true },
-          { provider: "myflicker", id: "wanqing/glm-5", name: "wanqing/glm-5", enabled: true },
+          { provider: "myflicker", id: "claude-opus-5.5", name: "Claude Opus 5.5", enabled: true },
+          { provider: "myflicker", id: "gpt-6.2-sol", name: "GPT-6.2-Sol", enabled: true },
+          { provider: "myflicker", id: "gemini-4-argon", name: "Gemini 4 Argon", enabled: true },
+          { provider: "myflicker", id: "glm-5.4", name: "GLM-5.4", enabled: true },
+          { provider: "myflicker", id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", enabled: true },
+          { provider: "myflicker", id: "qwen-3.8-max", name: "Qwen 3.8-Max", enabled: true },
         ],
       };
+    }
+    if (op === "set_model" && args.modelId === "qwen-3.8-max") {
+      throw new Error("Model quota exceeded");
     }
   };
   mf.chat.openModelPicker(mf.cx);
   assert.equal(mf.opened.length, 1, "opens synchronously before models RPC returns");
   assert.equal(mf.opened[0].kind, "model");
+  assert.equal(mf.opened[0].options.workbench, true);
   assert.equal(mf.opened[0].options.stayOpenOnClick, true);
   assert.deepEqual(mf.opened[0].options.sections().map((s) => s.id), ["thinking", "contextWindow", "providerRuntime"]);
   await flush();
-  assert.equal(mf.opened[0].items[0].label, "wanqing/deepseek-v4-1-flash-public", "preserves full model prefix");
+  assert.ok(mf.opened[0].options.rail().tabs.some((tab) => tab.id === "deepseek"), "multi-family MF catalog enables family rail");
+  const deepseekItem = mf.opened[0].items.find((item) => item.m.id === "wanqing/deepseek-v4-1-flash-public");
+  assert.equal(deepseekItem.label, "wanqing/deepseek-v4-1-flash-public", "preserves full model prefix");
+
+  // Favorite star toggles without selecting or closing.
+  mf.opened[0].options.onToggleFavorite(deepseekItem, mf.cx);
+  assert.equal(mf.chat.picker, mf.opened[0]);
+  assert.equal(mf.calls.filter(([op]) => op === "set_model").length, 0);
+  assert.equal(mf.chat.favoriteModels().length, 1);
+
+  // Rejection surfaces inline error without closing the configurator.
+  const qwenItem = mf.opened[0].items.find((item) => item.m.id === "qwen-3.8-max");
+  mf.opened[0].onChoose(qwenItem, mf.cx, { via: "enter" });
+  await flush();
+  assert.equal(mf.chat.picker, mf.opened[0], "failed set_model keeps configurator open");
+  assert.match(mf.opened[0].options.getError(), /Model quota exceeded/);
 
   // Click keeps configurator open.
-  mf.opened[0].onChoose(mf.opened[0].items[1], mf.cx, { via: "click" });
-  assert.equal(mf.chat.picker, mf.opened[0], "row click keeps unified configurator open");
-  assert.deepEqual(mf.calls.at(-1), ["set_model", { provider: "myflicker", modelId: "wanqing/glm-5" }]);
+  const claudeItem = mf.opened[0].items.find((item) => item.m.id === "claude-opus-5.5");
+  mf.opened[0].onChoose(claudeItem, mf.cx, { via: "click" });
+  await flush();
+  assert.equal(mf.chat.picker, mf.opened[0], "row click keeps workbench configurator open");
+  assert.deepEqual(mf.calls.at(-1), ["set_model", { provider: "myflicker", modelId: "claude-opus-5.5" }]);
 
   // Enter closes configurator.
-  mf.opened[0].onChoose(mf.opened[0].items[0], mf.cx, { via: "enter" });
-  assert.equal(mf.chat.picker, null, "Enter closes unified configurator");
+  mf.opened[0].onChoose(deepseekItem, mf.cx, { via: "enter" });
+  await flush();
+  assert.equal(mf.chat.picker, null, "Enter closes workbench configurator on success");
 
-  // Orchestrator staging fires 0 sends until Apply, then sends 1 atomic pair command.
+  // Orchestrator renders vertical list sections and pinned Apply sends 1 atomic pair command.
   const agy = chatFixture({ caps: orchestratorCaps() });
+  agy.chat.providerId = () => "antigravity";
+  agy.chat.providerName = () => "Antigravity";
+  agy.chat.prefs = { hiddenStatuses: [], widgetsOpen: {}, favoriteModels: [] };
   agy.chat.req = async (op, args) => {
     agy.calls.push([op, args]);
     if (op === "models") return { models: [{ provider: "antigravity", id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", enabled: true }] };
@@ -738,18 +789,22 @@ test("unified openModelPicker opens synchronously, keeps open on click, closes o
   await flush();
   let sections = agy.opened[0].options.sections();
   assert.deepEqual(sections.map((s) => s.id), ["orchestrator-planner", "orchestrator-executor", "contextWindow", "providerRuntime"]);
-  assert.equal(sections[0].action.disabled, true);
+  assert.equal(sections[0].layout, "list");
+  assert.equal(sections[1].layout, "list");
+  assert.equal(agy.opened[0].options.getFooterAction().action.disabled, true);
   sections[0].options.find((o) => o.value === "gemini-carbon-high").onSelect(agy.cx);
   sections = agy.opened[0].options.sections();
   sections[1].options.find((o) => o.value === "gemini-hydrogen-high").onSelect(agy.cx);
-  assert.equal(agy.calls.filter(([op]) => op === "send").length, 0, "staging pills sends nothing before Apply");
-  sections = agy.opened[0].options.sections();
-  assert.equal(sections[0].action.disabled, false);
-  assert.ok(sections[0].secondaryAction, "Reset appears while draft differs");
-  sections[0].action.onClick(agy.cx);
+  assert.equal(agy.calls.filter(([op]) => op === "send").length, 0, "staging sends nothing before Apply");
+  const footerAction = agy.opened[0].options.getFooterAction();
+  assert.equal(footerAction.action.disabled, false);
+  assert.ok(footerAction.secondaryAction, "Reset appears while draft differs");
+  footerAction.action.onClick(agy.cx);
   await flush();
-  const sends = agy.calls.filter(([op]) => op === "send");
-  assert.deepEqual(sends, [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]]);
-  assert.equal(agy.opened[0].options.sections()[0].action.disabled, true, "draft clears after successful apply");
+  assert.deepEqual(
+    agy.calls.filter(([op]) => op === "send"),
+    [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]],
+  );
+  assert.equal(agy.opened[0].options.getFooterAction().action.disabled, true, "draft clears after successful apply");
 });
 

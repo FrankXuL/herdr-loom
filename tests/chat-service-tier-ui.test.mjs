@@ -158,7 +158,8 @@ test("footer shows active service tier inside unified chip-model and hides it wh
     assert.equal(footerTier(width), expected);
     assert.equal(rendered.nodes.some((child) => child?.idValue === "chip-service-tier"), false, "no separate service tier chip");
     const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
-    assert.ok(modelChip?.bordered, `${expected} renders unified chip-model pill`);
+    assert.ok(modelChip, `${expected} renders unified chip-model trigger`);
+    assert.equal(modelChip.bordered, undefined, `${expected} keeps borderless dsh-acp-pro styling`);
     const labelVisible = expected === "md" || expected === "full";
     assert.equal(textIn(modelChip).includes("Fast"), labelVisible, `${expected} shows Fast summary on md/full`);
     assert.match(modelChip.tooltipText, /Prioritize response speed/);

@@ -55,6 +55,7 @@ import { openFile as openInExternalEditor } from "./files.js";
 import { openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
+import { ALL_TAB, buildModelRail, favoriteSetFor, groupModelRows, modelsForRailTab, normalizeFavorites, resolveRetainedThinking, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
@@ -2336,9 +2337,30 @@ export default class HerdrChat extends View {
     this.debug.mark();
   }
 
+  favoriteModels() {
+    return normalizeFavorites(this.prefs?.favoriteModels);
+  }
+
+  toggleFavoriteModel(model) {
+    if (!this.prefs) this.prefs = { hiddenStatuses: [], widgetsOpen: {}, favoriteModels: [] };
+    this.prefs.favoriteModels = toggleFavorite(this.favoriteModels(), {
+      agent: this.providerId(),
+      provider: model.provider,
+      id: model.id,
+    });
+    if (typeof savePrefs === "function") savePrefs(this.prefs);
+  }
+
   openModelPicker(cx) {
+    let allModels = [];
+    let activeTab = ALL_TAB;
+    let railMode = "family";
+    let railTabs = [];
     let orchestratorDraft = null;
     let pendingModel = null;
+    let pickerError = null;
+    const hint = typeof keyHint === "function" ? keyHint("model") : null;
+    const tabLabel = (p) => (typeof modelTab === "function" ? modelTab(p) : p);
     const isCurrent = (it) => {
       const cur = this.store.state.model;
       if (pendingModel && cur && cur.provider === pendingModel.provider && cur.id === pendingModel.id) {
@@ -2347,60 +2369,42 @@ export default class HerdrChat extends View {
       const target = pendingModel ?? cur;
       return Boolean(target && target.provider === it.m.provider && target.id === it.m.id);
     };
+    const orchestratorDraftInfo = () => {
+      const orchestratorCap = this.caps()?.orchestrator ?? null;
+      if (!orchestratorCap?.active) return null;
+      const livePlanner = orchestratorCap.planner;
+      const liveExecutor = orchestratorCap.executor;
+      const selPlanner = orchestratorDraft?.planner ?? livePlanner;
+      const selExecutor = orchestratorDraft?.executor ?? liveExecutor;
+      const dirty = Boolean(orchestratorDraft)
+        && (String(selPlanner) !== String(livePlanner) || String(selExecutor) !== String(liveExecutor));
+      const busy = Boolean(this.store.working?.() || this.switchingControl || this.cloningSession);
+      const orchestratorSwitching = this.switchingControl?.kind === "orchestrator";
+      return { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor, dirty, busy, orchestratorSwitching };
+    };
     const buildSections = () => {
       const s = this.store.state;
       const caps = this.caps();
       const busy = Boolean(this.store.working?.() || this.switchingControl || this.cloningSession);
       const sections = [];
-      const orchestratorCap = caps?.orchestrator ?? null;
-      if (orchestratorCap?.active) {
-        const livePlanner = orchestratorCap.planner;
-        const liveExecutor = orchestratorCap.executor;
-        const selPlanner = orchestratorDraft?.planner ?? livePlanner;
-        const selExecutor = orchestratorDraft?.executor ?? liveExecutor;
-        const dirty = Boolean(orchestratorDraft)
-          && (String(selPlanner) !== String(livePlanner) || String(selExecutor) !== String(liveExecutor));
-        const orchestratorSwitching = this.switchingControl?.kind === "orchestrator";
+      const orch = orchestratorDraftInfo();
+      if (orch) {
+        const { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor } = orch;
         const stageRole = (role, value, cx) => {
-          if (busy) return this.guardControlSwitch("Orchestrator", cx);
+          if (orch.busy) return this.guardControlSwitch("Orchestrator", cx);
           const next = { planner: selPlanner, executor: selExecutor, [role]: value };
           orchestratorDraft = (String(next.planner) === String(livePlanner) && String(next.executor) === String(liveExecutor))
             ? null
             : next;
+          pickerError = null;
           cx.notify();
-        };
-        const applyDraft = (cx) => {
-          if (!dirty) return;
-          if (!this.guardControlSwitch("Orchestrator", cx)) return;
-          const plannerChanged = String(selPlanner) !== String(livePlanner);
-          const executorChanged = String(selExecutor) !== String(liveExecutor);
-          const plannerTarget = (orchestratorCap.planners ?? []).find((opt) => String(opt.value) === String(selPlanner));
-          const executorTarget = (orchestratorCap.executors ?? []).find((opt) => String(opt.value) === String(selExecutor));
-          const onDone = (ok) => { if (ok) orchestratorDraft = null; };
-          if (plannerChanged && executorChanged && plannerTarget && executorTarget) {
-            this.switchOrchestratorPair(plannerTarget, executorTarget, cx, { onDone });
-          } else if (plannerChanged && plannerTarget) {
-            this.switchOrchestrator("planner", plannerTarget, cx, { onDone });
-          } else if (executorChanged && executorTarget) {
-            this.switchOrchestrator("executor", executorTarget, cx, { onDone });
-          }
         };
         sections.push({
           id: "orchestrator-planner",
           label: "Planner",
-          switching: orchestratorSwitching,
-          disabled: busy,
-          hint: dirty ? "Pending · 1 reload on Apply" : "Reloads Antigravity once on Apply",
-          secondaryAction: dirty && !orchestratorSwitching
-            ? { id: "orchestrator-reset", label: "Reset", onClick: (cx) => { orchestratorDraft = null; cx.notify(); } }
-            : null,
-          action: {
-            id: "orchestrator-apply",
-            label: orchestratorSwitching ? "Applying…" : "Apply",
-            primary: dirty && !busy,
-            disabled: !dirty || busy,
-            onClick: applyDraft,
-          },
+          layout: "list",
+          switching: orch.orchestratorSwitching,
+          disabled: orch.busy,
           options: (orchestratorCap.planners ?? []).map((opt) => ({
             value: opt.value,
             label: opt.label,
@@ -2412,7 +2416,8 @@ export default class HerdrChat extends View {
         sections.push({
           id: "orchestrator-executor",
           label: "Executor",
-          disabled: busy,
+          layout: "list",
+          disabled: orch.busy,
           options: (orchestratorCap.executors ?? []).map((opt) => ({
             value: opt.value,
             label: opt.label,
@@ -2422,7 +2427,7 @@ export default class HerdrChat extends View {
           })),
         });
       }
-      const levels = !orchestratorCap?.active ? (this.thinkingLevels?.() ?? []) : [];
+      const levels = !orch ? (this.thinkingLevels?.() ?? []) : [];
       if (levels.length > 0) {
         const curLevel = s.thinking ?? "default";
         sections.push({
@@ -2433,7 +2438,19 @@ export default class HerdrChat extends View {
             label: level,
             selected: level === curLevel,
             tip: `Thinking level: ${level}`,
-            onSelect: (cx) => { this.fire("set_thinking", { level }, cx); cx.notify(); },
+            onSelect: (cx) => {
+              this.retainedThinking = level;
+              pickerError = null;
+              cx.spawn(async (cx) => {
+                try {
+                  await this.req("set_thinking", { level }, cx);
+                } catch (e) {
+                  if (this.picker === picker) pickerError = message(e);
+                  else this.flash(`set_thinking: ${message(e)}`, cx);
+                }
+                cx.notify();
+              });
+            },
           })),
         });
       }
@@ -2451,7 +2468,12 @@ export default class HerdrChat extends View {
             tip: `Context window: ${opt.label}`,
             onSelect: (cx) => {
               if (String(opt.value) === String(contextCap.current)) return;
-              this.switchControl("contextWindow", { value: opt.value, label: opt.label }, cx);
+              pickerError = null;
+              this.switchControl("contextWindow", { value: opt.value, label: opt.label }, cx, {
+                onDone: (ok, cx, err) => {
+                  if (!ok && err && this.picker === picker) { pickerError = err; cx.notify(); }
+                },
+              });
             },
           })),
         });
@@ -2471,7 +2493,12 @@ export default class HerdrChat extends View {
             tip: `${this.providerName()}'s internal execution backend, not the Chat's Primary Agent`,
             onSelect: (cx) => {
               if (String(opt.value) === String(runtimeCap.current)) return;
-              this.switchControl("providerRuntime", { value: opt.value, label: opt.label }, cx);
+              pickerError = null;
+              this.switchControl("providerRuntime", { value: opt.value, label: opt.label }, cx, {
+                onDone: (ok, cx, err) => {
+                  if (!ok && err && this.picker === picker) { pickerError = err; cx.notify(); }
+                },
+              });
             },
           })),
         });
@@ -2487,52 +2514,157 @@ export default class HerdrChat extends View {
             label: tier.label ?? tier.id,
             selected: tier.id === curTier,
             tip: tier.description || `${tier.label ?? tier.id} service tier`,
-            onSelect: (cx) => { this.fire("set_service_tier", { tier: tier.id }, cx); cx.notify(); },
+            onSelect: (cx) => {
+              pickerError = null;
+              cx.spawn(async (cx) => {
+                try {
+                  await this.req("set_service_tier", { tier: tier.id }, cx);
+                } catch (e) {
+                  if (this.picker === picker) pickerError = message(e);
+                  else this.flash(`set_service_tier: ${message(e)}`, cx);
+                }
+                cx.notify();
+              });
+            },
           })),
         });
       }
       return sections;
     };
-    const hint = typeof keyHint === "function" ? keyHint("model") : null;
-    const tabLabel = (p) => (typeof modelTab === "function" ? modelTab(p) : p);
+    const buildFooterAction = () => {
+      const orch = orchestratorDraftInfo();
+      if (!orch) return null;
+      const { orchestratorCap, livePlanner, liveExecutor, selPlanner, selExecutor, dirty, busy, orchestratorSwitching } = orch;
+      const applyDraft = (cx) => {
+        if (!dirty) return;
+        if (!this.guardControlSwitch("Orchestrator", cx)) return;
+        pickerError = null;
+        const plannerChanged = String(selPlanner) !== String(livePlanner);
+        const executorChanged = String(selExecutor) !== String(liveExecutor);
+        const plannerTarget = (orchestratorCap.planners ?? []).find((opt) => String(opt.value) === String(selPlanner));
+        const executorTarget = (orchestratorCap.executors ?? []).find((opt) => String(opt.value) === String(selExecutor));
+        const onDone = (ok, cx, err) => {
+          if (ok) orchestratorDraft = null;
+          else if (err && this.picker === picker) pickerError = err;
+          cx.notify();
+        };
+        if (plannerChanged && executorChanged && plannerTarget && executorTarget) {
+          this.switchOrchestratorPair(plannerTarget, executorTarget, cx, { onDone });
+        } else if (plannerChanged && plannerTarget) {
+          this.switchOrchestrator("planner", plannerTarget, cx, { onDone });
+        } else if (executorChanged && executorTarget) {
+          this.switchOrchestrator("executor", executorTarget, cx, { onDone });
+        }
+      };
+      return {
+        hint: dirty ? "Pending · 1 reload on Apply" : "Reloads Antigravity once on Apply",
+        secondaryAction: dirty && !orchestratorSwitching
+          ? { id: "orchestrator-reset", label: "Reset", onClick: (cx) => { orchestratorDraft = null; pickerError = null; cx.notify(); } }
+          : null,
+        action: {
+          id: "orchestrator-apply",
+          label: orchestratorSwitching ? "Applying…" : "Apply",
+          primary: dirty && !busy,
+          disabled: !dirty || busy,
+          onClick: applyDraft,
+        },
+      };
+    };
+    const rebuildList = (cx) => {
+      const favSet = favoriteSetFor(this.favoriteModels(), this.providerId());
+      const built = buildModelRail(allModels, {
+        agentProvider: this.providerId(),
+        agentLabel: this.providerName(),
+        favoriteCount: favSet.size,
+        tabLabel,
+      });
+      railMode = built.mode;
+      railTabs = built.tabs;
+      if (!railTabs.length || !railTabs.some((tab) => tab.id === activeTab)) activeTab = ALL_TAB;
+      const filtered = modelsForRailTab(allModels, activeTab, { mode: railMode, favoriteSet: favSet });
+      const { rows, showGroupHeaders } = groupModelRows(filtered, {
+        tabId: activeTab,
+        mode: railMode,
+        tabLabel,
+        favoriteSet: favSet,
+        currentModel: pendingModel ?? this.store.state.model,
+      });
+      picker.setItems(rows, { grouped: showGroupHeaders }, cx);
+    };
     const picker = new Picker("model", "Model & settings", [], (it, cx, { via = "enter" } = {}) => {
+      pickerError = null;
       orchestratorDraft = null;
       pendingModel = { provider: it.m.provider, id: it.m.id };
-      this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
-      if (via === "enter") this.closePicker(cx);
-      else { this.debug.mark(); cx.notify(); }
-    }, { hint, loading: true, stayOpenOnClick: true, sections: buildSections, isCurrent });
+      cx.spawn(async (cx) => {
+        try {
+          await this.req("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
+          const nextThinking = resolveRetainedThinking(
+            this.retainedThinking,
+            this.caps()?.orchestrator?.active ? [] : (this.thinkingLevels?.() ?? []),
+          );
+          if (nextThinking && nextThinking !== this.store.state.thinking) {
+            try { await this.req("set_thinking", { level: nextThinking }, cx); } catch {}
+          }
+          if (via === "enter" && this.picker === picker) {
+            this.closePicker(cx);
+            return;
+          }
+        } catch (e) {
+          pendingModel = null;
+          if (this.picker === picker) pickerError = message(e);
+          else this.flash(`set_model: ${message(e)}`, cx);
+        }
+        this.debug.mark();
+        cx.notify();
+      });
+    }, {
+      hint,
+      loading: true,
+      stayOpenOnClick: true,
+      workbench: true,
+      sections: buildSections,
+      isCurrent,
+      getError: () => pickerError,
+      getFooterAction: buildFooterAction,
+      totalCount: () => allModels.length,
+      rail: () => ({
+        tabs: railTabs,
+        activeId: activeTab,
+        onSelect: (id, cx) => {
+          activeTab = id;
+          picker.query = "";
+          picker.input?.set_value?.("");
+          rebuildList(cx);
+          this.debug.mark();
+          cx.notify();
+        },
+      }),
+      onToggleFavorite: (it, cx) => {
+        this.toggleFavoriteModel(it.m);
+        rebuildList(cx);
+        this.debug.mark();
+        cx.notify();
+      },
+    });
     this.openPicker(picker, cx);
     if (this.picker !== picker) return;
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("models", {}, cx);
         if (this.picker !== picker) return;
-        const models = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
-        const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
-          .map((m) => ({
-            value: `${m.provider}/${m.id}`,
-            label: m.name || m.id,
-            detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`,
-            ...(m.meta ? { meta: String(m.meta) } : {}),
-            current: Boolean(this.store.state.model && this.store.state.model.provider === m.provider && this.store.state.model.id === m.id),
-            m,
-          }));
-        // One tab per provider, after All, so a model is picked from one account at a
-        // time. In id order: the agent lists its models in no order the tabs can keep.
-        const providers = [...new Set(models.map((m) => m.provider))].sort();
-        const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: tabLabel(p), provider: p }))];
-        picker.scopes = providers.length < 2 ? null
-          : {
-            labels: tabs.map((x) => x.label), index: 0,
-            onChange: (i, cx) => { picker.setItems(rows(tabs[i].provider), {}, cx); this.debug.mark(); },
-          };
-        picker.setItems(rows(null), {}, cx);
+        allModels = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
+        rebuildList(cx);
         this.debug.mark();
         cx.notify();
       } catch (e) {
-        if (this.picker === picker) this.closePicker(cx);
-        this.flash(`models: ${message(e)}`, cx);
+        if (this.picker === picker) {
+          pickerError = `models: ${message(e)}`;
+          picker.loading = false;
+          picker.stale = false;
+          cx.notify();
+        } else {
+          this.flash(`models: ${message(e)}`, cx);
+        }
       }
     });
   }
@@ -2729,7 +2861,7 @@ export default class HerdrChat extends View {
         this.debug.mark();
         cx.notify();
       }
-      onDone?.(!failure, cx);
+      onDone?.(!failure, cx, failure?.message ?? null);
       if (!failure) this.flash(`${title}: ${target.label}`, cx);
       else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx);
     });
@@ -4732,7 +4864,7 @@ export default class HerdrChat extends View {
     const below = widgets.filter((w) => w.placement === "belowEditor");
     // The open menu or picker: an overlay above the composer (a Popup anchored to it,
     // painted over the timeline), never in the flow.
-    const menu = this.picker ? this.picker.view(t, (a, cx) => this.action(a, cx), { onOutside: (cx) => this.outside(cx) })
+    const menu = this.picker ? this.picker.view(t, (a, cx) => this.action(a, cx), { onOutside: (cx) => this.outside(cx), width: this.colW() })
       : menuView(this.composer.menu, t, { onPick: (i, cx) => this.pickMenu(i, cx), onWheel: (dy, cx) => this.wheel(dy, cx),
         onOutside: (cx) => this.outside(cx), keys: (name) => this.slashKey(name) });
     // A Group Chat draws everything as if nothing runs: its right-hand button
@@ -4754,7 +4886,7 @@ export default class HerdrChat extends View {
       dismissRecovery: (id, cx) => this.dismissDelegationRecovery(id, cx),
     }))
       .anchor("bottom_left").w_full()
-      .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
+      .when(Boolean(menu), (e) => e.content(div().when(!this.picker?.isWorkbench, (w) => w.w(this.colW())).pb(8).child(menu)));
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
@@ -4873,10 +5005,12 @@ function pickerDump(pk) {
   const items = pk.items();
   const top = items.slice(0, 12);
   const sections = pk.sections?.() ?? [];
+  const rail = pk.getRail?.() ?? null;
   return {
     kind: pk.kind, sel: pk.sel, top: pk.top ?? 0, count: items.length, hint: pk.hint,
     items: top.map((x) => x.value), labels: top.map((x) => x.label), metas: top.map((x) => x.meta ?? null),
     scope: pk.scopes?.index ?? null, scopeLabels: pk.scopes?.labels ?? null, loading: pk.loading, stale: pk.stale, progress: pk.progress,
+    ...(rail?.tabs?.length ? { rail: { active: rail.activeId, tabs: rail.tabs.map((tab) => tab.id) } } : {}),
     ...(sections.length ? { sections: sections.map((sec) => ({ id: sec.id, selected: sec.options?.find((opt) => opt.selected)?.value ?? null })) } : {}),
   };
 }
@@ -4909,9 +5043,13 @@ function withProgram(argv, prog) {
 function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem("herdr-chat.prefs") ?? "{}");
-    return { hiddenStatuses: Array.isArray(p.hiddenStatuses) ? p.hiddenStatuses : [], widgetsOpen: p.widgetsOpen ?? {} };
+    return {
+      hiddenStatuses: Array.isArray(p.hiddenStatuses) ? p.hiddenStatuses : [],
+      widgetsOpen: p.widgetsOpen ?? {},
+      favoriteModels: normalizeFavorites(p.favoriteModels),
+    };
   } catch {
-    return { hiddenStatuses: [], widgetsOpen: {} };
+    return { hiddenStatuses: [], widgetsOpen: {}, favoriteModels: [] };
   }
 }
 

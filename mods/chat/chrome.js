@@ -20,20 +20,12 @@ function ring(pct, t) {
   return svg(`mods/${MOD}/icons/ring/${p}.svg`).size(14).flex_none().text_color(color);
 }
 
-function chipEl(id, t, { tip, onClick, active = false, pill = false, accent = false } = {}) {
-  const border = t.border ?? t.hover;
-  const raised = t.raised ?? t.hover;
+function chipEl(id, t, { tip, onClick, active = false, accent = false } = {}) {
   const accentColor = t.accent ?? t.foreground;
-  let el = h_flex().id(id).h(26).px(8).gap(5).items_center().rounded(pill ? 7 : 6).text_size(12).flex_none();
-  if (pill) {
-    el = el.border_1();
-    if (active && accent) el = el.border_color(alpha(accentColor, 0.45)).bg(alpha(accentColor, 0.14)).text_color(accentColor);
-    else if (active) el = el.border_color(alpha(border, 0.95)).bg(t.hover).text_color(t.foreground);
-    else el = el.border_color(alpha(border, 0.85)).bg(alpha(raised, 0.55)).text_color(t.muted);
-  } else {
-    el = el.text_color(active ? t.foreground : t.muted);
-    if (active) el = el.bg(t.hover);
-  }
+  let el = h_flex().id(id).h(28).px(8).gap(5).items_center().rounded(9).text_size(12).flex_none();
+  if (active && accent) el = el.bg(alpha(accentColor, 0.12)).text_color(accentColor);
+  else if (active) el = el.bg(t.hover).text_color(t.foreground);
+  else el = el.text_color(t.muted);
   if (onClick) el = el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick);
   if (tip) el = el.tooltip(tip);
   return el;
@@ -121,10 +113,9 @@ export function footerControls(v, t, { width }) {
     tip: modelTip,
     onClick: (_e, cx) => v.control("chip:model", cx),
     active: modelSwitching,
-    pill: true,
   }).when(tiny, (e) => e.px(6))
-    .child(providerIcon(provider, 13))
-    .when(!tiny, (e) => e.child(div().max_w(modelMaxW).truncate().child(modelLabel)));
+    .child(providerIcon(provider, 14))
+    .when(!tiny, (e) => e.child(div().max_w(modelMaxW).truncate().text_color(t.foreground).child(modelLabel)));
   for (const seg of summary) {
     const labelEl = div().text_size(11.5).text_color(seg.accent ? (t.accent ?? t.foreground) : t.dim);
     modelPill = modelPill
@@ -143,7 +134,6 @@ export function footerControls(v, t, { width }) {
     left.push(chipEl("chip-permission", t, {
       tip: withKey(withKey(`${label}: ${m?.description ?? "Permission mode"} · click to change`, "mode"), "cycleMode"),
       onClick: (_e, cx) => v.control("chip:permission", cx),
-      pill: true,
     }).when(iconOnly, (e) => e.px(6))
       .child(icon("shield", 12.5))
       .when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label)))
@@ -159,7 +149,6 @@ export function footerControls(v, t, { width }) {
       tip: `Autonomous delegation ${auto.enabled ? "on" : "off"} · ${auto.remaining}/${auto.max} runs left in this Chat · /auto-delegate`,
       onClick: (_e, cx) => v.control("chip:autoDelegate", cx),
       active: auto.enabled,
-      pill: true,
       accent: auto.enabled,
     }).when(tiny, (e) => e.px(6))
       .child(icon("bot", 12.5))
@@ -177,7 +166,7 @@ export function footerControls(v, t, { width }) {
   const rateLabel = rate == null ? null : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
   const hasContext = contextPct != null || cost != null;
   const summaryW = summary.reduce((sum, seg) => sum + 15 + Math.min(seg.text.length * 6.5, seg.maxW ?? 200), 0);
-  const modelPillW = tiny ? 30 : 16 + 13 + 5 + Math.min(modelLabel.length * 6.8, modelMaxW) + summaryW + (small ? 0 : 16);
+  const modelPillW = tiny ? 30 : 16 + 14 + 5 + Math.min(modelLabel.length * 6.8, modelMaxW) + summaryW + (small ? 0 : 16);
   const permW = modes.length ? (small ? 30 : tier === "md" ? 80 : 100) : 0;
   const autoW = auto ? (tiny ? 30 : 84) : 0;
   const contextW = hasContext ? (contextPct != null ? (small ? 26 : 50) : 0) + (cost != null ? 40 : 0) : 0;

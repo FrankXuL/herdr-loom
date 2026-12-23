@@ -1245,3 +1245,84 @@ test("the real Chat host preserves a populated timeline on reload-fail-load", as
   assert.deepEqual(timeline.items.filter((item) => item.kind === "user").map((item) => item.text), ["hello"]);
   assert.equal(chat.state.capabilities.orchestrator.planner, "gemini-neon-high");
 });
+
+test("/orchestrator pair atomically saves both roles and triggers exactly one session/load reload", async (t) => {
+  const state = await makeAgy(t, {
+    settings: {
+      permissions: ["allow-read"],
+      orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" },
+    },
+  });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hello", images: [] });
+  await settle(state.adapter);
+  const sessionBefore = state.adapter.sessionId;
+  const before = state.events.length;
+
+  const result = await state.adapter.prompt({
+    id: "p2",
+    text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high",
+    images: [],
+  });
+  assert.deepEqual(result, { disposition: "handled" });
+  const saved = JSON.parse(await readFile(state.settingsPath, "utf8"));
+  assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
+  assert.equal(saved.orchestrator.executor, "gemini-hydrogen-high");
+  assert.equal(saved.model, "Orchestrator (Carbon)");
+  assert.deepEqual(saved.permissions, ["allow-read"]);
+
+  const log = await records(state.capture);
+  assert.equal(log.filter((entry) => entry.method === "session/load").length, 1, "pair switch reloads Antigravity exactly once");
+  assert.equal(state.adapter.sessionId, sessionBefore);
+  assert.equal(lastCapabilities(state.events)?.orchestrator?.planner, "gemini-carbon-high");
+  assert.equal(lastCapabilities(state.events)?.orchestrator?.executor, "gemini-hydrogen-high");
+  assert.equal(lastCapabilities(state.events)?.orchestrator?.label, "Carbon High → Hydrogen High");
+  assert.equal(state.events.slice(before).some((event) => ["user_message", "run_started"].includes(event.type)), false);
+});
+
+test("/orchestrator pair handles inactive, no-op, and invalid inputs cleanly", async (t) => {
+  const inactive = await makeAgy(t, {
+    mode: "plain",
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await inactive.adapter.start(null, inactive.host);
+  const pidBefore = inactive.adapter.proc.pid;
+  const inactiveResult = await inactive.adapter.prompt({
+    id: "p1",
+    text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high",
+    images: [],
+  });
+  assert.deepEqual(inactiveResult, { disposition: "handled" });
+  assert.equal(inactive.adapter.proc.pid, pidBefore, "inactive Orchestrator pair update never reloads");
+  assert.equal((await records(inactive.capture)).some((entry) => entry.method === "session/load"), false);
+  const saved = JSON.parse(await readFile(inactive.settingsPath, "utf8"));
+  assert.equal(saved.orchestrator.planner, "gemini-carbon-high");
+  assert.equal(saved.orchestrator.executor, "gemini-hydrogen-high");
+
+  const active = await makeAgy(t, {
+    settings: { orchestrator: { planner: "gemini-neon-high", executor: "gemini-helium-high" } },
+  });
+  await active.adapter.start(null, active.host);
+  const rawBefore = await readFile(active.settingsPath, "utf8");
+  const noop = await active.adapter.prompt({
+    id: "p2",
+    text: "/orchestrator pair gemini-neon-high | gemini-helium-high",
+    images: [],
+  });
+  assert.deepEqual(noop, { disposition: "handled" });
+  assert.equal((await records(active.capture)).filter((entry) => entry.method === "session/new").length, 1, "already-current pair does not reload");
+
+  await assert.rejects(
+    active.adapter.prompt({ id: "p3", text: "/orchestrator pair nope | gemini-hydrogen-high", images: [] }),
+    /Unknown Orchestrator planner/i,
+  );
+  await assert.rejects(
+    active.adapter.prompt({ id: "p4", text: "/orchestrator pair gemini-carbon-high | nope", images: [] }),
+    /Unknown Orchestrator executor/i,
+  );
+  await assert.rejects(
+    active.adapter.prompt({ id: "p5", text: "/orchestrator pair gemini-carbon-high", images: [] }),
+    /Usage: \/orchestrator/i,
+  );
+  assert.equal(await readFile(active.settingsPath, "utf8"), rawBefore, "invalid pair commands never touch settings.json");
+});

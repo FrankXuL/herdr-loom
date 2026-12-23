@@ -38,11 +38,18 @@ class FakeElement {
   id(value) { this.idValue = value; return this; }
   size(value) { this.sizeValue = value; return this; }
   h(value) { this.height = value; return this; }
+  min_h(value) { this.minHeight = value; return this; }
   w(value) { this.width = value; return this; }
   px(value) { this.paddingX = value; return this; }
+  py(value) { this.paddingY = value; return this; }
   pl(value) { this.paddingLeft = value; return this; }
   gap(value) { this.gapValue = value; return this; }
   items_center() { return this; }
+  flex_wrap() { this.wraps = true; return this; }
+  border_1() { this.bordered = true; return this; }
+  border_t_1() { this.borderTop = true; return this; }
+  border_color(value) { this.borderColor = value; return this; }
+  font_medium() { this.fontMedium = true; return this; }
   rounded(value) { this.radius = value; return this; }
   text_size(value) { this.textSize = value; return this; }
   text_color(value) { this.color = value; return this; }
@@ -271,9 +278,10 @@ test("footer renders compact rates with context details while preserving tier an
     assert.match(context.tooltipText, /TTFT 920 ms/);
     assert.match(context.tooltipText, /Cache 68%/);
     assert.match(context.tooltipText, /Output 310 tokens/);
-    assert.ok(view.footerChips.includes("serviceTier"));
+    const modelChip = rendered.nodes.find((node) => node?.idValue === "chip-model");
+    assert.match(textIn(modelChip), /Fast/);
+    assert.match(textIn(modelChip), /default/);
     assert.ok(view.footerChips.includes("permission"));
-    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-thinking"));
   }
 
   const narrowView = footerView({ width: 250, telemetry });
@@ -281,15 +289,15 @@ test("footer renders compact rates with context details while preserving tier an
   const context = narrow.nodes.find((node) => node?.idValue === "chip-context");
   assert.ok(context, "the existing context meter remains available in narrow layouts");
   assert.doesNotMatch(textIn(context), /tok\/s/, "rate text hides in xs/sm layouts");
-  assert.ok(narrowView.footerChips.includes("serviceTier"));
+  assert.ok(narrowView.footerChips.includes("model"));
   assert.ok(narrowView.footerChips.includes("permission"));
 
-  const crowdedView = footerView({ width: 400, telemetry: { ...telemetry, outputTokens: 310 }, thinkingLevels: ["default"] });
-  const crowded = footerControls(crowdedView, theme, { width: 400 });
+  const crowdedView = footerView({ width: 320, telemetry: { ...telemetry, outputTokens: 310 }, thinkingLevels: ["default"] });
+  const crowded = footerControls(crowdedView, theme, { width: 320 });
   const crowdedContext = crowded.nodes.find((node) => node?.idValue === "chip-context");
   assert.doesNotMatch(textIn(crowdedContext), /tok\/s/, "a crowded md footer hides only the inline rate");
   assert.match(crowdedContext.tooltipText, /~42 tok\/s/, "the rate remains in the tooltip when the label is hidden");
-  assert.ok(crowdedView.footerChips.includes("serviceTier"));
+  assert.ok(crowdedView.footerChips.includes("model"));
   assert.ok(crowdedView.footerChips.includes("permission"));
 
   const tokensOnlyView = footerView({ width: 500, percent: null });
@@ -302,7 +310,7 @@ test("footer renders compact rates with context details while preserving tier an
 test("context rate reserves md footer room and the compact warning begins at 85 percent", () => {
   const { footerControls } = footerHarness();
   const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", blocked: "blocked", ansi1: "alert" };
-  const statuses = [{ key: "queue", text: "x".repeat(14), spans: [{ text: "x".repeat(14) }] }];
+  const statuses = [{ key: "queue", text: "x".repeat(26), spans: [{ text: "x".repeat(26) }] }];
   const render = (telemetry, percent) => {
     const view = footerView({ width: 500, telemetry, percent, statuses });
     footerControls(view, theme, { width: 500 });

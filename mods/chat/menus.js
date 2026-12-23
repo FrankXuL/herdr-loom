@@ -8,7 +8,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { icon, plural, uiScale } from "./util.js";
+import { alpha, icon, plural, uiScale } from "./util.js";
 import { rank } from "./composer.js";
 import { PLATFORM } from "./platform.js";
 import { MEMBER_WORD } from "./group-rules.js";
@@ -191,13 +191,16 @@ export function menuView(menu, t, o) {
 // what setItems() gives it, as given, and calls this when the filter changes.
 // loading: no list yet (one is on its way: setItems).
 export class Picker {
-  constructor(kind, title, items, onChoose, { hint = null, scopes = null, empty = "Nothing matches", onQuery = null, loading = false } = {}) {
+  constructor(kind, title, items, onChoose, { hint = null, scopes = null, empty = "Nothing matches", onQuery = null, loading = false, sections = null, isCurrent = null, stayOpenOnClick = false } = {}) {
     this.kind = kind;
     this.title = title;
     this.hint = hint;
     this.scopes = scopes;
     this.empty = empty;
     this.onQuery = onQuery;
+    this.getSections = typeof sections === "function" ? sections : null;
+    this.isCurrent = typeof isCurrent === "function" ? isCurrent : null;
+    this.stayOpenOnClick = Boolean(stayOpenOnClick);
     this.progress = null; // {done, total} while the list is still being read (total 0: not known yet)
     this.onChoose = onChoose;
     this.input = InputState.new({ placeholder: "Filter…" });
@@ -220,6 +223,15 @@ export class Picker {
     });
   }
 
+  sections() {
+    return this.getSections ? (this.getSections() ?? []) : [];
+  }
+
+  visibleRows() {
+    const n = this.sections().length;
+    return n >= 3 ? 6 : n > 0 ? 7 : 10;
+  }
+
   // A new list. The selected row stays selected if it's still there (a list that
   // grows while it's read), else the current item's, else the first. An Enter
   // that waited for it picks now (cx).
@@ -232,13 +244,13 @@ export class Picker {
     this.loading = false;
     if (keep >= 0) this.sel = keep;
     else {
-      this.sel = this.query ? 0 : Math.max(0, items.findIndex((x) => x.current));
+      this.sel = this.query ? 0 : Math.max(0, items.findIndex((x) => (this.isCurrent ? this.isCurrent(x) : x.current)));
       this.top = null;
     }
-    follow(this, 10);
+    follow(this, this.visibleRows());
     if (this.enterWaits && cx) {
       this.enterWaits = false;
-      this.choose(null, cx);
+      this.choose(null, cx, { via: "enter" });
     }
   }
 
@@ -267,21 +279,21 @@ export class Picker {
   move(d) {
     const n = this.items().length;
     if (n) this.sel = (this.sel + d + n) % n;
-    follow(this, 10);
+    follow(this, this.visibleRows());
   }
 
   wheel(dy) {
-    return wheel(this, dy, this.items().length, 10);
+    return wheel(this, dy, this.items().length, this.visibleRows());
   }
 
   // i: a row (a click on what's shown); null: the selection (Enter), which waits for a list on its way.
-  choose(i, cx) {
+  choose(i, cx, { via = i == null ? "enter" : "click" } = {}) {
     if (i == null && this.stale) {
       this.enterWaits = true;
       return;
     }
     const it = this.items()[i ?? this.sel];
-    if (it) this.onChoose(it, cx);
+    if (it) this.onChoose(it, cx, { via });
   }
 
   focus() {
@@ -304,28 +316,87 @@ export class Picker {
 
   // actions(a, cx): the view's key handler; o: {onOutside(cx)}
   view(t, actions, o = {}) {
+    const activeSections = this.sections();
+    const rows = this.visibleRows();
     const items = this.items();
-    const { start, list } = windowOf(items, this, 10);
+    const { start, list } = windowOf(items, this, rows);
     let wrap = div().id("picker-input").key_context("HerdrChatMenu");
     for (const a of ["herdrchat_enter", "herdrchat_up", "herdrchat_down", "herdrchat_tab", "herdrchat_escape"]) wrap = wrap.on_action(a, (_e, cx) => actions(a, cx));
     // The composer's extra paste keys (composer.js) bind in this context too: the filter takes the clipboard's text.
     if (PLATFORM.pasteChords.length) wrap = wrap.on_action("herdrchat_paste", (_e, cx) => { const text = cx.read_from_clipboard(); if (text) this.input.replace(text); });
     wrap = wrap.child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5));
-    const more = items.length > 10 ? ` · ${start + 1}–${start + list.length} of ${items.length}` : "";
+    const more = items.length > rows ? ` · ${start + 1}–${start + list.length} of ${items.length}` : "";
     const p = this.progress;
     const reading = p ? (p.total ? ` · reading ${p.done}/${p.total}…` : " · reading…") : "";
-    const keys = `↑↓ choose · Enter pick${this.scopes ? " · Tab " + this.scopes.labels[(this.scopes.index + 1) % this.scopes.labels.length].toLowerCase() : ""} · Esc close`;
+    const scopeHint = this.scopes ? " · Tab " + this.scopes.labels[(this.scopes.index + 1) % this.scopes.labels.length].toLowerCase() : "";
+    const keys = this.stayOpenOnClick
+      ? `↑↓ choose · Enter pick & close · Click keep open${scopeHint} · Esc close`
+      : `↑↓ choose · Enter pick${scopeHint} · Esc close`;
+    const renderSection = (sec) => {
+      let header = h_flex().gap(6).items_center()
+        .child(div().text_size(11).font_medium().text_color(t.dim).child(sec.label))
+        .when(Boolean(sec.switching), (e) => e.child(icon("spinner", 11).text_color(t.dim)))
+        .child(div().flex_1().min_w(0))
+        .when(Boolean(sec.hint), (e) => e.child(div().text_size(10.5).text_color(t.dim).child(sec.hint)));
+      if (sec.secondaryAction) {
+        const sa = sec.secondaryAction;
+        header = header.child(div().id(sa.id ?? `${sec.id}-secondary`).px(6).py(2).rounded(5).text_size(11).text_color(t.muted)
+          .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); sa.onClick?.(cx); this.focus(); })
+          .child(sa.label));
+      }
+      if (sec.action) {
+        const act = sec.action;
+        const disabled = Boolean(act.disabled);
+        let btn = div().id(act.id ?? `${sec.id}-action`).px(8).py(2).rounded(5).text_size(11).font_medium()
+          .border_1();
+        if (act.primary && !disabled) {
+          btn = btn.border_color(t.accent ?? t.solid).bg(t.accent ?? t.solid).text_color(t.solid_foreground ?? t.background);
+        } else {
+          btn = btn.border_color(alpha(t.border, 0.8)).bg(t.surface).text_color(t.muted);
+        }
+        if (disabled) btn = btn.opacity(0.55);
+        else btn = btn.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => { cx.stop_propagation(); act.onClick?.(cx); this.focus(); });
+        header = header.child(btn.child(act.label));
+      }
+      const pills = (sec.options ?? []).map((opt, idx) => {
+        const optDisabled = Boolean(sec.disabled || opt.disabled);
+        let el = div().id(`${sec.id}-opt-${idx}`).h(24).px(8).flex().items_center().rounded(6).border_1().text_size(11.5);
+        if (opt.selected) {
+          el = el.border_color(alpha(t.accent, 0.6)).bg(alpha(t.accent, 0.16)).text_color(t.foreground).font_medium();
+        } else {
+          el = el.border_color(alpha(t.border, 0.8)).bg(t.surface).text_color(t.muted);
+        }
+        if (optDisabled) el = el.opacity(0.55);
+        if (opt.tip) el = el.tooltip(opt.tip);
+        if (opt.onSelect) {
+          el = el.cursor_pointer()
+            .when(!optDisabled, (e) => e.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => { cx.stop_propagation(); opt.onSelect(cx); this.focus(); });
+        }
+        return el.child(opt.label);
+      });
+      return v_flex().id(`picker-section-${sec.id}`).gap(4)
+        .child(header)
+        .child(h_flex().gap(4).flex_wrap().children(pills));
+    };
     return card(t, { id: "picker-card", onWheel: (dy, cx) => { if (this.wheel(dy)) cx.notify(); }, onOutside: o.onOutside }).w_full().gap(4)
       .child(h_flex().px(6).pt(2).gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(this.title))
         .when(Boolean(this.hint), (e) => e.child(div().text_size(11).text_color(t.dim).child(this.hint)))
         .child(div().id("picker-close").flex_none().cursor_pointer().text_color(t.dim).on_click((_e, cx) => { cx.stop_propagation(); actions("herdrchat_escape", cx); }).child(icon("x", 12))))
       .when(Boolean(this.scopes), (e) => e.child(this.scopeTabs(t)))
+      .when(activeSections.length > 0, (e) => e.child(
+        v_flex().id("picker-sections").gap(6).px(6).py(6).rounded(8)
+          .bg(alpha(t.background ?? t.surface, 0.55)).border_1().border_color(alpha(t.border, 0.6))
+          .children(activeSections.map(renderSection)),
+      ))
       .child(wrap)
       .when(!this.loading, (e) => e.child(v_flex().gap(1).children(list.map((it, k) => {
         const i = start + k;
+        const current = this.isCurrent ? this.isCurrent(it) : Boolean(it.current);
         let row = h_flex().id(`pick-${i}`).h(ROW_H).px(8).gap(10).items_center().rounded(6).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); this.choose(i, cx); })
-          .child(div().w(12).flex_none().child(it.current ? icon("check", 12).text_color(t.accent) : div()))
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); this.choose(i, cx, { via: "click" }); })
+          .child(div().w(12).flex_none().child(current ? icon("check", 12).text_color(t.accent) : div()))
           .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(it.detail ?? ""))
           .when(Boolean(it.meta), (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(it.meta)));

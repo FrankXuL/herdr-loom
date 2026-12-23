@@ -2337,10 +2337,177 @@ export default class HerdrChat extends View {
   }
 
   openModelPicker(cx) {
+    let orchestratorDraft = null;
+    let pendingModel = null;
+    const isCurrent = (it) => {
+      const cur = this.store.state.model;
+      if (pendingModel && cur && cur.provider === pendingModel.provider && cur.id === pendingModel.id) {
+        pendingModel = null;
+      }
+      const target = pendingModel ?? cur;
+      return Boolean(target && target.provider === it.m.provider && target.id === it.m.id);
+    };
+    const buildSections = () => {
+      const s = this.store.state;
+      const caps = this.caps();
+      const busy = Boolean(this.store.working?.() || this.switchingControl || this.cloningSession);
+      const sections = [];
+      const orchestratorCap = caps?.orchestrator ?? null;
+      if (orchestratorCap?.active) {
+        const livePlanner = orchestratorCap.planner;
+        const liveExecutor = orchestratorCap.executor;
+        const selPlanner = orchestratorDraft?.planner ?? livePlanner;
+        const selExecutor = orchestratorDraft?.executor ?? liveExecutor;
+        const dirty = Boolean(orchestratorDraft)
+          && (String(selPlanner) !== String(livePlanner) || String(selExecutor) !== String(liveExecutor));
+        const orchestratorSwitching = this.switchingControl?.kind === "orchestrator";
+        const stageRole = (role, value, cx) => {
+          if (busy) return this.guardControlSwitch("Orchestrator", cx);
+          const next = { planner: selPlanner, executor: selExecutor, [role]: value };
+          orchestratorDraft = (String(next.planner) === String(livePlanner) && String(next.executor) === String(liveExecutor))
+            ? null
+            : next;
+          cx.notify();
+        };
+        const applyDraft = (cx) => {
+          if (!dirty) return;
+          if (!this.guardControlSwitch("Orchestrator", cx)) return;
+          const plannerChanged = String(selPlanner) !== String(livePlanner);
+          const executorChanged = String(selExecutor) !== String(liveExecutor);
+          const plannerTarget = (orchestratorCap.planners ?? []).find((opt) => String(opt.value) === String(selPlanner));
+          const executorTarget = (orchestratorCap.executors ?? []).find((opt) => String(opt.value) === String(selExecutor));
+          const onDone = (ok) => { if (ok) orchestratorDraft = null; };
+          if (plannerChanged && executorChanged && plannerTarget && executorTarget) {
+            this.switchOrchestratorPair(plannerTarget, executorTarget, cx, { onDone });
+          } else if (plannerChanged && plannerTarget) {
+            this.switchOrchestrator("planner", plannerTarget, cx, { onDone });
+          } else if (executorChanged && executorTarget) {
+            this.switchOrchestrator("executor", executorTarget, cx, { onDone });
+          }
+        };
+        sections.push({
+          id: "orchestrator-planner",
+          label: "Planner",
+          switching: orchestratorSwitching,
+          disabled: busy,
+          hint: dirty ? "Pending · 1 reload on Apply" : "Reloads Antigravity once on Apply",
+          secondaryAction: dirty && !orchestratorSwitching
+            ? { id: "orchestrator-reset", label: "Reset", onClick: (cx) => { orchestratorDraft = null; cx.notify(); } }
+            : null,
+          action: {
+            id: "orchestrator-apply",
+            label: orchestratorSwitching ? "Applying…" : "Apply",
+            primary: dirty && !busy,
+            disabled: !dirty || busy,
+            onClick: applyDraft,
+          },
+          options: (orchestratorCap.planners ?? []).map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            selected: String(opt.value) === String(selPlanner),
+            tip: `Stage Planner: ${opt.label}`,
+            onSelect: (cx) => stageRole("planner", opt.value, cx),
+          })),
+        });
+        sections.push({
+          id: "orchestrator-executor",
+          label: "Executor",
+          disabled: busy,
+          options: (orchestratorCap.executors ?? []).map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            selected: String(opt.value) === String(selExecutor),
+            tip: `Stage Executor: ${opt.label}`,
+            onSelect: (cx) => stageRole("executor", opt.value, cx),
+          })),
+        });
+      }
+      const levels = !orchestratorCap?.active ? (this.thinkingLevels?.() ?? []) : [];
+      if (levels.length > 0) {
+        const curLevel = s.thinking ?? "default";
+        sections.push({
+          id: "thinking",
+          label: "Thinking",
+          options: levels.map((level) => ({
+            value: level,
+            label: level,
+            selected: level === curLevel,
+            tip: `Thinking level: ${level}`,
+            onSelect: (cx) => { this.fire("set_thinking", { level }, cx); cx.notify(); },
+          })),
+        });
+      }
+      const contextCap = caps?.contextWindow ?? null;
+      if ((contextCap?.options?.length ?? 0) > 1) {
+        sections.push({
+          id: "contextWindow",
+          label: "Context window",
+          switching: this.switchingControl?.kind === "contextWindow",
+          disabled: busy,
+          options: contextCap.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            selected: String(opt.value) === String(contextCap.current),
+            tip: `Context window: ${opt.label}`,
+            onSelect: (cx) => {
+              if (String(opt.value) === String(contextCap.current)) return;
+              this.switchControl("contextWindow", { value: opt.value, label: opt.label }, cx);
+            },
+          })),
+        });
+      }
+      const runtimeCap = caps?.providerRuntime ?? null;
+      if ((runtimeCap?.options?.length ?? 0) > 1) {
+        sections.push({
+          id: "providerRuntime",
+          label: "Provider Runtime",
+          hint: "Internal execution backend",
+          switching: this.switchingControl?.kind === "providerRuntime",
+          disabled: busy,
+          options: runtimeCap.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            selected: String(opt.value) === String(runtimeCap.current),
+            tip: `${this.providerName()}'s internal execution backend, not the Chat's Primary Agent`,
+            onSelect: (cx) => {
+              if (String(opt.value) === String(runtimeCap.current)) return;
+              this.switchControl("providerRuntime", { value: opt.value, label: opt.label }, cx);
+            },
+          })),
+        });
+      }
+      const serviceTiers = caps?.serviceTiers ?? [];
+      if (serviceTiers.some((tier) => tier.id !== "default")) {
+        const curTier = s.serviceTier ?? "default";
+        sections.push({
+          id: "serviceTier",
+          label: "Speed",
+          options: serviceTiers.map((tier) => ({
+            value: tier.id,
+            label: tier.label ?? tier.id,
+            selected: tier.id === curTier,
+            tip: tier.description || `${tier.label ?? tier.id} service tier`,
+            onSelect: (cx) => { this.fire("set_service_tier", { tier: tier.id }, cx); cx.notify(); },
+          })),
+        });
+      }
+      return sections;
+    };
+    const hint = typeof keyHint === "function" ? keyHint("model") : null;
+    const tabLabel = (p) => (typeof modelTab === "function" ? modelTab(p) : p);
+    const picker = new Picker("model", "Model & settings", [], (it, cx, { via = "enter" } = {}) => {
+      orchestratorDraft = null;
+      pendingModel = { provider: it.m.provider, id: it.m.id };
+      this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
+      if (via === "enter") this.closePicker(cx);
+      else { this.debug.mark(); cx.notify(); }
+    }, { hint, loading: true, stayOpenOnClick: true, sections: buildSections, isCurrent });
+    this.openPicker(picker, cx);
+    if (this.picker !== picker) return;
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("models", {}, cx);
-        const cur = this.store.state.model;
+        if (this.picker !== picker) return;
         const models = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
         const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
           .map((m) => ({
@@ -2348,26 +2515,23 @@ export default class HerdrChat extends View {
             label: m.name || m.id,
             detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`,
             ...(m.meta ? { meta: String(m.meta) } : {}),
-            current: cur && cur.provider === m.provider && cur.id === m.id,
+            current: Boolean(this.store.state.model && this.store.state.model.provider === m.provider && this.store.state.model.id === m.id),
             m,
           }));
         // One tab per provider, after All, so a model is picked from one account at a
         // time. In id order: the agent lists its models in no order the tabs can keep.
         const providers = [...new Set(models.map((m) => m.provider))].sort();
-        const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: modelTab(p), provider: p }))];
-        const picker = new Picker("model", "Model", rows(null), (it, cx) => {
-          this.closePicker(cx);
-          this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
-        }, {
-          hint: keyHint("model"),
-          scopes: providers.length < 2 ? null
-            : {
-              labels: tabs.map((x) => x.label), index: 0,
-              onChange: (i, cx) => { picker.setItems(rows(tabs[i].provider), {}, cx); this.debug.mark(); },
-            },
-        });
-        this.openPicker(picker, cx);
+        const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: tabLabel(p), provider: p }))];
+        picker.scopes = providers.length < 2 ? null
+          : {
+            labels: tabs.map((x) => x.label), index: 0,
+            onChange: (i, cx) => { picker.setItems(rows(tabs[i].provider), {}, cx); this.debug.mark(); },
+          };
+        picker.setItems(rows(null), {}, cx);
+        this.debug.mark();
+        cx.notify();
       } catch (e) {
+        if (this.picker === picker) this.closePicker(cx);
         this.flash(`models: ${message(e)}`, cx);
       }
     });
@@ -2517,20 +2681,30 @@ export default class HerdrChat extends View {
   // optimistic composer entry is rolled back and the timeline stays clean.
   // Pending shows on the chip and in the flash line; a failed switch keeps the
   // previous option and reports the agent's visible error notice.
-  switchControl(kind, target, cx, { role = null } = {}) {
-    const title = kind === "orchestrator" ? `Orchestrator ${role}`
+  switchControl(kind, target, cx, { role = null, onDone = null } = {}) {
+    const isPair = kind === "orchestrator" && role === "pair";
+    const title = kind === "orchestrator" ? (isPair ? "Orchestrator" : `Orchestrator ${role}`)
       : kind === "contextWindow" ? "Context window"
       : "Provider Runtime";
     if (!this.guardControlSwitch(title, cx)) return;
-    const current = kind === "orchestrator"
-      ? this.orchestratorCapability()?.[role]
-      : this.caps()?.[kind]?.current;
-    if (current != null && String(current) === String(target.value)) {
-      return this.flash(`${title} is already ${target.label}`, cx);
+    if (isPair) {
+      const cap = this.orchestratorCapability();
+      if (cap && String(cap.planner) === String(target.planner) && String(cap.executor) === String(target.executor)) {
+        return this.flash(`${title} is already ${target.label}`, cx);
+      }
+    } else {
+      const current = kind === "orchestrator"
+        ? this.orchestratorCapability()?.[role]
+        : this.caps()?.[kind]?.current;
+      if (current != null && String(current) === String(target.value)) {
+        return this.flash(`${title} is already ${target.label}`, cx);
+      }
     }
-    const commandText = kind === "orchestrator"
-      ? `/orchestrator ${role} ${target.value}`
-      : kind === "contextWindow" ? `/context-window ${target.value}` : `/runtime ${target.value}`;
+    const commandText = isPair
+      ? `/orchestrator pair ${target.planner} | ${target.executor}`
+      : kind === "orchestrator"
+        ? `/orchestrator ${role} ${target.value}`
+        : kind === "contextWindow" ? `/context-window ${target.value}` : `/runtime ${target.value}`;
     this.switchingControl = { kind, title, ...(role ? { role } : {}), value: target.value, label: target.label };
     this.flash(`Switching ${title.toLowerCase()} to ${target.label}…`, cx);
     this.debug.mark();
@@ -2543,7 +2717,8 @@ export default class HerdrChat extends View {
         // `external`: the host never hands this text back to the composer when
         // it answers `pending` and the switch then fails.
         await this.req("send", { text: commandText, source: "external" }, cx, { timeout: 40_000 });
-        failure = await this.awaitControlSwitch(kind, target.value, known, cx, role);
+        const expected = isPair ? { planner: target.planner, executor: target.executor } : target.value;
+        failure = await this.awaitControlSwitch(kind, expected, known, cx, role);
       } catch (e) {
         const notice = this.store.items.find((it) => it.kind === "notice" && it.level === "error" && !known.has(it.id));
         failure = notice
@@ -2554,6 +2729,7 @@ export default class HerdrChat extends View {
         this.debug.mark();
         cx.notify();
       }
+      onDone?.(!failure, cx);
       if (!failure) this.flash(`${title}: ${target.label}`, cx);
       else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx);
     });
@@ -2566,7 +2742,9 @@ export default class HerdrChat extends View {
       if (notice) return { message: notice.text ?? "the agent rejected the switch", visible: true };
       const cap = kind === "orchestrator" ? this.caps()?.orchestrator : this.caps()?.[kind];
       if (kind === "orchestrator") {
-        if (cap && role && String(cap[role]) === String(value)) return null;
+        if (role === "pair" && value && typeof value === "object") {
+          if (cap && String(cap.planner) === String(value.planner) && String(cap.executor) === String(value.executor)) return null;
+        } else if (cap && role && String(cap[role]) === String(value)) return null;
       } else if (cap && String(cap.current) === String(value)) return null;
       await cx.sleep(120);
     }
@@ -2579,8 +2757,35 @@ export default class HerdrChat extends View {
     const cap = this.orchestratorCapability();
     if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx);
     if (!rest) return this.openOrchestratorPicker(cx);
+    const pairMatch = /^pair(?:\s+([\s\S]+))?$/i.exec(rest);
+    if (pairMatch) {
+      const parts = (pairMatch[1] ?? "").split("|").map((part) => part.trim());
+      if (parts.length !== 2 || !parts[0] || !parts[1]) {
+        return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx);
+      }
+      if (!this.guardControlSwitch("Orchestrator", cx)) return;
+      const planners = cap.planners ?? [];
+      const executors = cap.executors ?? [];
+      const plannerTarget = this.resolveOptionValue(planners, parts[0]);
+      if (!plannerTarget) {
+        return this.flash(`Unknown Orchestrator planner "${parts[0]}": choose ${planners.map((option) => option.label).join(", ")}`, cx);
+      }
+      const executorTarget = this.resolveOptionValue(executors, parts[1]);
+      if (!executorTarget) {
+        return this.flash(`Unknown Orchestrator executor "${parts[1]}": choose ${executors.map((option) => option.label).join(", ")}`, cx);
+      }
+      const plannerChanged = String(cap.planner) !== String(plannerTarget.value);
+      const executorChanged = String(cap.executor) !== String(executorTarget.value);
+      if (!plannerChanged && !executorChanged) {
+        return this.flash(`The Orchestrator pair is already ${plannerTarget.label} → ${executorTarget.label}`, cx);
+      }
+      if (plannerChanged && executorChanged) return this.switchOrchestratorPair(plannerTarget, executorTarget, cx);
+      return plannerChanged
+        ? this.switchOrchestrator("planner", plannerTarget, cx)
+        : this.switchOrchestrator("executor", executorTarget, cx);
+    }
     const roleMatch = /^(planner|executor)(?:\s+([\s\S]+))?$/i.exec(rest);
-    if (!roleMatch) return this.flash("Usage: /orchestrator [planner|executor] [model]", cx);
+    if (!roleMatch) return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx);
     const role = roleMatch[1].toLowerCase();
     const value = (roleMatch[2] ?? "").trim();
     if (!value) return this.openOrchestratorPicker(cx, { role });
@@ -2633,8 +2838,17 @@ export default class HerdrChat extends View {
     this.openPicker(picker, cx);
   }
 
-  switchOrchestrator(role, target, cx) {
-    return this.switchControl("orchestrator", target, cx, { role });
+  switchOrchestrator(role, target, cx, opts = {}) {
+    return this.switchControl("orchestrator", target, cx, { role, ...opts });
+  }
+
+  switchOrchestratorPair(plannerTarget, executorTarget, cx, opts = {}) {
+    return this.switchControl("orchestrator", {
+      value: `${plannerTarget.value}|${executorTarget.value}`,
+      planner: plannerTarget.value,
+      executor: executorTarget.value,
+      label: `${plannerTarget.label} → ${executorTarget.label}`,
+    }, cx, { role: "pair", ...opts });
   }
 
   // A whole-session clone (ACP session/fork): this Chat moves into the copy,
@@ -3409,7 +3623,7 @@ export default class HerdrChat extends View {
       case "chip:thinking": return this.openThinkingPicker(cx);
       case "chip:serviceTier": return this.activateServiceTier(cx);
       case "chip:permission": return this.openModePicker(cx);
-      case "chip:context": return this.openContextWindowPicker(cx);
+      case "chip:context": return this.openModelPicker(cx);
       case "chip:runtime": return this.openProviderRuntimePicker(cx);
       case "chip:orchestrator": return this.openOrchestratorPicker(cx);
       case "chip:autoDelegate": return this.toggleAutoDelegation(!this.autonomous?.isEnabled(), cx);
@@ -4658,10 +4872,12 @@ export default class HerdrChat extends View {
 function pickerDump(pk) {
   const items = pk.items();
   const top = items.slice(0, 12);
+  const sections = pk.sections?.() ?? [];
   return {
     kind: pk.kind, sel: pk.sel, top: pk.top ?? 0, count: items.length, hint: pk.hint,
     items: top.map((x) => x.value), labels: top.map((x) => x.label), metas: top.map((x) => x.meta ?? null),
     scope: pk.scopes?.index ?? null, scopeLabels: pk.scopes?.labels ?? null, loading: pk.loading, stale: pk.stale, progress: pk.progress,
+    ...(sections.length ? { sections: sections.map((sec) => ({ id: sec.id, selected: sec.options?.find((opt) => opt.selected)?.value ?? null })) } : {}),
   };
 }
 

@@ -52,10 +52,18 @@ class FakeElement {
   constructor(kind = "element") { this.kind = kind; this.nodes = []; }
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
+  min_h(value) { this.minHeight = value; return this; }
   px(value) { this.paddingX = value; return this; }
+  py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
   items_center() { return this; }
+  flex_wrap() { this.wraps = true; return this; }
+  border_1() { this.bordered = true; return this; }
+  border_t_1() { this.borderTop = true; return this; }
+  border_color(value) { this.borderColor = value; return this; }
+  font_medium() { this.fontMedium = true; return this; }
   rounded(value) { this.radius = value; return this; }
+  size(value) { this.iconSize = value; return this; }
   text_size(value) { this.textSize = value; return this; }
   text_color(value) { this.color = value; return this; }
   flex_none() { return this; }
@@ -76,6 +84,7 @@ class FakeElement {
 
 function footerFixture() {
   const statusWidth = block(chromeSource, "const STATUS_MAX = 28;", "function ring(");
+  const ring = block(chromeSource, "function ring(", "function chipEl(");
   const chipHelpers = block(chromeSource, "function chipEl(", "function surface(");
   const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
     .replaceAll("export function", "function");
@@ -85,7 +94,7 @@ function footerFixture() {
   return new Function(
     "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money",
     "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "statusesPopover",
-    `${statusWidth}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
+    `${statusWidth}\n${ring}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
   )(
     makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
@@ -120,7 +129,7 @@ const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", ac
 test("the footer chip really renders for a top-level Chat and disappears on Peek or a promoted tab", () => {
   const { footerControls } = footerFixture();
   const makeView = (auto) => ({
-    store: { state: { model: { name: "Codex" }, capabilities: { providerRuntime: { options: [{ id: "acp" }, { id: "api" }], current: "acp" }, contextWindow: { options: [{ size: 200_000 }, { size: 1_000_000 }], current: 200_000 } } } },
+    store: { state: { model: { name: "Codex" }, usage: { percent: 25, contextTokens: 50_000, contextWindow: 200_000 }, capabilities: { providerRuntime: { options: [{ id: "acp" }, { id: "api" }], current: "acp" }, contextWindow: { options: [{ size: 200_000 }, { size: 1_000_000 }], current: 200_000 } } } },
     providerId: () => "codex",
     providerName: () => "Codex",
     autoDelegateInfo: () => auto,
@@ -134,10 +143,11 @@ test("the footer chip really renders for a top-level Chat and disappears on Peek
     const rendered = footerControls(view, theme, { width });
     const chip = rendered.nodes.find((node) => node?.idValue === "chip-auto-delegate");
     assert.ok(chip, `the top-level Chat shows its chip at ${width}px`);
+    assert.ok(chip.bordered, "Auto toggle is rendered as a pill");
     assert.match(chip.tooltipText, /Autonomous delegation on/);
     assert.match(chip.tooltipText, /7\/10 runs left in this Chat/);
-    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-runtime"), "MyFlicker runtime chip survives");
-    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-context"), "the context chip survives");
+    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-model"), "unified model pill survives");
+    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-context"), "the context telemetry survives");
     assert.equal(textIn(chip).includes("Auto 7"), width >= 250, "tiny tiers collapse to an icon");
   }
 

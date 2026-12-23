@@ -573,7 +573,7 @@ export class Composer {
     let wrap = div().id("composer-box").w_full().min_w(0).key_context(this.context());
     for (const a of ACTIONS) wrap = wrap.on_action(a, (_e, cx) => c.action(a, cx));
     if (PLATFORM.pasteChords.length) wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx));
-    wrap = wrap.child(Textarea.new(this.ta).w_full().px(14).pt(12).pb(4).text_size(14).text_color(t.foreground).bg(alpha(t.background, 0))
+    wrap = wrap.child(Textarea.new(this.ta).w_full().px(14).pt(12).pb(8).text_size(14).text_color(t.foreground).bg(alpha(t.background, 0))
       .token((tok, _cx) => this.pillEl(tok, t)));
     const recoveries = this.recoveries.map((draft) => {
       const failed = draft.status === "failed";
@@ -604,8 +604,9 @@ export class Composer {
       .child(wrap)
       .when(quotes.length > 0, (e) => e.child(h_flex().px(12).pt(8).pb(2).gap(6).flex_wrap().children(quotes)))
       .when(chips.length > 0, (e) => e.child(h_flex().px(12).pb(6).gap(6).flex_wrap().children(chips)))
-      .child(h_flex().h(42).pl(8).pr(6).gap(4).items_center()
-        .child(h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden().child(c.footer ?? div())) // clips, never under the button
+      .child(h_flex().min_h(40).pl(10).pr(8).py(6).gap(8).items_end()
+        .border_t_1().border_color(alpha(t.border, 0.45))
+        .child(h_flex().flex_1().min_w(0).items_center().child(c.footer ?? div()))
         .child(btn));
   }
 

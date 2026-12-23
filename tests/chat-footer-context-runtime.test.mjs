@@ -27,9 +27,16 @@ class FakeElement {
 
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
+  min_h(value) { this.minHeight = value; return this; }
   px(value) { this.paddingX = value; return this; }
+  py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
   items_center() { return this; }
+  flex_wrap() { this.wraps = true; return this; }
+  border_1() { this.bordered = true; return this; }
+  border_t_1() { this.borderTop = true; return this; }
+  border_color(value) { this.borderColor = value; return this; }
+  font_medium() { this.fontMedium = true; return this; }
   rounded(value) { this.radius = value; return this; }
   size(value) { this.iconSize = value; return this; }
   text_size(value) { this.textSize = value; return this; }
@@ -39,7 +46,7 @@ class FakeElement {
   min_w(value) { this.minWidth = value; return this; }
   max_w(value) { this.maxWidth = value; return this; }
   truncate() { return this; }
-  overflow_hidden() { return this; }
+  overflow_hidden() { this.clipped = true; return this; }
   cursor_pointer() { return this; }
   hover(handler) { this.hoverHandler = handler; return this; }
   on_click(handler) { this.clickHandler = handler; return this; }
@@ -101,12 +108,12 @@ const providerRuntime = {
     { value: "claude", label: "Claude Code" },
   ],
 };
-const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", ansi1: "ansi1" };
+const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", ansi1: "ansi1", border: "border", raised: "raised", accent: "accent" };
 
-function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, switchingControl = null }) {
+function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, thinking = null, serviceTier = null, switchingControl = null }) {
   const { footerControls } = footerHarness();
   const view = {
-    store: { state: { model, capabilities: caps, usage, telemetry } },
+    store: { state: { model, thinking, serviceTier, capabilities: caps, usage, telemetry } },
     providerId: () => "myflicker",
     providerName: () => "MyFlicker",
     control: (name) => { view.lastControl = name; },
@@ -120,73 +127,74 @@ function footer({ width, usage = null, telemetry = null, caps = { contextWindow,
 
 const chip = (rendered, id) => rendered.nodes.find((child) => child?.idValue === id);
 
-test("the context chip shows the active window before turn 1 and opens a picker", () => {
+test("the unified model pill holds window and Provider Runtime while telemetry stays subtle", () => {
   for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
-    const { rendered, view } = footer({ width });
+    const { rendered, view } = footer({
+      width,
+      model: { name: "wanqing/deepseek-v4-1-flash-public", provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public" },
+      thinking: "high",
+      caps: { thinkingLevels: ["low", "high"], contextWindow, providerRuntime },
+    });
+    assert.equal(rendered.wraps, true, `${tier} footer wraps instead of clipping`);
+    assert.equal(rendered.clipped, undefined, `${tier} footer never sets overflow_hidden`);
+    assert.equal(chip(rendered, "chip-thinking"), undefined, `${tier} consolidates thinking into chip-model`);
+    assert.equal(chip(rendered, "chip-runtime"), undefined, `${tier} consolidates Provider Runtime into chip-model`);
+    assert.equal(chip(rendered, "chip-context"), undefined, `${tier} hides context telemetry before turn 1`);
+    const modelChip = chip(rendered, "chip-model");
+    assert.ok(modelChip?.bordered, `${tier} styles chip-model as a bordered pill`);
+    const summaryVisible = tier === "md" || tier === "full";
+    if (summaryVisible) {
+      assert.match(textIn(modelChip), /wanqing\/deepseek-v4-1-flash-public/, `${tier} preserves the full model prefix`);
+      assert.match(textIn(modelChip), /high/, `${tier} includes thinking level in chip-model`);
+      assert.match(textIn(modelChip), /1M/, `${tier} includes context window in chip-model`);
+      assert.match(textIn(modelChip), /Codex/, `${tier} includes Provider Runtime in chip-model`);
+    }
+    assert.match(modelChip.tooltipText, /Provider Runtime: Codex/);
+    assert.match(modelChip.tooltipText, /internal execution backend/);
+    assert.match(modelChip.tooltipText, /not the Chat's Primary Agent/);
+    assert.match(modelChip.tooltipText, /Context window: 1M/);
+    assert.match(modelChip.tooltipText, /\/context-window/);
+    modelChip.clickHandler(null, {});
+    assert.equal(view.lastControl, "chip:model");
+    assert.deepEqual(view.footerChips, ["model"]);
+  }
+});
+
+test("the context telemetry chip stays subtle once usage arrives and opens the unified configurator", () => {
+  const usage = { contextTokens: 200_000, contextWindow: 1_000_000, percent: 20 };
+  for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
+    const { rendered, view } = footer({ width, usage });
     const context = chip(rendered, "chip-context");
-    assert.ok(context, `${tier} renders the context chip before any usage`);
-    assert.equal(textIn(context), "1M", `${tier} shows the active window before turn 1`);
-    assert.equal(context.nodes.some((node) => node?.kind === "svg"), false, `${tier} draws no ring without usage`);
-    assert.ok(context.clickHandler, `${tier} opens the context window picker when options are exposed`);
+    assert.ok(context, `${tier} renders subtle context telemetry once usage arrives`);
+    assert.equal(context.bordered, undefined, `${tier} keeps telemetry borderless`);
+    assert.ok(context.nodes.some((node) => node?.kind === "svg"), `${tier} draws the usage ring`);
+    assert.doesNotMatch(textIn(context), /1M/, `${tier} avoids repeating window size in telemetry`);
+    const pctShown = tier === "md" || tier === "full";
+    assert.equal(textIn(context).includes("20%"), pctShown, `${tier} shows percentage on md/full`);
+    assert.ok(context.clickHandler, `${tier} opens configurator when window is selectable`);
     context.clickHandler(null, {});
     assert.equal(view.lastControl, "chip:context");
-    assert.match(context.tooltipText, /token window/);
     assert.match(context.tooltipText, /\/context-window/);
     assert.equal(view.footerChips.includes("context"), true);
   }
 });
 
-test("the context chip renders ring + % · window once usage arrives", () => {
-  const usage = { contextTokens: 200_000, contextWindow: 1_000_000, percent: 20 };
-  for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
-    const { rendered } = footer({ width, usage });
-    const context = chip(rendered, "chip-context");
-    assert.ok(context.nodes.some((node) => node?.kind === "svg"), `${tier} draws the usage ring`);
-    assert.match(textIn(context), /1M/, `${tier} keeps the window label`);
-    const pctShown = tier === "md" || tier === "full";
-    assert.equal(textIn(context).includes("20%"), pctShown, `${tier} abbreviates the percentage`);
-    if (pctShown) assert.match(textIn(context), /20%\s*·\s*1M/);
-  }
-});
-
-test("the Provider Runtime chip is compact across xs/sm/md/full and opens its picker", () => {
-  for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
-    const { rendered, view } = footer({ width });
-    const runtime = chip(rendered, "chip-runtime");
-    assert.ok(runtime, `${tier} renders the Provider Runtime chip`);
-    assert.equal(runtime.nodes.find((node) => node?.kind === "icon")?.iconName, "terminal");
-    const labelShown = tier === "md" || tier === "full";
-    assert.equal(textIn(runtime).includes("Codex"), labelShown, `${tier} collapses the runtime label`);
-    assert.ok(runtime.clickHandler, `${tier} opens the runtime picker`);
-    runtime.clickHandler(null, {});
-    assert.equal(view.lastControl, "chip:runtime");
-    assert.match(runtime.tooltipText, /Provider Runtime: Codex/);
-    assert.match(runtime.tooltipText, /internal execution backend/);
-    assert.match(runtime.tooltipText, /not the Chat's Primary Agent/);
-    assert.equal(view.footerChips.includes("runtime"), true);
-  }
-});
-
-test("without selectable values the chips stay read-only and the runtime chip is absent", () => {
+test("without selectable values context telemetry is read-only and Provider Runtime is omitted", () => {
   const caps = { contextWindow: { current: 1_000_000, label: "1M", options: [] }, providerRuntime: null };
-  const { rendered, view } = footer({ width: 600, caps });
+  const { rendered } = footer({ width: 600, caps, usage: { contextTokens: 100_000, contextWindow: 1_000_000, percent: 10 } });
   const context = chip(rendered, "chip-context");
   assert.ok(context);
-  assert.equal(context.clickHandler, undefined, "a read-only window keeps the old behavior");
-  assert.equal(chip(rendered, "chip-runtime"), undefined);
-  assert.equal(view.footerChips.includes("runtime"), false);
+  assert.equal(context.clickHandler, undefined, "read-only window stays non-interactive");
+  assert.doesNotMatch(chip(rendered, "chip-model").tooltipText, /Provider Runtime:/);
 });
 
-test("a pending switch shows a spinner and an active chip", () => {
-  const runtime = footer({ width: 600, switchingControl: { kind: "providerRuntime", value: "codex", label: "Codex" } });
-  const runtimeChip = chip(runtime.rendered, "chip-runtime");
-  assert.equal(runtimeChip.nodes.find((node) => node?.kind === "icon")?.iconName, "spinner");
-  assert.equal(runtimeChip.background, theme.hover);
-
-  const context = footer({ width: 600, switchingControl: { kind: "contextWindow", value: "1000000", label: "1M" } });
-  const contextChip = chip(context.rendered, "chip-context");
-  assert.equal(contextChip.nodes.find((node) => node?.kind === "icon")?.iconName, "spinner");
-  assert.equal(contextChip.background, theme.hover);
+test("a pending control switch shows a spinner and active styling on chip-model", () => {
+  for (const kind of ["providerRuntime", "contextWindow", "orchestrator"]) {
+    const res = footer({ width: 600, switchingControl: { kind, value: "x", label: "X" } });
+    const modelChip = chip(res.rendered, "chip-model");
+    assert.equal(modelChip.nodes.find((node) => node?.kind === "icon")?.iconName, "spinner", `${kind} shows spinner`);
+    assert.equal(modelChip.background, theme.hover, `${kind} marks chip-model active`);
+  }
 });
 
 function chatFixture({ caps = { contextWindow, providerRuntime: { ...providerRuntime, current: "myflicker", label: "MyFlicker" } }, working = false } = {}) {
@@ -434,80 +442,68 @@ const orchestratorCaps = () => ({
   providerRuntime,
 });
 
-test("active Orchestrator hides the thinking chip and renders the pair chip across width tiers", () => {
+test("active Orchestrator renders unified summary without duplicating Neon or standalone thinking", () => {
   for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
     const { rendered, view } = footer({
       width,
       caps: orchestratorCaps(),
       model: { name: "Orchestrator (Neon)" },
     });
-    assert.equal(chip(rendered, "chip-thinking"), undefined, `${tier} hides the standalone thinking chip`);
-    const pair = chip(rendered, "chip-orchestrator");
-    assert.ok(pair, `${tier} renders the compact Orchestrator pair chip`);
-    assert.equal(pair.nodes.find((node) => node?.kind === "icon")?.iconName, "sparkles");
-    assert.ok(pair.clickHandler, `${tier} opens the Orchestrator picker`);
-    pair.clickHandler(null, {});
-    assert.equal(view.lastControl, "chip:orchestrator");
-    assert.match(pair.tooltipText, /Planner.*Gemini Neon High/);
-    assert.match(pair.tooltipText, /Executor.*Gemini Helium High/);
-    assert.match(pair.tooltipText, /\/orchestrator/);
-    assert.equal(view.footerChips.includes("orchestrator"), true);
-    const label = textIn(pair);
-    if (tier === "xs" || tier === "sm") {
-      assert.doesNotMatch(label, /Neon|Helium/, `${tier} collapses the pair chip to its icon`);
-      const labelNode = pair.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && /Neon|Helium/.test(child)));
-      assert.equal(labelNode, undefined, `${tier} renders no pair label`);
+    assert.equal(chip(rendered, "chip-thinking"), undefined, `${tier} hides standalone thinking`);
+    assert.equal(chip(rendered, "chip-orchestrator"), undefined, `${tier} merges Orchestrator into chip-model`);
+    const modelChip = chip(rendered, "chip-model");
+    assert.ok(modelChip, `${tier} renders unified chip-model`);
+    modelChip.clickHandler(null, {});
+    assert.equal(view.lastControl, "chip:model");
+    assert.match(modelChip.tooltipText, /Planner.*Gemini Neon High/);
+    assert.match(modelChip.tooltipText, /Executor.*Gemini Helium High/);
+    assert.match(modelChip.tooltipText, /\/orchestrator/);
+    const label = textIn(modelChip);
+    if (tier === "xs") {
+      assert.doesNotMatch(label, /Orch|Neon|Helium/);
+    } else if (tier === "sm") {
+      assert.equal(label, "Orch Neon");
+    } else if (tier === "md") {
+      assert.equal(label, "Orchestrator·Neon → Helium");
     } else {
-      const display = tier === "md" ? "Neon → Helium" : "Neon High → Helium High";
-      assert.equal(label, display);
-      const labelNode = pair.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && /Neon|Helium/.test(child)));
-      const maxWidth = tier === "md" ? 110 : 160;
-      assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} constrains the pair label to the width budget`);
-      assert.ok(labelNode?.maxWidth >= [...display].length * 6.8, `${tier} gives the pair label enough room without clipping`);
+      assert.equal(label, "Orchestrator·Neon High → Helium High");
     }
   }
 });
 
-test("inactive Orchestrator keeps the thinking chip and shows no pair chip", () => {
+test("inactive Orchestrator shows thinking inside chip-model without Orchestrator pair", () => {
   const caps = { thinkingLevels: ["high"], orchestrator: { ...orchestrator, active: false } };
-  const { rendered, view } = footer({ width: 600, caps });
-  assert.ok(chip(rendered, "chip-thinking"));
+  const { rendered } = footer({ width: 600, caps, thinking: "high" });
+  const modelChip = chip(rendered, "chip-model");
+  assert.match(textIn(modelChip), /high/);
+  assert.doesNotMatch(textIn(modelChip), /Orchestrator|→/);
+  assert.equal(chip(rendered, "chip-thinking"), undefined);
   assert.equal(chip(rendered, "chip-orchestrator"), undefined);
-  assert.equal(view.footerChips.includes("thinking"), true);
 });
 
 test("narrow model-chip formatting shortens Orchestrator variants cleanly", () => {
   const neon = footer({ width: 250, model: { name: "Orchestrator (Neon)" } });
-  const neonText = textIn(chip(neon.rendered, "chip-model"));
-  assert.equal(neonText, "Orch Neon");
+  assert.equal(textIn(chip(neon.rendered, "chip-model")), "Orch Neon");
   const carbon = footer({ width: 250, model: { name: "Orchestrator (Carbon)" } });
   assert.equal(textIn(chip(carbon.rendered, "chip-model")), "Orch Carbon");
   const claude = footer({ width: 250, model: { name: "Claude Haiku 4.5" } });
   assert.equal(textIn(chip(claude.rendered, "chip-model")), "Haiku 4.5");
 
-  for (const [width, tier, maxWidth] of [[250, "sm", 80], [400, "md", 120]]) {
-    const rendered = footer({ width, model: { name: "Orchestrator (Carbon)" } });
-    const modelChip = chip(rendered.rendered, "chip-model");
-    assert.equal(textIn(modelChip), "Orch Carbon", `${tier} shortens Orchestrator variant names`);
-    const labelNode = modelChip.nodes.find((node) => node?.nodes?.some?.((child) => child === "Orch Carbon"));
-    assert.ok(labelNode?.maxWidth <= maxWidth, `${tier} keeps the model label in its budget`);
-    assert.ok(labelNode?.maxWidth >= "Orch Carbon".length * 6.8, `${tier} does not truncate "Orch Carbon"`);
-  }
   for (const [label, expected] of [
-    ["4 Neon High → 4 Hydrogen High", "Neon → Hydrogen"],
-    ["4.6 Opus → 3.7 Sonnet", "Opus → Sonnet"],
-    ["3.1 Pro Neon → Helium High", "Neon → Helium"],
+    ["4 Neon High → 4 Hydrogen High", "Orchestrator·Neon → Hydrogen"],
+    ["4.6 Opus → 3.7 Sonnet", "Orchestrator·Opus → Sonnet"],
+    ["3.1 Pro Neon → Helium High", "Orchestrator·Neon → Helium"],
   ]) {
     const rendered = footer({
       width: 400,
       caps: { ...orchestratorCaps(), orchestrator: { ...orchestrator, label } },
       model: { name: "Orchestrator (Neon)" },
     });
-    assert.equal(textIn(chip(rendered.rendered, "chip-orchestrator")), expected, `md shortens "${label}" by model family`);
+    assert.equal(textIn(chip(rendered.rendered, "chip-model")), expected, `md shortens "${label}" by model family`);
   }
 });
 
-test("sm chips are icon-only with full tooltips and account for their width", () => {
+test("sm chips stay compact and reserve width before showing inline rate", () => {
   const caps = {
     thinkingLevels: ["high"],
     orchestrator,
@@ -518,24 +514,19 @@ test("sm chips are icon-only with full tooltips and account for their width", ()
   };
   const { rendered } = footer({ width: 250, caps, model: { name: "Orchestrator (Carbon)" } });
   assert.equal(textIn(chip(rendered, "chip-model")), "Orch Carbon");
-  for (const id of ["chip-orchestrator", "chip-runtime", "chip-service-tier", "chip-permission"]) {
-    const item = chip(rendered, id);
-    assert.ok(item, `sm renders ${id}`);
-    assert.ok(item.nodes.some((node) => node?.kind === "icon"), `${id} keeps its icon on sm`);
-    const labelNode = item.nodes.find((node) => node?.nodes?.some?.((child) => typeof child === "string" && child.trim().length > 0));
-    assert.equal(labelNode, undefined, `${id} collapses its label to the tooltip on sm`);
-    assert.ok(item.tooltipText, `${id} keeps its full tooltip on sm`);
-  }
-  assert.equal(chip(rendered, "chip-orchestrator").nodes.length, 1, "sm chip-orchestrator omits the empty chevron child");
-
-  const xs = footer({ width: 180, caps, model: { name: "Orchestrator (Carbon)" } });
-  assert.equal(chip(xs.rendered, "chip-orchestrator").nodes.length, 1, "xs chip-orchestrator omits the empty chevron child");
+  const perm = chip(rendered, "chip-permission");
+  assert.ok(perm?.bordered, "sm keeps permission pill");
+  assert.equal(perm.nodes.length, 1, "sm collapses permission label to icon");
+  assert.equal(chip(rendered, "chip-orchestrator"), undefined);
+  assert.equal(chip(rendered, "chip-runtime"), undefined);
+  assert.equal(chip(rendered, "chip-service-tier"), undefined);
 
   const telemetry = { rate: 42 };
-  const withoutOrch = footer({ width: 360, telemetry, caps: { contextWindow, providerRuntime: null }, model: { name: "Orchestrator (Carbon)" } });
-  const withOrch = footer({ width: 360, telemetry, caps: { contextWindow, providerRuntime: null, orchestrator }, model: { name: "Orchestrator (Carbon)" } });
-  assert.match(textIn(chip(withoutOrch.rendered, "chip-context")), /42 tok\/s/, "rate fits without the Orchestrator chip");
-  assert.doesNotMatch(textIn(chip(withOrch.rendered, "chip-context")), /tok\/s/, "Orchestrator chip width hides the rate before overflowing");
+  const usage = { contextTokens: 100_000, contextWindow: 1_000_000, percent: 10 };
+  const withoutOrch = footer({ width: 340, usage, telemetry, caps: { contextWindow, providerRuntime: null }, model: { name: "Model" } });
+  const withOrch = footer({ width: 340, usage, telemetry, caps: { contextWindow, providerRuntime: null, orchestrator }, model: { name: "Orchestrator (Carbon)" } });
+  assert.match(textIn(chip(withoutOrch.rendered, "chip-context")), /42 tok\/s/, "rate fits without the Orchestrator summary");
+  assert.doesNotMatch(textIn(chip(withOrch.rendered, "chip-context")), /tok\/s/, "Orchestrator summary width hides the rate before overflowing");
 });
 
 test("/orchestrator is a client command and opens a two-tab Planner/Executor picker", async () => {
@@ -680,5 +671,85 @@ test("awaitControlSwitch ignores stale error notices and resolves on the new Orc
     conflict.chat, "orchestrator", "gemini-carbon-high", new Set(), conflict.cx, "planner",
   );
   assert.deepEqual(conflictFailure, { message: "Orchestrator reload failed", visible: true }, "a new error notice wins over a stale matching capability");
+});
+
+test("/orchestrator pair client command sends one atomic pair switch and awaits both roles", async () => {
+  const { chat, calls, flashes, cx } = chatFixture({ caps: orchestratorCaps() });
+  chat.clientCommand("orchestrator", "pair gemini-carbon-high | gemini-hydrogen-high", cx);
+  assert.equal(chat.switchingControl?.kind, "orchestrator");
+  assert.equal(chat.switchingControl?.role, "pair");
+  assert.deepEqual(calls, [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]]);
+  await flush();
+  assert.equal(chat.switchingControl, null);
+  assert.match(flashes.at(-1), /Orchestrator: Gemini Carbon High → Gemini Hydrogen High/);
+
+  const awaiting = chatFixture({ caps: orchestratorCaps() });
+  delete awaiting.chat.awaitControlSwitch;
+  awaiting.chat.store.state.capabilities.orchestrator = { ...orchestrator, planner: "gemini-carbon-high", executor: "gemini-hydrogen-high" };
+  assert.equal(
+    await Object.getPrototypeOf(awaiting.chat).awaitControlSwitch.call(
+      awaiting.chat, "orchestrator", { planner: "gemini-carbon-high", executor: "gemini-hydrogen-high" }, new Set(), awaiting.cx, "pair",
+    ),
+    null,
+  );
+});
+
+test("unified openModelPicker opens synchronously, keeps open on click, closes on Enter, and stages Orchestrator pair", async () => {
+  const mf = chatFixture({
+    caps: { thinkingLevels: ["low", "high"], contextWindow, providerRuntime },
+  });
+  mf.chat.store.state.model = { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public" };
+  mf.chat.store.state.thinking = "high";
+  mf.chat.req = async (op, args) => {
+    mf.calls.push([op, args]);
+    if (op === "models") {
+      return {
+        models: [
+          { provider: "myflicker", id: "wanqing/deepseek-v4-1-flash-public", name: "wanqing/deepseek-v4-1-flash-public", enabled: true },
+          { provider: "myflicker", id: "wanqing/glm-5", name: "wanqing/glm-5", enabled: true },
+        ],
+      };
+    }
+  };
+  mf.chat.openModelPicker(mf.cx);
+  assert.equal(mf.opened.length, 1, "opens synchronously before models RPC returns");
+  assert.equal(mf.opened[0].kind, "model");
+  assert.equal(mf.opened[0].options.stayOpenOnClick, true);
+  assert.deepEqual(mf.opened[0].options.sections().map((s) => s.id), ["thinking", "contextWindow", "providerRuntime"]);
+  await flush();
+  assert.equal(mf.opened[0].items[0].label, "wanqing/deepseek-v4-1-flash-public", "preserves full model prefix");
+
+  // Click keeps configurator open.
+  mf.opened[0].onChoose(mf.opened[0].items[1], mf.cx, { via: "click" });
+  assert.equal(mf.chat.picker, mf.opened[0], "row click keeps unified configurator open");
+  assert.deepEqual(mf.calls.at(-1), ["set_model", { provider: "myflicker", modelId: "wanqing/glm-5" }]);
+
+  // Enter closes configurator.
+  mf.opened[0].onChoose(mf.opened[0].items[0], mf.cx, { via: "enter" });
+  assert.equal(mf.chat.picker, null, "Enter closes unified configurator");
+
+  // Orchestrator staging fires 0 sends until Apply, then sends 1 atomic pair command.
+  const agy = chatFixture({ caps: orchestratorCaps() });
+  agy.chat.req = async (op, args) => {
+    agy.calls.push([op, args]);
+    if (op === "models") return { models: [{ provider: "antigravity", id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", enabled: true }] };
+  };
+  agy.chat.openModelPicker(agy.cx);
+  await flush();
+  let sections = agy.opened[0].options.sections();
+  assert.deepEqual(sections.map((s) => s.id), ["orchestrator-planner", "orchestrator-executor", "contextWindow", "providerRuntime"]);
+  assert.equal(sections[0].action.disabled, true);
+  sections[0].options.find((o) => o.value === "gemini-carbon-high").onSelect(agy.cx);
+  sections = agy.opened[0].options.sections();
+  sections[1].options.find((o) => o.value === "gemini-hydrogen-high").onSelect(agy.cx);
+  assert.equal(agy.calls.filter(([op]) => op === "send").length, 0, "staging pills sends nothing before Apply");
+  sections = agy.opened[0].options.sections();
+  assert.equal(sections[0].action.disabled, false);
+  assert.ok(sections[0].secondaryAction, "Reset appears while draft differs");
+  sections[0].action.onClick(agy.cx);
+  await flush();
+  const sends = agy.calls.filter(([op]) => op === "send");
+  assert.deepEqual(sends, [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]]);
+  assert.equal(agy.opened[0].options.sections()[0].action.disabled, true, "draft clears after successful apply");
 });
 

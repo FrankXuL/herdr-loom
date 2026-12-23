@@ -34,9 +34,16 @@ class FakeElement {
 
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
+  min_h(value) { this.minHeight = value; return this; }
   px(value) { this.paddingX = value; return this; }
+  py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
   items_center() { return this; }
+  flex_wrap() { this.wraps = true; return this; }
+  border_1() { this.bordered = true; return this; }
+  border_t_1() { this.borderTop = true; return this; }
+  border_color(value) { this.borderColor = value; return this; }
+  font_medium() { this.fontMedium = true; return this; }
   rounded(value) { this.radius = value; return this; }
   text_size(value) { this.textSize = value; return this; }
   text_color(value) { this.color = value; return this; }
@@ -134,9 +141,9 @@ test("Store starts with the standard service tier and accepts host snapshots and
   assert.equal(store.state.serviceTier, null);
 });
 
-test("footer renders a compact service tier chip at every width and hides it without an extra tier", () => {
+test("footer shows active service tier inside unified chip-model and hides it when default", () => {
   const { footerControls, footerTier } = footerHarness();
-  const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim" };
+  const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", raised: "raised", accent: "accent" };
   for (const [width, expected] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
     const provider = expected === "sm" ? "pi" : "codex";
     const view = {
@@ -148,21 +155,16 @@ test("footer renders a compact service tier chip at every width and hides it wit
       hiddenStatuses: () => [],
     };
     const rendered = footerControls(view, theme, { width });
-    const chip = rendered.nodes.find((child) => child?.idValue === "chip-service-tier");
-
     assert.equal(footerTier(width), expected);
-    assert.ok(chip, `${expected} layout should include the service tier chip`);
-    assert.equal(chip.color, theme.foreground, `${expected} active tier should be highlighted`);
-    assert.equal(chip.background, theme.hover, `${expected} active tier should have an active background`);
-    assert.equal(chip.nodes.find((node) => node?.kind === "icon")?.iconName, "cpu");
+    assert.equal(rendered.nodes.some((child) => child?.idValue === "chip-service-tier"), false, "no separate service tier chip");
+    const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
+    assert.ok(modelChip?.bordered, `${expected} renders unified chip-model pill`);
     const labelVisible = expected === "md" || expected === "full";
-    assert.equal(textIn(chip).includes("Fast"), labelVisible, `${expected} uses the expected compact label`);
-    assert.equal(chip.nodes.length, labelVisible ? 3 : 1, `${expected} omits label and chevron nodes on compact layouts`);
-    assert.match(chip.tooltipText, /Prioritize response speed/);
-    assert.match(chip.tooltipText, /\/fast/);
-    chip.clickHandler(null, {});
-    assert.equal(view.lastControl, "chip:serviceTier");
-    const modelChip = rendered.nodes.find((node) => node?.idValue === "chip-model");
+    assert.equal(textIn(modelChip).includes("Fast"), labelVisible, `${expected} shows Fast summary on md/full`);
+    assert.match(modelChip.tooltipText, /Prioritize response speed/);
+    assert.match(modelChip.tooltipText, /\/fast/);
+    modelChip.clickHandler(null, {});
+    assert.equal(view.lastControl, "chip:model");
     assert.equal(modelChip.nodes.find((node) => node?.kind === "provider")?.providerId, provider);
   }
 
@@ -175,8 +177,9 @@ test("footer renders a compact service tier chip at every width and hides it wit
     hiddenStatuses: () => [],
   };
   const rendered = footerControls(view, theme, { width: 600 });
+  const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
+  assert.doesNotMatch(textIn(modelChip), /Fast/);
   assert.equal(rendered.nodes.some((child) => child?.idValue === "chip-service-tier"), false);
-  assert.equal(view.footerChips.includes("serviceTier"), false);
 });
 
 test("an empty service tier description falls back to a useful tooltip label", () => {
@@ -189,33 +192,33 @@ test("an empty service tier description falls back to a useful tooltip label", (
     visibleStatuses: () => [],
     hiddenStatuses: () => [],
   };
-  const rendered = footerControls(view, { foreground: "fg", muted: "muted", hover: "hover", dim: "dim" }, { width: 600 });
-  const chip = rendered.nodes.find((child) => child?.idValue === "chip-service-tier");
-  assert.match(chip.tooltipText, /Fast service tier/);
+  const rendered = footerControls(view, { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", raised: "raised", accent: "accent" }, { width: 600 });
+  const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
+  assert.match(modelChip.tooltipText, /Fast service tier/);
 });
 
-test("service tier chip reserves footer status space at the same width", () => {
+test("active service tier summary reserves footer status space at the same width", () => {
   const { footerControls } = footerHarness();
-  const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim" };
+  const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", raised: "raised", accent: "accent" };
   const longText = "x".repeat(28);
   const statuses = [
     { key: "one", text: longText, spans: [{ text: longText }] },
     { key: "two", text: longText, spans: [{ text: longText }] },
   ];
-  const render = (tiers) => {
+  const render = (tiers, serviceTier) => {
     const view = {
-      store: { state: { model: { name: "Codex" }, capabilities: { serviceTiers: tiers, extensionUi: true }, serviceTier: "default" } },
+      store: { state: { model: { name: "Codex" }, capabilities: { serviceTiers: tiers, extensionUi: true }, serviceTier } },
       providerId: () => "codex",
       providerName: () => "Codex",
       control() {},
       visibleStatuses: () => statuses,
       hiddenStatuses: () => [],
     };
-    footerControls(view, theme, { width: 600 });
+    footerControls(view, theme, { width: 540 });
     return view;
   };
-  const base = render([]);
-  const tiered = render(serviceTiers);
+  const base = render([], "default");
+  const tiered = render(serviceTiers, "fast");
   assert.deepEqual(base.footerStatuses.shown, ["one", "two"]);
   assert.deepEqual(tiered.footerStatuses.shown, ["one"]);
   assert.equal(tiered.footerStatuses.extra, 1);

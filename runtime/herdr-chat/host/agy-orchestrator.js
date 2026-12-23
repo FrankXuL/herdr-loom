@@ -432,6 +432,12 @@ function parseOrchestratorCommand(raw) {
   if (!match) return null;
   const rest = (match[1] ?? "").trim();
   if (!rest) return { kind: "show" };
+  const pairMatch = /^pair(?:\s+([\s\S]+))?$/i.exec(rest);
+  if (pairMatch) {
+    const parts = (pairMatch[1] ?? "").split("|").map((part) => part.trim());
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return { kind: "invalid" };
+    return { kind: "set_pair", planner: parts[0], executor: parts[1] };
+  }
   const roleMatch = /^(planner|executor)(?:\s+([\s\S]+))?$/i.exec(rest);
   if (!roleMatch) return { kind: "invalid" };
   const role = roleMatch[1].toLowerCase();
@@ -439,17 +445,21 @@ function parseOrchestratorCommand(raw) {
   return value ? { kind: "set", role, value } : { kind: "picker", role };
 }
 
-async function persistOrchestratorSettings(adapter, { role, value, label }) {
+async function persistOrchestratorSettings(adapter, updates) {
+  const normalized = updates?.role
+    ? { [updates.role]: { value: updates.value, label: updates.label } }
+    : (updates ?? {});
   const file = settingsPath();
   const current = readSettingsSync(file);
   if (current.error) throw new Error(`${file}: ${errText(current.error)}`);
   const data = current.value;
   const orchestrator = isPlainObject(data.orchestrator) ? { ...data.orchestrator } : {};
   const active = isOrchestratorActive(adapter);
-  orchestrator[role] = value;
+  if (normalized.planner) orchestrator.planner = normalized.planner.value;
+  if (normalized.executor) orchestrator.executor = normalized.executor.value;
   data.orchestrator = orchestrator;
-  if (active && role === "planner") {
-    const family = roleFamily(`${value} ${label}`);
+  if (active && normalized.planner) {
+    const family = roleFamily(`${normalized.planner.value} ${normalized.planner.label}`);
     if (family) data.model = family === "carbon" ? "Orchestrator (Carbon)" : "Orchestrator (Neon)";
   }
   await writeJsonAtomic(file, data);
@@ -585,18 +595,35 @@ async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prev
 async function handleOrchestratorCommand(adapter, raw, { sessionNames, setReloading } = {}) {
   const parsed = parseOrchestratorCommand(raw);
   if (parsed.kind === "invalid") {
-    throw new Error("Usage: /orchestrator planner <model> | executor <model>");
+    throw new Error("Usage: /orchestrator planner <model> | executor <model> | pair <planner> | <executor>");
   }
   if (parsed.kind === "show" || parsed.kind === "picker") {
     adapter.emitConfigState?.();
     return { disposition: "handled" };
   }
   const capability = orchestratorCapability(adapter);
-  const options = parsed.role === "planner" ? capability.planners : capability.executors;
-  if (!options.length) throw new Error(`Antigravity exposes no Orchestrator ${parsed.role} options.`);
-  const target = resolveRoleOption(capability, parsed.role, parsed.value);
-  if (!target) {
-    throw new Error(`Unknown Orchestrator ${parsed.role} "${parsed.value}": choose ${options.map((option) => option.label).join(", ")}`);
+  const targets = {};
+  if (parsed.kind === "set_pair") {
+    if (!capability.planners.length) throw new Error("Antigravity exposes no Orchestrator planner options.");
+    if (!capability.executors.length) throw new Error("Antigravity exposes no Orchestrator executor options.");
+    const plannerTarget = resolveRoleOption(capability, "planner", parsed.planner);
+    if (!plannerTarget) {
+      throw new Error(`Unknown Orchestrator planner "${parsed.planner}": choose ${capability.planners.map((option) => option.label).join(", ")}`);
+    }
+    const executorTarget = resolveRoleOption(capability, "executor", parsed.executor);
+    if (!executorTarget) {
+      throw new Error(`Unknown Orchestrator executor "${parsed.executor}": choose ${capability.executors.map((option) => option.label).join(", ")}`);
+    }
+    targets.planner = plannerTarget;
+    targets.executor = executorTarget;
+  } else {
+    const options = parsed.role === "planner" ? capability.planners : capability.executors;
+    if (!options.length) throw new Error(`Antigravity exposes no Orchestrator ${parsed.role} options.`);
+    const target = resolveRoleOption(capability, parsed.role, parsed.value);
+    if (!target) {
+      throw new Error(`Unknown Orchestrator ${parsed.role} "${parsed.value}": choose ${options.map((option) => option.label).join(", ")}`);
+    }
+    targets[parsed.role] = target;
   }
   if (!adapter.alive || !adapter.proc) {
     throw new Error("Antigravity is not running. Use /reload to restart it.");
@@ -607,7 +634,10 @@ async function handleOrchestratorCommand(adapter, raw, { sessionNames, setReload
   if (adapter.activePrompt) {
     throw new Error("Antigravity is still working: send it after this run, or press Esc to stop.");
   }
-  if (String(capability[parsed.role]) === String(target.value)) {
+  const updates = {};
+  if (targets.planner && String(capability.planner) !== String(targets.planner.value)) updates.planner = targets.planner;
+  if (targets.executor && String(capability.executor) !== String(targets.executor.value)) updates.executor = targets.executor;
+  if (!updates.planner && !updates.executor) {
     adapter.emitConfigState?.();
     return { disposition: "handled" };
   }
@@ -619,7 +649,7 @@ async function handleOrchestratorCommand(adapter, raw, { sessionNames, setReload
     ?? text(sessionId ? adapter.titles?.get(sessionId) : undefined)
     ?? null;
   try {
-    await persistOrchestratorSettings(adapter, { role: parsed.role, value: target.value, label: target.label });
+    await persistOrchestratorSettings(adapter, updates);
   } catch (error) {
     adapter.emit({
       type: "notice",
@@ -637,7 +667,8 @@ async function handleOrchestratorCommand(adapter, raw, { sessionNames, setReload
   const hadExisting = Boolean(sessionId) && adapter.fresh !== true;
   const nextPlannerValue = updatedCapability.planner;
   const nextPlannerLabel = roleLabel(updatedCapability, "planner", nextPlannerValue);
-  const targetModelId = resolveTargetModelId(adapter, { role: parsed.role, nextPlannerValue, nextPlannerLabel, prevModelId });
+  const role = updates.planner ? "planner" : "executor";
+  const targetModelId = resolveTargetModelId(adapter, { role, nextPlannerValue, nextPlannerLabel, prevModelId });
   await reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModeId, prevSessionName, targetModelId, setReloading });
   return { disposition: "handled" };
 }

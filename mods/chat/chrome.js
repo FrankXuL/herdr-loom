@@ -20,11 +20,21 @@ function ring(pct, t) {
   return svg(`mods/${MOD}/icons/ring/${p}.svg`).size(14).flex_none().text_color(color);
 }
 
-function chipEl(id, t, { tip, onClick, active } = {}) {
-  let el = h_flex().id(id).h(28).px(8).gap(6).items_center().rounded(8).text_size(12).text_color(active ? t.foreground : t.muted)
-    .flex_none();
+function chipEl(id, t, { tip, onClick, active = false, pill = false, accent = false } = {}) {
+  const border = t.border ?? t.hover;
+  const raised = t.raised ?? t.hover;
+  const accentColor = t.accent ?? t.foreground;
+  let el = h_flex().id(id).h(26).px(8).gap(5).items_center().rounded(pill ? 7 : 6).text_size(12).flex_none();
+  if (pill) {
+    el = el.border_1();
+    if (active && accent) el = el.border_color(alpha(accentColor, 0.45)).bg(alpha(accentColor, 0.14)).text_color(accentColor);
+    else if (active) el = el.border_color(alpha(border, 0.95)).bg(t.hover).text_color(t.foreground);
+    else el = el.border_color(alpha(border, 0.85)).bg(alpha(raised, 0.55)).text_color(t.muted);
+  } else {
+    el = el.text_color(active ? t.foreground : t.muted);
+    if (active) el = el.bg(t.hover);
+  }
   if (onClick) el = el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick);
-  if (active) el = el.bg(t.hover);
   if (tip) el = el.tooltip(tip);
   return el;
 }
@@ -55,67 +65,89 @@ export function footerControls(v, t, { width }) {
   const provider = v.providerId();
   const small = tiny || tier === "sm";
   const chevron = () => (small ? div() : icon("chevron-down", 11).text_color(t.dim));
-  const modelIsOrchestrator = /^Orchestrator\b/i.test(String(name).trim());
-  const modelLabel = tier === "sm" || (tier === "md" && modelIsOrchestrator) ? shortModel(name) : name;
-  const modelMaxW = tier === "sm" ? 80 : tier === "md" ? 120 : 180;
-  const modelTip = withKey(`${v.providerName()}${s.model ? ` · ${name} (${s.model.provider}/${s.model.id})` : ""} · /model`, "model");
-  left.push(chipEl("chip-model", t, { tip: modelTip, onClick: (_e, cx) => v.control("chip:model", cx) }).when(tiny, (e) => e.px(6))
-    .child(providerIcon(provider, 13))
-    .when(!tiny, (e) => e.child(div().max_w(modelMaxW).truncate().child(modelLabel)))
-    .child(chevron()));
-  drawn.push("model");
   const orchestratorCap = caps?.orchestrator ?? null;
   const orchestratorActive = Boolean(orchestratorCap?.active);
   const orchestratorLabel = orchestratorActive ? String(orchestratorCap?.label ?? "") : "";
-  const orchestratorDisplay = tier === "md" ? shortOrchestratorLabel(orchestratorLabel) : orchestratorLabel;
-  const orchestratorMaxW = tier === "md" ? 110 : 160;
-  const orchestratorSwitching = v.switchingControl?.kind === "orchestrator";
-  const orchestratorW = orchestratorActive
-    ? small ? 12 + 12.5 + 2
-      : 2 + 16 + 12.5 + 12 + Math.min(orchestratorDisplay.length * 6.8, orchestratorMaxW) + 11
-    : 0;
   const thinkingChip = !orchestratorActive && caps?.thinkingLevels?.length > 0;
   const level = s.thinking ?? "default";
-  if (orchestratorActive) {
-    left.push(chipEl("chip-orchestrator", t, {
-      tip: orchestratorTooltip(orchestratorCap),
-      onClick: (_e, cx) => v.control("chip:orchestrator", cx),
-      active: orchestratorSwitching,
-    }).when(small, (e) => e.px(6))
-      .child(icon(orchestratorSwitching ? "spinner" : "sparkles", 12.5))
-      .when(!small, (e) => e.child(div().max_w(orchestratorMaxW).truncate().child(orchestratorDisplay)).child(chevron())));
-    drawn.push("orchestrator");
-  }
-  if (thinkingChip) {
-    left.push(chipEl("chip-thinking", t, { tip: withKey(withKey(`Thinking level: ${level} · /thinking`, "effort"), "cycleEffort"), onClick: (_e, cx) => v.control("chip:thinking", cx) }).when(tiny, (e) => e.px(6))
-      .child(icon("sparkles", 12.5)).when(!tiny, (e) => e.child(level)).child(chevron()));
-    drawn.push("thinking");
-  }
   const serviceTiers = caps?.serviceTiers ?? [];
-  const serviceOptions = serviceTiers.filter((x) => x.id !== "default");
   const selectedServiceTier = serviceTiers.find((x) => x.id === s.serviceTier && x.id !== "default") ?? null;
-  const serviceTierChip = serviceOptions.length > 0;
-  const serviceLabel = selectedServiceTier?.label ?? selectedServiceTier?.id ?? "Speed";
-  if (serviceTierChip) {
-    const description = selectedServiceTier?.description || (selectedServiceTier ? `${serviceLabel} service tier` : "Standard service tier");
-    left.push(chipEl("chip-service-tier", t, {
-      tip: `${description} · click or use /fast to change the service tier`,
-      onClick: (_e, cx) => v.control("chip:serviceTier", cx),
-      active: Boolean(selectedServiceTier),
-    }).when(small, (e) => e.px(6))
-      .child(icon("cpu", 12.5))
-      .when(!small, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(serviceLabel)))
-      .when(!small, (e) => e.child(chevron())));
-    drawn.push("serviceTier");
+  const runtimeCap = caps?.providerRuntime ?? null;
+  const runtimeLabel = runtimeCap?.label ?? runtimeCap?.current ?? null;
+  const runtimeSelectable = (runtimeCap?.options?.length ?? 0) > 1;
+  const contextCap = caps?.contextWindow ?? null;
+  const u = s.usage;
+  const capWin = typeof contextCap?.current === "number" && Number.isFinite(contextCap.current) ? contextCap.current : null;
+  const rawWin = u?.contextWindow ?? s.model?.contextWindow ?? capWin;
+  const win = typeof rawWin === "number" && Number.isFinite(rawWin) ? rawWin : null;
+  // Only a provider that publishes selectable context windows (MyFlicker 2.x)
+  // labels the model pill with the window size.
+  const windowLabel = contextCap && win != null ? (contextCap.label ?? formatWindow(win)) : null;
+  const windowSelectable = (contextCap?.options?.length ?? 0) > 1;
+  const modelSwitching = ["orchestrator", "contextWindow", "providerRuntime"].includes(v.switchingControl?.kind);
+  const modelLabel = small
+    ? shortModel(name)
+    : orchestratorActive && orchestratorLabel
+      ? "Orchestrator"
+      : name;
+  const modelMaxW = tier === "sm" ? 110 : tier === "md" ? 200 : 280;
+  const summary = [];
+  if (!small) {
+    if (orchestratorActive && orchestratorLabel) {
+      summary.push({
+        text: tier === "md" ? shortOrchestratorLabel(orchestratorLabel) : orchestratorLabel,
+        maxW: tier === "md" ? 130 : 200,
+      });
+    } else {
+      if (thinkingChip) summary.push({ text: level });
+      if (selectedServiceTier) summary.push({ text: selectedServiceTier.label ?? selectedServiceTier.id, accent: true });
+      if (windowLabel) summary.push({ text: windowLabel });
+      if (runtimeLabel) summary.push({ text: runtimeLabel, maxW: tier === "md" ? 80 : 120 });
+    }
   }
+  const modelTip = modelTooltip({
+    providerName: v.providerName(),
+    model: s.model,
+    name,
+    orchestratorCap: orchestratorActive ? orchestratorCap : null,
+    thinkingLevel: thinkingChip ? level : null,
+    serviceTier: selectedServiceTier,
+    windowLabel,
+    windowSelectable,
+    runtimeLabel,
+    runtimeSelectable,
+  });
+  let modelPill = chipEl("chip-model", t, {
+    tip: modelTip,
+    onClick: (_e, cx) => v.control("chip:model", cx),
+    active: modelSwitching,
+    pill: true,
+  }).when(tiny, (e) => e.px(6))
+    .child(providerIcon(provider, 13))
+    .when(!tiny, (e) => e.child(div().max_w(modelMaxW).truncate().child(modelLabel)));
+  for (const seg of summary) {
+    const labelEl = div().text_size(11.5).text_color(seg.accent ? (t.accent ?? t.foreground) : t.dim);
+    modelPill = modelPill
+      .child(div().text_size(11.5).text_color(t.dim).child("·"))
+      .child(seg.maxW ? labelEl.max_w(seg.maxW).truncate().child(seg.text) : labelEl.child(seg.text));
+  }
+  if (modelSwitching) modelPill = modelPill.child(icon("spinner", 12));
+  else if (!small) modelPill = modelPill.child(chevron());
+  left.push(modelPill);
+  drawn.push("model");
   const modes = caps?.permissionModes ?? [];
   if (modes.length) {
     const m = modes.find((x) => x.id === s.permissionMode);
     const label = m?.label ?? s.permissionMode ?? "mode";
     const iconOnly = tier === "xs" || tier === "sm";
-    left.push(chipEl("chip-permission", t, { tip: withKey(withKey(`${label}: ${m?.description ?? "Permission mode"} · click to change`, "mode"), "cycleMode"), onClick: (_e, cx) => v.control("chip:permission", cx) })
-      .when(iconOnly, (e) => e.px(6))
-      .child(icon("shield", 12.5)).when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label))).child(chevron()));
+    left.push(chipEl("chip-permission", t, {
+      tip: withKey(withKey(`${label}: ${m?.description ?? "Permission mode"} · click to change`, "mode"), "cycleMode"),
+      onClick: (_e, cx) => v.control("chip:permission", cx),
+      pill: true,
+    }).when(iconOnly, (e) => e.px(6))
+      .child(icon("shield", 12.5))
+      .when(!iconOnly, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(label)))
+      .when(!iconOnly, (e) => e.child(chevron())));
     drawn.push("permission");
   }
   // Autonomous delegation (ADR-0004): a top-level Chat only. The tooltip carries
@@ -127,40 +159,14 @@ export function footerControls(v, t, { width }) {
       tip: `Autonomous delegation ${auto.enabled ? "on" : "off"} · ${auto.remaining}/${auto.max} runs left in this Chat · /auto-delegate`,
       onClick: (_e, cx) => v.control("chip:autoDelegate", cx),
       active: auto.enabled,
+      pill: true,
+      accent: auto.enabled,
     }).when(tiny, (e) => e.px(6))
       .child(icon("bot", 12.5))
       .when(!tiny, (e) => e.child(label)));
     drawn.push("autoDelegate");
   }
-  const serviceTierW = serviceTierChip
-    ? small ? 12 + 12.5 + 2
-      : 2 + 16 + 12.5 + 12 + Math.min(serviceLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
-    : 0;
-  // Provider Runtime (MyFlicker 2.x's ACP `backend`): one compact chip. Paired
-  // with the context chip, icon-only on narrow tiers so it never clips, and
-  // never worded as switching the Chat's Primary Agent.
-  const runtimeCap = caps?.providerRuntime ?? null;
-  const runtimeLabel = runtimeCap?.label ?? runtimeCap?.current ?? null;
-  const runtimeSelectable = (runtimeCap?.options?.length ?? 0) > 1;
-  const runtimeSwitching = v.switchingControl?.kind === "providerRuntime";
-  const runtimeW = runtimeLabel
-    ? small ? 12 + 12.5 + 2
-      : 2 + 16 + 12.5 + 12 + Math.min(runtimeLabel.length * 6.8, tier === "md" ? 80 : 120) + 11
-    : 0;
-  const u = s.usage;
   const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
-  // The active window: usage, the model snapshot, or the extension's live
-  // contextWindow capability (so a fresh MyFlicker 2.x Chat shows `1M` before
-  // its first turn).
-  const contextCap = caps?.contextWindow ?? null;
-  const capWin = typeof contextCap?.current === "number" && Number.isFinite(contextCap.current) ? contextCap.current : null;
-  const rawWin = u?.contextWindow ?? s.model?.contextWindow ?? capWin;
-  const win = typeof rawWin === "number" && Number.isFinite(rawWin) ? rawWin : null;
-  // Only a provider that publishes selectable context windows (MyFlicker 2.x)
-  // labels the chip with the window size: other agents keep the old chip.
-  const windowLabel = contextCap && win != null ? (contextCap.label ?? formatWindow(win)) : null;
-  const windowSelectable = (contextCap?.options?.length ?? 0) > 1;
-  const contextSwitching = v.switchingControl?.kind === "contextWindow";
   const used = typeof u?.contextTokens === "number" && Number.isFinite(u.contextTokens) ? u.contextTokens : null;
   const rawPercent = typeof u?.percent === "number" && Number.isFinite(u.percent)
     ? u.percent
@@ -169,26 +175,15 @@ export function footerControls(v, t, { width }) {
   const telemetry = s.telemetry ?? null;
   const rate = typeof telemetry?.rate === "number" && Number.isFinite(telemetry.rate) ? telemetry.rate : null;
   const rateLabel = rate == null ? null : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
-  const hasContext = contextPct != null || cost != null || windowLabel != null;
-  const pctW = contextPct != null ? 50 : 0;
-  const windowW = windowLabel != null ? (contextPct != null && !small ? 8 : 4) + windowLabel.length * 6.4 : 0;
-  const contextW = hasContext ? pctW + windowW + (cost != null ? 40 : 0) : 0;
+  const hasContext = contextPct != null || cost != null;
+  const summaryW = summary.reduce((sum, seg) => sum + 15 + Math.min(seg.text.length * 6.5, seg.maxW ?? 200), 0);
+  const modelPillW = tiny ? 30 : 16 + 13 + 5 + Math.min(modelLabel.length * 6.8, modelMaxW) + summaryW + (small ? 0 : 16);
+  const permW = modes.length ? (small ? 30 : tier === "md" ? 80 : 100) : 0;
   const autoW = auto ? (tiny ? 30 : 84) : 0;
-  const baseLeftW = 20 + Math.min(modelLabel.length * 6.8, modelMaxW) + 46 + (thinkingChip ? 80 : 0) + orchestratorW
-    + serviceTierW + (modes.length ? (tier === "md" ? 80 : 100) : 0) + runtimeW + contextW + autoW;
-  const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 4 : 18) : 0;
+  const contextW = hasContext ? (contextPct != null ? (small ? 26 : 50) : 0) + (cost != null ? 40 : 0) : 0;
+  const baseLeftW = modelPillW + permW + autoW + contextW + (left.length * 6);
+  const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 6 : 18) : 0;
   const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
-  if (runtimeLabel) {
-    left.push(chipEl("chip-runtime", t, {
-      tip: `Provider Runtime: ${runtimeLabel} · ${v.providerName()}'s internal execution backend, not the Chat's Primary Agent${runtimeSelectable ? " · /runtime to switch" : ""}`,
-      onClick: runtimeSelectable ? (_e, cx) => v.control("chip:runtime", cx) : undefined,
-      active: runtimeSwitching,
-    }).when(small, (e) => e.px(6))
-      .child(icon(runtimeSwitching ? "spinner" : "terminal", 12.5))
-      .when(!small, (e) => e.child(div().max_w(tier === "md" ? 80 : 120).truncate().child(runtimeLabel)))
-      .when(!small && runtimeSelectable, (e) => e.child(chevron())));
-    drawn.push("runtime");
-  }
   if (hasContext || showRate) {
     const tip = [
       contextPct != null ? `${Math.round(contextPct)}% of the context window` : null,
@@ -205,13 +200,10 @@ export function footerControls(v, t, { width }) {
     let chip = chipEl("chip-context", t, {
       tip,
       onClick: windowSelectable ? (_e, cx) => v.control("chip:context", cx) : undefined,
-      active: contextSwitching,
+      active: v.switchingControl?.kind === "contextWindow",
     }).when(tiny, (e) => e.px(6));
-    if (contextSwitching) chip = chip.child(icon("spinner", 12.5));
-    else chip = chip.when(contextPct != null, (e) => e.child(ring(contextPct, t))
-      .when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))));
-    chip = chip.when(windowLabel != null,
-      (e) => e.child(div().text_size(11).text_color(contextPct != null && !small ? t.dim : t.muted).child(`${contextPct != null && !small ? " · " : ""}${windowLabel}`)))
+    chip = chip.when(contextPct != null, (e) => e.child(ring(contextPct, t))
+      .when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))))
       .when(showRate, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(rateLabel)))
       .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost))));
     left.push(chip);
@@ -247,10 +239,37 @@ export function footerControls(v, t, { width }) {
       .trigger(h_flex().id("statuses").gap(2).items_center().children(chips))
       .content(statusesPopover(v, t)));
   }
-  return h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden()
+  return h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
     .children(left)
-    .child(div().flex_1().min_w(tiny ? 2 : 8))
-    .children(right);
+    .when(right.length > 0, (e) => e.child(div().flex_1().min_w(tiny ? 2 : 8)).children(right));
+}
+
+function modelTooltip({
+  providerName,
+  model,
+  name,
+  orchestratorCap,
+  thinkingLevel,
+  serviceTier,
+  windowLabel,
+  windowSelectable,
+  runtimeLabel,
+  runtimeSelectable,
+}) {
+  const parts = [
+    withKey(`${providerName}${model ? ` · ${name} (${model.provider}/${model.id})` : ""} · /model`, "model"),
+  ];
+  if (orchestratorCap) parts.push(orchestratorTooltip(orchestratorCap));
+  if (thinkingLevel) parts.push(withKey(withKey(`Thinking level: ${thinkingLevel} · /thinking`, "effort"), "cycleEffort"));
+  if (serviceTier) {
+    const label = serviceTier.label ?? serviceTier.id;
+    parts.push(`${serviceTier.description || `${label} service tier`} · /fast`);
+  }
+  if (windowLabel) parts.push(`Context window: ${windowLabel}${windowSelectable ? " · /context-window" : ""}`);
+  if (runtimeLabel) {
+    parts.push(`Provider Runtime: ${runtimeLabel} · ${providerName}'s internal execution backend, not the Chat's Primary Agent${runtimeSelectable ? " · /runtime to switch" : ""}`);
+  }
+  return parts.join("\n");
 }
 
 // "Claude Haiku 4.5" → "Haiku 4.5"; "Orchestrator (Neon)" → "Orch Neon".

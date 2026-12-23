@@ -14,6 +14,7 @@
 
 import { foldClientEnvelopes } from "./autonomous-delegation.js";
 import { foldGroupContext } from "./group-context.js";
+import { ASYNC_QUESTIONS, parseAsyncQuestions } from "./async-questions-data.js";
 
 const GROUP_MARKER = "[[herdr:group-context";
 
@@ -21,6 +22,10 @@ const GROUP_MARKER = "[[herdr:group-context";
 // context envelope becomes a collapsed chip (`groupContext`) instead: the raw
 // block stays inside it for the chip's one click, never in the bubble's text.
 export function visibleItem(item) {
+  if (item.kind === "custom" && item.customType === ASYNC_QUESTIONS) {
+    if (item.asyncQuestion) return item;
+    return { ...item, text: parseAsyncQuestions(item)?.text ?? "", asyncQuestion: true };
+  }
   let text = foldClientEnvelopes(item.text);
   let groupContext = null;
   if (typeof text === "string" && text.includes(GROUP_MARKER)) {

@@ -963,7 +963,7 @@ async function startOrReattachHost({ cx, id, provider, label, hostCwd, onUpdate,
   labels.push(`herdr-chat.provider=${provider}`);
   const args = [
     "run", "--bg", "--json", "--keep", "--no-notify",
-    ...(parentAddress ? ["--parent", parentAddress] : ["--no-parent"]),
+    ...(parentAddress ? ["--parent", parentAddress, "--outlive-parent"] : ["--no-parent"]),
     "--name", id, "--cwd", hostCwd,
     ...labels.flatMap((value) => ["--label", value]),
     "--label", `herdr-chat.session-label=${label || provider}`,
@@ -1369,6 +1369,7 @@ export class Connection {
     }
     const injected = typeof this.o.hostEnv === "function" ? await this.o.hostEnv() : this.o.hostEnv;
     const env = { ...agent.env, ...(injected ?? {}) };
+    if (provider === "codex") env.HERDR_CHAT_CODEX_ASYNC_QUESTIONS = "1";
     if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
     const session = this.o.session ?? entry?.sessionFile ?? null;
     const args = [

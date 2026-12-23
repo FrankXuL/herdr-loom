@@ -215,6 +215,7 @@ test("native installed agents can start with their PATH default and delegated hc
   const argv = runtime.started[0];
   assert.equal(argv[0], "run");
   assert.equal(argv[argv.indexOf("--parent") + 1], "t-main");
+  assert.ok(argv.includes("--outlive-parent"), "a Delegated Session must outlive its Primary Chat host process");
   const labels = argv.flatMap((arg, i) => arg === "--label" ? [argv[i + 1]] : []);
   for (const label of [
     "herdr-chat.chat=child-test-1",

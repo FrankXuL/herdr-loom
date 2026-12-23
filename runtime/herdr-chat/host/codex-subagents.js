@@ -11,6 +11,16 @@
  */
 
 const enhancedAdapters = new WeakSet();
+const CODEX_QUOTA_ERROR_CODES = new Set([
+  "sessionBudgetExceeded",
+  "usageLimitExceeded",
+  "apiKeySpendLimitExceeded",
+  "projectSpendLimitExceeded",
+  "organizationSpendLimitExceeded",
+  "gatewaySpendLimitExceeded",
+  "rateLimitExceeded",
+]);
+const MAX_SYNTHESIZED_QUOTA_TERMINALS = 64;
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
@@ -111,12 +121,22 @@ export function enhanceCodexAdapter(adapter) {
   let sessionGen = 0;
   const parentThreadOf = new Map();
   const awaitingNextTurn = new Set();
+  const synthesizedQuotaTerminals = new Set();
   let historyRun = null;
 
   const resetTracking = () => {
     sessionGen++;
     parentThreadOf.clear();
     awaitingNextTurn.clear();
+    synthesizedQuotaTerminals.clear();
+  };
+
+  const quotaTerminalKey = (threadId, turnId) => JSON.stringify([threadId, turnId]);
+  const rememberQuotaTerminal = (key) => {
+    synthesizedQuotaTerminals.add(key);
+    while (synthesizedQuotaTerminals.size > MAX_SYNTHESIZED_QUOTA_TERMINALS) {
+      synthesizedQuotaTerminals.delete(synthesizedQuotaTerminals.values().next().value);
+    }
   };
 
   // Surface subagent `model` as the agent badge chip when no explicit
@@ -449,6 +469,34 @@ export function enhanceCodexAdapter(adapter) {
 
   const origOnNotification = adapter.onNotification;
   adapter.onNotification = function wrappedOnNotification(method, params = {}) {
+    let threadId;
+    let turnId;
+    if (method === "error") {
+      threadId = rawNonEmptyString(params?.threadId);
+      turnId = rawNonEmptyString(params?.turnId);
+    } else if (method === "turn/completed") {
+      threadId = rawNonEmptyString(params?.threadId);
+      turnId = rawNonEmptyString(params?.turn?.id);
+    }
+    const hasTerminalIds = typeof threadId === "string" && threadId.length > 0
+      && typeof turnId === "string" && turnId.length > 0;
+    const terminalKey = hasTerminalIds ? quotaTerminalKey(threadId, turnId) : null;
+    if (terminalKey && synthesizedQuotaTerminals.has(terminalKey)
+      && (method === "error" || method === "turn/completed")) return;
+
+    if (method === "error" && terminalKey && params?.willRetry === false
+      && threadId === adapter.thread
+      && turnId === adapter.activeTurn
+      && CODEX_QUOTA_ERROR_CODES.has(rawNonEmptyString(params?.error?.codexErrorInfo))) {
+      const result = origOnNotification.call(this, method, params);
+      adapter.onNotification("turn/completed", {
+        threadId,
+        turn: { id: turnId, status: "failed", error: params.error },
+      });
+      rememberQuotaTerminal(terminalKey);
+      return result;
+    }
+
     if ((method === "item/started" || method === "item/completed") && params?.item && typeof params.item === "object") {
       const item = params.item;
       const thread = rawNonEmptyString(params.threadId) ?? adapter.thread ?? "";

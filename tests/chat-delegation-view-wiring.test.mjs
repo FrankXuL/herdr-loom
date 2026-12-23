@@ -121,6 +121,25 @@ test("the controller is built with the view's latest anchor, so Peek backflow la
   assert.equal(options2, built);
 });
 
+test("closing the Primary Chat view returns delegation cleanup after disconnecting its client", () => {
+  const cleanup = Promise.resolve();
+  const owners = new Map();
+  let clientClosed = false;
+  const close = method("  close() {", ["owners"])(owners);
+  const view = {
+    viewer: false, termbar: false, groupMode: false, uid: "view-1",
+    unregisterPromotedTab() {},
+    contextPublisher: { close() {} },
+    delegation: { close: () => cleanup },
+    groupScrolls: { clear() {} }, agentStepsScrolls: { clear() {} }, toolBodyScrolls: { clear() {} },
+    conn: { close() { clientClosed = true; } },
+  };
+
+  const returned = close.call(view);
+  assert.strictEqual(returned, cleanup);
+  assert.equal(clientClosed, true);
+});
+
 // ---- Edit and resend ---------------------------------------------------------
 
 const envelopeText = new Function("stripClientEnvelopes", "stripGroupContext",

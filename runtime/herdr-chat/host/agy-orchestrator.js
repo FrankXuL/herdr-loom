@@ -543,7 +543,8 @@ async function restoreLiveState(adapter, { targetModelId, prevModeId, prevSessio
   }
 }
 
-async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModeId, prevSessionName, targetModelId, setReloading }) {
+async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prevModeId, prevSessionName, targetModelId, setReloading, afterStopTimeout = false, lifecycleCall }) {
+  const callLifecycle = lifecycleCall ?? ((method, ...args) => adapter[method](...args));
   const host = adapter.host;
   let emittedExited = false;
   const trackedHost = host && typeof host === "object"
@@ -565,17 +566,19 @@ async function reloadAfterSettingsChange(adapter, { hadExisting, sessionId, prev
   setReloading?.(true);
   try {
     if (hadExisting && prevSessionName && sessionId && adapter.titles) adapter.titles.set(sessionId, prevSessionName);
-    await adapter.dispose();
+    await callLifecycle("dispose");
     try {
-      await adapter.start(hadExisting ? sessionId : null, trackedHost);
+      await callLifecycle("start", hadExisting ? sessionId : null, trackedHost);
     } catch (error) {
       adapter.host = host;
       const failedProc = adapter.proc;
       const stderrTail = typeof failedProc?.stderr === "string" ? failedProc.stderr : "";
-      try { await adapter.dispose(); } catch {}
-      const message = hadExisting
-        ? `Orchestrator settings were saved, but Antigravity could not reload the previous session (${errText(error)}). Use /reload to restart Antigravity, or open a new Chat tab.`
-        : `Orchestrator settings were saved, but Antigravity could not restart (${errText(error)}). Use /reload to restart Antigravity.`;
+      try { await callLifecycle("dispose"); } catch {}
+      const message = afterStopTimeout
+        ? `Antigravity did not respond after Stop and could not reconnect to the previous session (${errText(error)}). Use /reload to restart Antigravity, or open a new Chat tab.`
+        : hadExisting
+          ? `Orchestrator settings were saved, but Antigravity could not reload the previous session (${errText(error)}). Use /reload to restart Antigravity, or open a new Chat tab.`
+          : `Orchestrator settings were saved, but Antigravity could not restart (${errText(error)}). Use /reload to restart Antigravity.`;
       adapter.emit({ type: "notice", level: "error", source: "host", text: message });
       if (!emittedExited && !adapter.alive) adapter.emit({ type: "exited", code: 1, signal: null, stderrTail });
       return { ok: false, error };
@@ -711,6 +714,23 @@ export function enhanceAgyAdapter(adapter) {
   };
 
   let reloadingOrchestrator = false;
+  let stopRecovery = null;
+  let stopRecoveryPromise = null;
+  let stopRecoveryLifecycleDepth = 0;
+  const clearStopRecovery = () => {
+    if (stopRecovery?.timer) clearTimeout(stopRecovery.timer);
+    stopRecovery = null;
+  };
+  const sameStopPrompt = (left, right) => left?.proc === right.proc
+    && left.gen === right.gen
+    && left.sessionId === right.sessionId
+    && left.host === right.host;
+  const isCurrentAbortingPrompt = (recovery) => sameStopPrompt(recovery, {
+    proc: adapter.proc,
+    gen: adapter.promptGen,
+    sessionId: adapter.sessionId,
+    host: adapter.host,
+  }) && adapter.activePrompt && adapter.aborting;
   const originalEmitConfigState = typeof adapter.emitConfigState === "function"
     ? adapter.emitConfigState.bind(adapter)
     : null;
@@ -781,7 +801,11 @@ export function enhanceAgyAdapter(adapter) {
   for (const methodName of ["newSession", "switchSession", "dispose"]) {
     const original = adapter[methodName];
     if (typeof original !== "function") continue;
-    adapter[methodName] = function wrappedLifecycle(...args) {
+    adapter[methodName] = async function wrappedLifecycle(...args) {
+      if (!stopRecoveryLifecycleDepth && stopRecoveryPromise) {
+        try { await stopRecoveryPromise; } catch {}
+      }
+      clearStopRecovery();
       resetTurnPlanTracking();
       return original.apply(this, args);
     };
@@ -790,13 +814,84 @@ export function enhanceAgyAdapter(adapter) {
   const originalStart = typeof adapter.start === "function" ? adapter.start.bind(adapter) : null;
   if (originalStart) {
     adapter.start = async function wrappedStart(...args) {
+      if (!stopRecoveryLifecycleDepth && stopRecoveryPromise) {
+        try { await stopRecoveryPromise; } catch {}
+      }
+      clearStopRecovery();
       resetTurnPlanTracking();
       return originalStart(...args);
     };
   }
 
+  const originalSettle = typeof adapter.settle === "function" ? adapter.settle.bind(adapter) : null;
+  if (originalSettle) {
+    adapter.settle = function wrappedSettle(proc, gen, end) {
+      try {
+        return originalSettle(proc, gen, end);
+      } finally {
+        if (stopRecovery?.proc === proc && stopRecovery.gen === gen) clearStopRecovery();
+      }
+    };
+  }
+
+  const originalAbort = typeof adapter.abort === "function" ? adapter.abort.bind(adapter) : null;
+  if (originalAbort) {
+    adapter.abort = function wrappedAbort(...args) {
+      const recovery = {
+        proc: adapter.proc,
+        gen: adapter.promptGen,
+        sessionId: adapter.sessionId,
+        host: adapter.host,
+        targetModelId: liveModelId(adapter),
+        prevModeId: liveModeId(adapter),
+        prevSessionName: text(adapter.sessionId ? sessionNames.get(adapter.sessionId) : undefined)
+          ?? text(adapter.sessionId ? adapter.titles?.get(adapter.sessionId) : undefined)
+          ?? null,
+      };
+      const wasActive = Boolean(adapter.activePrompt && recovery.proc && recovery.sessionId && recovery.host);
+      const result = originalAbort(...args);
+      if (!wasActive || !isCurrentAbortingPrompt(recovery)) return result;
+      if (sameStopPrompt(stopRecovery, recovery)) return result;
+      clearStopRecovery();
+      recovery.timer = setTimeout(() => {
+        if (stopRecovery !== recovery || !isCurrentAbortingPrompt(recovery)) {
+          if (stopRecovery === recovery) clearStopRecovery();
+          return;
+        }
+        stopRecovery = null;
+        const recoveryPromise = Promise.resolve().then(async () => {
+          adapter.settle(recovery.proc, recovery.gen, { stopReason: "aborted" });
+          const result = await reloadAfterSettingsChange(adapter, {
+            hadExisting: true,
+            sessionId: recovery.sessionId,
+            prevModeId: recovery.prevModeId,
+            prevSessionName: recovery.prevSessionName,
+            targetModelId: recovery.targetModelId,
+            setReloading: (value) => { reloadingOrchestrator = Boolean(value); },
+            afterStopTimeout: true,
+            lifecycleCall: (method, ...args) => {
+              stopRecoveryLifecycleDepth++;
+              try { return adapter[method](...args); }
+              finally { stopRecoveryLifecycleDepth--; }
+            },
+          });
+          if (!result.ok) throw result.error ?? new Error("Antigravity could not reconnect after Stop.");
+        });
+        stopRecoveryPromise = recoveryPromise;
+        void recoveryPromise.catch((error) => {
+          recovery.host?.log?.(`Antigravity recovery after Stop failed: ${errText(error)}`);
+        }).finally(() => {
+          if (stopRecoveryPromise === recoveryPromise) stopRecoveryPromise = null;
+        });
+      }, 5000);
+      stopRecovery = recovery;
+      return result;
+    };
+  }
+
   const originalPrompt = adapter.prompt.bind(adapter);
   adapter.prompt = async function wrappedPrompt(prompt) {
+    if (stopRecoveryPromise) await stopRecoveryPromise;
     if (orchestratorLock) {
       throw new Error("Antigravity is still switching Orchestrator settings: wait for it to finish.");
     }

@@ -5,7 +5,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { AcpAdapter } from "./acp-adapter.js";
 import { enhanceAgyAdapter } from "./agy-orchestrator.js";
+import { enhanceCodexAsyncQuestionsAdapter } from "./codex-async-questions.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
+
+const CODEX_ASYNC_QUESTIONS_ENV = "HERDR_CHAT_CODEX_ASYNC_QUESTIONS";
 
 function defaultAppHome() {
   return process.env.HERDR_APP_HOME || join(homedir(), ".config", "herdr-app");
@@ -54,6 +57,10 @@ function hasSettingsCommand(settings, providerId) {
 
 /** Load registry metadata and create native or external ACP host factories. */
 export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) {
+  // The Primary Chat host consumes this one-shot marker before it launches any
+  // provider or delegated host, so neither can inherit the opt-in accidentally.
+  const codexAsyncQuestionsEnabled = process.env[CODEX_ASYNC_QUESTIONS_ENV] === "1";
+  delete process.env[CODEX_ASYNC_QUESTIONS_ENV];
   const registryUrl = registryModuleUrl(appHome);
   const { autoDiscoveredCommand, effectiveProviderCommand, loadProviderRegistry } = await import(registryUrl.href);
   const providers = loadProviderRegistry(appHome === undefined ? {} : { appHome });
@@ -98,7 +105,10 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
           const adapter = hook.create({ ...opts, command: createCommand(opts.command) });
           adapter.id = provider.id;
           adapter.name = provider.label;
-          if (provider.id === "codex") return enhanceCodexAdapter(adapter);
+          if (provider.id === "codex") {
+            const enhanced = enhanceCodexAdapter(adapter);
+            return codexAsyncQuestionsEnabled ? enhanceCodexAsyncQuestionsAdapter(enhanced) : enhanced;
+          }
           if (provider.id === "agy") return enhanceAgyAdapter(adapter);
           return adapter;
         },

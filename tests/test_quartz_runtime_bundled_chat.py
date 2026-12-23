@@ -51,6 +51,7 @@ class BundledChatRuntimeTests(unittest.TestCase):
             runtime_dir = data_home / "herdr-chat" / "quartz"
             self.assertTrue((runtime_dir / "host" / "main.js").is_file())
             self.assertTrue((runtime_dir / "host" / "codex-subagents.js").is_file())
+            self.assertTrue((runtime_dir / "host" / "codex-async-questions.js").is_file())
             self.assertTrue((runtime_dir / "host" / "agy-skills.js").is_file())
             self.assertTrue((runtime_dir / "host" / "agy-elicitation.js").is_file())
             self.assertTrue((runtime_dir / "host" / "agy-orchestrator.js").is_file())

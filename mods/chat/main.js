@@ -57,6 +57,7 @@ import { Composer } from "./composer.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
+import { AsyncQuestions } from "./async-questions.js";
 import { Debug } from "./debug.js";
 import { Updater, quiet } from "./update.js";
 import { CodeView, owners } from "./codeview.js";
@@ -350,6 +351,9 @@ export default class HerdrChat extends View {
     this.jumpFlash = null; // {rowId, at}: the turn a jump just landed on
     this.full = new Map();
     this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.focusInput());
+    this.asyncQuestions = !this.sub && p.mode !== "group" ? new AsyncQuestions({
+      onChange: (cx) => { this.debug?.mark(); cx?.notify(); }, focusComposer: () => this.focusInput(),
+    }) : null;
     this.picker = null;
     this.handoff = null;
     this.transcript = false;
@@ -1210,6 +1214,11 @@ export default class HerdrChat extends View {
       });
     } else if (rec.t === "snapshot") {
       this.store.snapshot(rec);
+      const changed = this.store.held
+        ? this.asyncQuestions?.setScope(this.store.state.sessionFile)
+        : this.asyncQuestions?.snapshot(this.store.items, this.store.state.sessionFile);
+      if (changed || this.editorScopePending) this.editorAcked = null;
+      this.editorScopePending = false;
       this.loadedAt = Date.now();
       if (!this.cwd) this.cwd = this.store.state.cwd;
       this.full.clear();
@@ -1221,6 +1230,11 @@ export default class HerdrChat extends View {
         this.log(`seq gap at ${rec.seq} (had ${this.store.seq}): resync`);
         this.conn.resync();
         return;
+      }
+      if (this.asyncQuestions?.patch(this.store.held ? {} : rec, this.store.state.sessionFile)) this.editorScopePending = true;
+      if (this.editorScopePending && Object.prototype.hasOwnProperty.call(rec.state ?? {}, "editorText")) {
+        this.editorAcked = null;
+        this.editorScopePending = false;
       }
       if (rec.state) this.afterState(cx);
       if (rec.upsert?.some((it) => it.kind === "assistant" && it.blocks)) this.syncCode(cx);
@@ -1268,13 +1282,14 @@ export default class HerdrChat extends View {
     this.dialog.sync(s.dialog);
     this.composer.dialogKeys = s.dialog?.method === "select" || s.dialog?.method === "confirm";
     this.composer.askCard = s.dialog?.method === "permission" || s.dialog?.method === "questions" ? s.dialog.method : null;
-    if (s.editorText != null && s.editorText !== this.editorAcked) {
+    if (!this.editorScopePending && s.editorText != null && s.editorText !== this.editorAcked) {
       // The host piles up text until it is acknowledged: only what this view hasn't added yet goes in.
       const added = this.editorAcked && s.editorText.startsWith(`${this.editorAcked}\n\n`) ? s.editorText.slice(this.editorAcked.length + 2) : s.editorText;
       this.editorAcked = s.editorText;
-      this.toComposer(added);
+      const remaining = this.asyncQuestions?.restoreEditorText(added) ?? added;
+      if (remaining) this.toComposer(remaining);
       this.req("ack_editor_text", {}, cx);
-    } else if (s.editorText == null) this.editorAcked = null;
+    } else if (!this.editorScopePending && s.editorText == null) this.editorAcked = null;
     if (this.composer.menu?.kind === "slash") this.updateMenu(cx);
     // The strip's steps stay open while the same plan is on, not for the next one.
     if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
@@ -1336,6 +1351,23 @@ export default class HerdrChat extends View {
     for (const im of images) this.composer.addChip(im.path, { size: im.size ?? null });
     for (const quote of [...(parsed?.quotes ?? []), ...quotes]) this.composer.addQuote(quote);
     this.composer.focus();
+  }
+
+  answerAsyncQuestion(id, answers, cx) {
+    const attempt = this.asyncQuestions?.begin(id, answers);
+    if (!attempt) return;
+    this.debug.mark();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const result = await this.req("send", { text: attempt.text, mode: "auto" }, cx, { timeout: 90_000 });
+        this.asyncQuestions?.sent(attempt, result);
+      } catch (e) {
+        if (this.asyncQuestions?.failed(attempt)) this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
@@ -4422,6 +4454,7 @@ export default class HerdrChat extends View {
 
   close() {
     if (this.viewer || this.termbar) return;
+    this.asyncQuestions?.release();
     if (this.groupMode) {
       // Closing the tab hibernates every unpromoted member (their host ends, the
       // conversation stays on disk), unregisters the group from the workbench at
@@ -4439,19 +4472,14 @@ export default class HerdrChat extends View {
     this.contextPublisher?.close();
     owners.delete(this.uid);
     this.autonomous?.shutdown?.().catch?.((error) => this.log(`autonomous delegation shutdown: ${error?.message ?? error}`));
-    this.delegation?.close();
+    const delegationClose = this.delegation?.close();
     this.groupScrolls.clear();
     this.agentStepsScrolls.clear();
     this.toolBodyScrolls.clear();
-    // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
-    if (this.sub || this.conn.hostTerminal()?.parent) {
-      this.conn?.close();
-      return;
-    }
-    // The chat's pane closed alone leaves the host's hidden pane, a tab that
-    // shows nothing. The host watches for that itself (host/panewatch.ts): it
-    // closes its pane, and the tab with it.
+    // Closing the view disconnects this client. The controller cleans up
+    // unpromoted Delegated Sessions; a Primary Chat host watches its pane close.
     this.conn?.close();
+    return delegationClose;
   }
 
   // ---- a sub-agent's chat ----------------------------------------------------------
@@ -4898,6 +4926,8 @@ export default class HerdrChat extends View {
     return {
       t, mono: monoFont(), expanded: this.expanded, full: this.full, cwd: this.cwd, colW: this.colW(), now: Date.now(),
       provider: this.providerId(), providerLabel: this.providerLabel(), userName: this.userName(),
+      asyncQuestion: (id) => this.asyncQuestions?.get(id) ?? null,
+      answerAsyncQuestion: (id, answers, cx) => this.answerAsyncQuestion(id, answers, cx),
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
       codeView: (key) => this.codeViews.get(key)?.entity ?? null,
       toggle: (id, cx) => this.toggle(id, cx), more: (id, cx) => this.more(id, cx),

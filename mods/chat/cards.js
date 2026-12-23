@@ -21,6 +21,7 @@ import { cardLive, defaultOpen, groupCards, groupContextLabel, groupSummary, lat
 import { SPACE } from "./space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "./delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips } from "./tool-format.js";
+import { ASYNC_QUESTIONS, parseAsyncQuestions } from "./async-questions-data.js";
 
 const MAX_LINES = 400;
 const EXPANDED_GROUP_MAX_H = 260;
@@ -1192,6 +1193,18 @@ function spansOrText(it, c, base) {
 
 function custom(it, c) {
   const t = c.t;
+  const ask = c.asyncQuestion?.(it.id);
+  if (ask) return v_flex().gap(SPACE.block).p(12).rounded(14).border_1().border_color(t.border).bg(t.popover)
+    .when(ask.status === "ready" && Boolean(ask.prose), (e) => e.child(markdown(`async-prose-${it.id}`, ask.prose, c)))
+    .when(ask.status !== "ready" && Boolean(ask.original), (e) => e.child(markdown(`async-prose-${it.id}`, ask.original, c)))
+    .when(ask.status === "ready", (e) => e.children(ask.form.view(t, (_kind, answers, cx) => c.answerAsyncQuestion(it.id, answers, cx))))
+    .when(Boolean(ask.error), (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(ask.error)))
+    .when(ask.status !== "ready", (e) => e.child(div().text_size(11.5).text_color(t.dim).child(ask.status === "sending" ? "Sending…" : "Answer sent")));
+  // History can contain the event without a live form. Show its original prose.
+  if (it.customType === ASYNC_QUESTIONS) {
+    const text = it.asyncQuestion ? it.text : parseAsyncQuestions(it)?.text;
+    return markdown(`async-history-${it.id}`, text || "Question unavailable", c);
+  }
   return v_flex()
     .child(v_flex().gap(4).px(12).py(8).rounded(10).border_1().border_color(t.border)
       .child(div().text_size(11).text_color(t.dim).child(it.customType ?? "message"))

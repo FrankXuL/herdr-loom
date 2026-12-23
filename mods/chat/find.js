@@ -1,3 +1,5 @@
+import { ASYNC_QUESTIONS, parseAsyncQuestions } from "./async-questions-data.js";
+
 const FILE_TOOL_VERBS = { read: "Read", edit: "Edit", write: "Write" };
 
 function toolTitle(it) {
@@ -114,6 +116,9 @@ export function findMatches(query, items, rows, runs = [], full = null) {
     const location = locationFor(item, byId, visibleItems);
     if (item.kind === "user" || item.kind === "assistant" || item.kind === "thinking") {
       addOccurrences(matches, needle, item, "text", item.text ?? "", location);
+    } else if (item.kind === "custom" && item.customType === ASYNC_QUESTIONS) {
+      const text = item.asyncQuestion ? item.text : parseAsyncQuestions(item)?.text;
+      addOccurrences(matches, needle, item, "text", text ?? "", location);
     } else if (item.kind === "tool") {
       addOccurrences(matches, needle, item, "title", toolTitle(item), location);
       addOccurrences(matches, needle, item, "output", toolOutput(item, full), location);

@@ -4,6 +4,7 @@ import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../../mods/cha
 import { cardLive, defaultOpen, groupCards, groupContextLabel, groupSummary, latestAgentTool } from "../../mods/chat/rows.js";
 import { SPACE } from "../../mods/chat/space.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips } from "../../mods/chat/tool-format.js";
+import { ASYNC_QUESTIONS, parseAsyncQuestions } from "../../mods/chat/async-questions-data.js";
 
 export const CARDS_SOURCE = readFileSync(new URL("../../mods/chat/cards.js", import.meta.url), "utf8");
 const UTIL_SOURCE = readFileSync(new URL("../../mods/chat/util.js", import.meta.url), "utf8");
@@ -183,6 +184,8 @@ export function loadCards(overrides = {}, exportNames = ["row", "item", "user", 
     fileTarget,
     latestActionLabel,
     searchChips,
+    ASYNC_QUESTIONS,
+    parseAsyncQuestions,
     ...overrides,
   };
   const keys = Object.keys(bindings);

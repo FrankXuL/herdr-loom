@@ -188,6 +188,7 @@ const nextSessionId = () => {
 };
 
 const lines = createInterface({ input: process.stdin });
+let pendingPromptId = null;
 lines.on("close", () => process.exit(0));
 process.stdin.on("end", () => process.exit(0));
 
@@ -215,6 +216,10 @@ lines.on("line", (line) => {
     const respond = () => send({ id, result: sessionPayload(params.sessionId) });
     if (mode === "slow-load") {
       setTimeout(respond, 300);
+      return;
+    }
+    if (mode === "stop-recovery-slow") {
+      setTimeout(respond, 700);
       return;
     }
     if (mode === "heartbeat-load") {
@@ -262,10 +267,35 @@ lines.on("line", (line) => {
         },
       });
     }
+    if ((["hang-prompt", "stop-recovery-slow"].includes(mode) && isFirstProcess)
+      || (mode === "reload-fail-all" && isFirstProcess && text === "hang")) {
+      pendingPromptId = id;
+      return;
+    }
+    if (mode === "prompt-cancel") {
+      pendingPromptId = id;
+      return;
+    }
+    if (mode === "late-prompt" && text === "hang-old") {
+      setTimeout(() => send({ id, result: { stopReason: "end_turn" } }), 5500);
+      return;
+    }
+    if (mode === "late-prompt" && text === "long-turn") {
+      setTimeout(() => send({ id, result: { stopReason: "end_turn" } }), 5300);
+      return;
+    }
     send({ id, result: { stopReason: "end_turn" } });
     return;
   }
-  if (method === "session/cancel") return;
+  if (method === "session/cancel") {
+    record({ method, params });
+    if (mode === "prompt-cancel" && pendingPromptId != null) {
+      const promptId = pendingPromptId;
+      pendingPromptId = null;
+      setTimeout(() => send({ id: promptId, result: { stopReason: "cancelled" } }), 25);
+    }
+    return;
+  }
   send({ id, result: {} });
 });
 `;
@@ -333,6 +363,133 @@ const settle = async (adapter) => {
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
 };
+
+const waitFor = async (predicate, message, timeout = 8000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(message);
+};
+
+test("Stop recovers the same session and holds a follow-up prompt until reconnect finishes", async (t) => {
+  const state = await makeAgy(t, { mode: "stop-recovery-slow" });
+  await state.adapter.start(null, state.host);
+  const sessionId = state.adapter.sessionId;
+  const originalProc = state.adapter.proc;
+  await state.adapter.prompt({ id: "p1", text: "quota exhausted", images: [] });
+  assert.equal(state.adapter.activePrompt, true);
+
+  const stopPressedAt = Date.now();
+  state.adapter.abort();
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  state.adapter.abort();
+  await waitFor(async () => {
+    const log = await records(state.capture);
+    return log.filter((entry) => entry.method === "session/load").length === 1
+      && log.filter((entry) => entry.method === "initialize").length === 2
+      && state.adapter.proc !== originalProc;
+  }, "repeating Stop should not delay reconnect beyond the original five-second timeout", 3500);
+  assert.ok(Date.now() - stopPressedAt < 6000, "repeating Stop keeps the first recovery deadline");
+
+  const nextPrompt = state.adapter.prompt({ id: "p2", text: "after restart", images: [] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  let log = await records(state.capture);
+  assert.equal(log.some((entry) => entry.method === "session/prompt" && entry.params.prompt?.[0]?.text === "after restart"), false,
+    "the follow-up prompt waits while session/load is still pending");
+  assert.equal((await nextPrompt).disposition, "started", "the follow-up prompt starts after reconnect finishes");
+
+  log = await records(state.capture);
+  const loads = log.filter((entry) => entry.method === "session/load");
+  assert.equal(loads[0].params.sessionId, sessionId);
+  assert.equal(state.adapter.sessionId, sessionId);
+  assert.equal(state.events.filter((event) => event.type === "run_settled" && event.aborted).length, 1);
+  assert.equal(state.events.some((event) => event.type === "notice" && /could not reload|did not respond/i.test(event.text)), false);
+
+  await settle(state.adapter);
+  assert.equal(state.adapter.activePrompt, false, "a prompt is accepted after the session reconnects");
+});
+
+test("a prompt that settles after Stop does not restart AGY", async (t) => {
+  const state = await makeAgy(t, { mode: "prompt-cancel" });
+  await state.adapter.start(null, state.host);
+  const originalProc = state.adapter.proc;
+  await state.adapter.prompt({ id: "p1", text: "cancel me", images: [] });
+  state.adapter.abort();
+  await waitFor(() => !state.adapter.activePrompt, "the cancellation response should settle the prompt");
+  assert.equal(state.events.filter((event) => event.type === "run_settled" && event.aborted).length, 1);
+
+  await new Promise((resolve) => setTimeout(resolve, 5200));
+  assert.equal(state.adapter.proc, originalProc, "normal cancellation never restarts the process");
+  assert.equal((await records(state.capture)).filter((entry) => entry.method === "initialize").length, 1);
+});
+
+test("a session switch makes the old Stop timer and delayed response harmless", async (t) => {
+  const state = await makeAgy(t, { mode: "late-prompt" });
+  await state.adapter.start(null, state.host);
+  const originalProc = state.adapter.proc;
+  await state.adapter.prompt({ id: "p1", text: "hang-old", images: [] });
+  state.adapter.abort();
+  await state.adapter.switchSession("session-switched");
+  assert.equal(state.adapter.sessionId, "session-switched");
+
+  assert.equal((await state.adapter.prompt({ id: "p2", text: "new turn", images: [] })).disposition, "started");
+  await settle(state.adapter);
+  await new Promise((resolve) => setTimeout(resolve, 5600));
+
+  assert.equal(state.adapter.proc, originalProc, "the previous session's timer cannot restart the switched session");
+  assert.equal(state.adapter.sessionId, "session-switched");
+  assert.equal((await records(state.capture)).filter((entry) => entry.method === "initialize").length, 1);
+  assert.equal(state.events.filter((event) => event.type === "run_settled").length, 1, "the delayed old response cannot settle the new turn twice");
+});
+
+test("a non-stopped long prompt is not subject to the Stop recovery timeout", async (t) => {
+  const state = await makeAgy(t, { mode: "late-prompt" });
+  await state.adapter.start(null, state.host);
+  const originalProc = state.adapter.proc;
+  await state.adapter.prompt({ id: "p1", text: "long-turn", images: [] });
+
+  await new Promise((resolve) => setTimeout(resolve, 5100));
+  assert.equal(state.adapter.activePrompt, true, "a long prompt remains active when the user has not pressed Stop");
+  assert.equal(state.adapter.proc, originalProc);
+  assert.equal((await records(state.capture)).filter((entry) => entry.method === "initialize").length, 1);
+  await waitFor(() => !state.adapter.activePrompt, "the long prompt should settle on its own", 1500);
+});
+
+test("a failed Stop recovery shows an error and exits the dead host", async (t) => {
+  const state = await makeAgy(t, { mode: "reload-fail-all" });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "hang", images: [] });
+  state.adapter.abort();
+
+  await waitFor(
+    () => state.events.some((event) => event.type === "notice" && /could not reconnect|could not reload/i.test(event.text)),
+    "a failed reconnect should produce a visible error notice",
+  );
+  assert.equal(state.events.filter((event) => event.type === "exited").length, 1);
+  assert.equal(state.adapter.alive, false);
+  assert.equal(state.events.filter((event) => event.type === "run_settled" && event.aborted).length, 1);
+});
+
+test("controller dispose waits for an in-flight Stop recovery and then disposes the reconnected process", async (t) => {
+  const state = await makeAgy(t, { mode: "stop-recovery-slow" });
+  await state.adapter.start(null, state.host);
+  await state.adapter.prompt({ id: "p1", text: "quota exhausted", images: [] });
+  let disposePromise = null;
+  state.host.emit = (event) => {
+    state.events.push(event);
+    if (event.type === "run_settled" && event.aborted) disposePromise = state.adapter.dispose();
+  };
+
+  state.adapter.abort();
+  await waitFor(() => disposePromise != null, "the controller should request dispose after Stop settles");
+  await disposePromise;
+  assert.equal(state.adapter.alive, false, "controller disposal happens after the recovery instead of racing its session/load");
+  const log = await records(state.capture);
+  assert.equal(log.filter((entry) => entry.method === "initialize").length, 2, "the recovery process is started only once");
+  assert.equal(log.filter((entry) => entry.method === "session/load").length, 1, "the controller does not trigger a second session reload");
+});
 
 test("providers-loader enhances the native agy adapter (plan handoff tool presentation)", async () => {
   const factories = await loadProviderFactories({

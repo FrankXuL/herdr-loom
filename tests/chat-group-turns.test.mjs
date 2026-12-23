@@ -501,6 +501,7 @@ test("a member host runs with --no-parent and the labels the workbench finds it 
   const argv = runtime.started[0];
   assert.ok(argv.includes("--no-parent"), "a Group Member has no Primary Agent to be a child of");
   assert.ok(!argv.includes("--parent"), "never a fake parent terminal");
+  assert.ok(!argv.includes("--outlive-parent"), "a Group Member has no process parent to outlive");
   for (const label of ["herdr-chat.chat=s-1", "herdr-chat.role=group-member", "herdr-chat.group=g-1", "herdr-chat.provider=codex", "herdr-chat.session-label=codex #1"]) {
     assert.ok(argv.includes(label), `missing label ${label}`);
   }

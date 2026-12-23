@@ -27,10 +27,12 @@ export function questionHeader(q) {
 }
 
 export class QuestionsForm {
-  constructor(questions, { onChange, focusComposer }) {
+  constructor(questions, { onChange, focusComposer, idPrefix = "dlg", inline = false }) {
     this.questions = questions;
     this.onChange = onChange;
     this.focusComposer = focusComposer;
+    this.idPrefix = idPrefix;
+    this.inline = inline;
     this.picked = new Map(); // question id → Set of option labels
     this.others = new Map(); // question id → InputState ("Other")
     this.otherFocus = null; // the question id whose Other field has the keyboard
@@ -214,6 +216,7 @@ export class QuestionsForm {
   }
 
   hint() {
+    if (this.inline) return "Choose an option or type Other";
     const q = this.questions[this.cur.q];
     if (!q) return "Enter submits · Esc cancels";
     const typing = this.otherFocus != null;
@@ -247,7 +250,7 @@ export class QuestionsForm {
               .flex().items_center().justify_center().child(on ? icon("check", 10).text_color(t.accent_foreground ?? t.background) : div())
             : div().flex_none().w(14).h(14).rounded_full().border_1().border_color(on ? t.accent : t.input)
               .flex().items_center().justify_center().child(on ? div().w(6).h(6).rounded_full().bg(t.accent) : div());
-          return h_flex().id(`dlg-q-${q.id}-${i}`).min_h(32).px(10).py(5).gap(10).items_center().rounded(10)
+          return h_flex().id(`${this.idPrefix}-q-${q.id}-${i}`).min_h(32).px(10).py(5).gap(10).items_center().rounded(10)
             .border_1().border_color(lit(i) ? t.accent : on ? alpha(t.accent, 0.4) : t.border).bg(on ? alpha(t.accent, 0.08) : lit(i) ? t.hover : t.background).cursor_pointer()
             .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.pick(qi, i); cx.notify(); })
             .child(mark)
@@ -256,7 +259,7 @@ export class QuestionsForm {
               .when(Boolean(o.description), (e) => e.child(div().text_size(11.5).text_color(t.dim).child(o.description))))
             .when(qi === this.cur.q, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(i < 9 ? String(i + 1) : "")));
         })))
-        .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
+        .when(this.others.has(q.id), (e) => e.child(div().id(`${this.idPrefix}-other-${q.id}`).key_context("HerdrChatDialog")
           .on_action("herdrchat_dialog_enter", (_e, cx) => {
             const out = this.key("enter", { inOther: qi });
             if (out) answer("answers", out, cx);
@@ -269,7 +272,7 @@ export class QuestionsForm {
     return [
       v_flex().gap(SPACE.block).children(blocks),
       h_flex().gap(10).items_center()
-        .child(h_flex().id("dlg-submit").h(30).px(14).items_center().rounded(10).cursor_pointer()
+        .child(h_flex().id(`${this.idPrefix}-submit`).h(30).px(14).items_center().rounded(10).cursor_pointer()
           .bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.dim).text_size(12.5).font_medium()
           .hover((s) => s.opacity(0.88)).on_click((_e, cx) => { const a = this.answers(); if (a) answer("answers", a, cx); })
           .child("Submit"))

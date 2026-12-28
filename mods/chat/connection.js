@@ -432,6 +432,19 @@ export class DelegatedHost {
     this.knownItemIds ??= new Set();
     for (const item of this.store.items) this.knownItemIds.add(item.id);
 
+    const rejectedNotices = new Set();
+    for (const item of upserts) {
+      if (!turnEvents.isPromptRejection?.(item)) continue;
+      const pending = [...this.runs].reverse().find((run) => !run.terminal && !run.accepted
+        && run.baseIds && !run.baseIds.has(item.id) && run.disposition === "pending"
+        && run.steerCandidate && run.steerAck && !run.steerEcho);
+      if (!pending) continue;
+      rejectedNotices.add(item.id);
+      void this.detachUnused(pending.copies ?? []);
+      this.rejectSend(pending, new Error(item.text));
+    }
+    const turnUpserts = rejectedNotices.size ? upserts.filter((item) => !rejectedNotices.has(item.id)) : upserts;
+
     const claimedPromptIds = new Set(this.runs.flatMap((run) => [...(run.promptIds ?? [])]));
     for (const item of upserts) {
       if (claimedPromptIds.has(item.id)) continue;
@@ -488,20 +501,20 @@ export class DelegatedHost {
       if (run.terminal || !run.baseIds) continue;
       if (run.queued || (run.steerPendingBy && run !== eventOwner)) continue;
       if (run.steerCandidate && (!run.steerEcho || !run.steerAck)) continue;
-      const fresh = upserts.filter((item) => !item.parent && !run.baseIds.has(item.id));
+      const fresh = turnUpserts.filter((item) => !item.parent && !run.baseIds.has(item.id));
       const ownsTurnEvidence = fresh.some((item) => turnEvents.isProviderOutput(item)
         || item.kind === "notice" && item.level === "error"
         || item.kind === "assistant" && item.stopReason === "error");
       if (!eventOwner && ownsTurnEvidence) eventOwner = this.turnOwner = run;
       if (eventOwner !== run) continue;
-      const notice = trackTurnErrorNotice(run.errorNotice, upserts, run.baseIds);
+      const notice = trackTurnErrorNotice(run.errorNotice, turnUpserts, run.baseIds);
       run.errorNotice = notice.errorNotice;
       if (run.errorNotice) run.lastError = run.errorNotice.text || "The delegated agent reported an error";
       else if (notice.successfulFinal) {
         run.lastError = null;
         run.assistantError = null;
       }
-      for (const item of upserts) {
+      for (const item of turnUpserts) {
         if (item.parent || run.baseIds.has(item.id)) continue;
         if (turnEvents.isProviderOutput(item)) run.providerOutput = true;
         if (item.kind === "assistant" && item.stopReason === "error") {
@@ -511,7 +524,7 @@ export class DelegatedHost {
         }
       }
     }
-    if (eventOwner) this.#trackAnswerItems(eventOwner, upserts);
+    if (eventOwner) this.#trackAnswerItems(eventOwner, turnUpserts);
 
     this.lastBusy = busy;
     this.maybeFinish();
@@ -572,7 +585,8 @@ export class DelegatedHost {
       if (run.terminal || run.rejection) continue;
       if (busy && !run.queued) run.sawWorking = true;
       const decision = this.#runDecision(run);
-      if (run.steerCandidate && run.steerAck && !run.steerEcho && phase === "idle" && !waiting) {
+      if (run.disposition === "queued" && run.steerCandidate && run.steerAck && !run.steerEcho
+        && phase === "idle" && !waiting) {
         run.steerCandidate = false;
         run.queued = true;
         run.acceptance.resolve();
@@ -621,6 +635,7 @@ export class DelegatedHost {
     };
     this.runs.push(run);
     const copies = [];
+    run.copies = copies;
     try {
       for (const path of images) {
         const attached = await this.connection.req("attach_image", { path }, { timeout: 30000 });
@@ -641,6 +656,7 @@ export class DelegatedHost {
       run.baseIds = new Set(this.store.items.map((item) => item.id));
       const data = await this.connection.req("send", { text, images: copies, mode }, { timeout: DELEGATION_SEND_MS });
       run.disposition = turnEvents.acknowledgement(data?.disposition, mode, { accepted: run.accepted }).disposition;
+      if (run.steerCandidate && ["started", "pending"].includes(run.disposition)) run.steerAck = true;
       if (run.rejection) throw run.rejection;
       if (run.terminal && !run.accepted) {
         await this.detachUnused(copies);
@@ -653,15 +669,11 @@ export class DelegatedHost {
       }
       if (data.disposition === "pending") {
         run.started = true;
-        // `pending` is a direct acceptance, unlike `queued`. A steer-capable
-        // host can therefore acknowledge the send before its echo or answer;
-        // do not leave this candidate waiting forever for provider output.
+        // A steer-capable Host's pending ACK resolves this direct send call,
+        // while its shared handle waits for acceptance before reporting delivery.
         if (run.steerCandidate) {
           if (run.steerEcho) this.confirmSteer(run);
-          else {
-            run.steerCandidate = false;
-            this.acceptPending(run);
-          }
+          else return data;
         }
         this.maybeFinish();
         await run.acceptance.promise;
@@ -709,6 +721,13 @@ export class DelegatedHost {
     }
   }
 
+  async waitForAcceptance(runId) {
+    const run = this.runs.find((candidate) => candidate.runId === runId);
+    if (!run) throw new Error(`Unknown delegated run: ${runId}`);
+    await run.acceptance.promise;
+    return run.accepted ? { disposition: run.disposition } : { disposition: "stopped" };
+  }
+
   accept(run, disposition) {
     if (run.terminal) return;
     const ack = turnEvents.acknowledgement(disposition, run.mode, { accepted: run.accepted });
@@ -747,7 +766,7 @@ export class DelegatedHost {
     if (run.terminal || run.accepted || run.rejection) return;
     run.accepted = true;
     run.started = true;
-    this.turnOwner = run;
+    if (!run.steerCandidate || run.steerEcho && run.steerAck) this.turnOwner = run;
     run.queued = false;
     this.publishRunning(run);
     run.acceptance.resolve();
@@ -756,6 +775,8 @@ export class DelegatedHost {
 
   confirmSteer(run) {
     run.queued = false;
+    run.steerCandidate = false;
+    run.steerAck = true;
     this.acceptPending(run);
     this.turnOwner = run;
     this.#trackAnswerItems(run, this.store.items);
@@ -1118,7 +1139,12 @@ function hostHandle({ cx, host, terminal, extra = null }) {
   const running = () => terminals().some((t) => t.address === terminal && t.state === "live");
   return {
     address: terminal,
-    send: (payload) => host.send(payload),
+    send: async (payload) => {
+      const data = await host.send(payload);
+      if (data?.disposition !== "pending") return data;
+      const acceptance = await host.waitForAcceptance(payload.runId);
+      return acceptance.disposition === "stopped" ? acceptance : data;
+    },
     answer: (payload) => host.answer(payload),
     getCapabilities: () => host.store.state.capabilities ?? {},
     stop: () => host.stop(),

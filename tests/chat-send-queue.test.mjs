@@ -1283,14 +1283,11 @@ function primarySteerReplay(kind, { id = kind, request } = {}) {
   return { route, view, recipientId, cx, oldUser, oldStream, selected };
 }
 
-test("Primary, Delegated, Group Member, and Peek Enter share FIFO admission and completion dispatch across steer capability policies", async () => {
+test("Primary, Delegated, Group Member, and Peek share FIFO admission under dynamically reported steering capability", async () => {
   const kinds = ["primary", "delegated", "group", "peek"];
-  const capabilityPolicies = [
-    { name: "insertable policy (Codex/Claude/Pi capability shape)", steer: true },
-    { name: "non-insertable policy (AGY/MyFlicker capability shape)", steer: false },
-  ];
-  for (const policy of capabilityPolicies) for (const kind of kinds) {
-    const route = routeView(kind, policy.steer);
+  const capabilityPolicies = [true, false];
+  for (const steer of capabilityPolicies) for (const kind of kinds) {
+    const route = routeView(kind, steer);
     const { view, recipientId } = route;
     const cx = sendCx();
     view.sendQueue.enqueue(recipientId, { route: kind === "group" ? "group" : kind === "primary" ? "primary" : "delegated", target: route.target, text: "already running" });
@@ -1429,6 +1426,201 @@ test("a matching queued echo observed while working still settles when its queue
     await cx.flush();
     assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item", "ordinary backlog"], `${kind}: late ACK consumes recorded same-round echo evidence`);
     assert.equal(view.sendQueue.active(recipientId)?.phase, "running");
+  }
+});
+
+test("an accepted started Send now releases on the prior working turn's idle edge in either ACK order", async () => {
+  for (const kind of ["primary", "peek"]) for (const ackOrder of ["before-idle", "after-idle"]) {
+    let resolveAck;
+    const { view, recipientId, cx, selected } = primarySteerReplay(kind, {
+      id: `${kind}-${ackOrder}-started-no-output`,
+      request: ({ calls }) => calls.length === 1 && ackOrder === "after-idle"
+        ? new Promise((resolve) => { resolveAck = resolve; })
+        : ({ disposition: "started" }),
+    });
+    view.store.state.phase = "working";
+    view.pendingQueueControl("now", selected.id, cx);
+    if (ackOrder === "before-idle") await cx.flush();
+    else await Promise.resolve();
+    assert.equal(view.primaryQueueAttempt?.ignoreAborted, true, `${kind}: steered attempts guard against an old abort`);
+
+    view.store.state.phase = "idle";
+    view.observePrimaryQueue(cx);
+    if (ackOrder === "after-idle") {
+      assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item"], `${kind}: no backlog before ACK`);
+      resolveAck({ disposition: "started" });
+    }
+    await cx.flush();
+    assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item", "ordinary backlog"],
+      `${kind}/${ackOrder}: started ACK plus the working-to-idle edge settles without echo or final`);
+  }
+});
+
+test("pending and queued Send now ACKs require their matching echo across both ACK orders", async () => {
+  for (const disposition of ["pending", "queued"]) for (const ackOrder of ["before-echo", "after-echo"]) {
+    let resolveAck;
+    const { view, recipientId, cx, selected } = primarySteerReplay("primary", {
+      id: `${disposition}-${ackOrder}`,
+      request: ({ calls }) => calls.length === 1 && ackOrder === "after-echo"
+        ? new Promise((resolve) => { resolveAck = resolve; }) : ({ disposition }),
+    });
+    view.store.state.phase = "working";
+    view.pendingQueueControl("now", selected.id, cx);
+    if (ackOrder === "before-echo") await cx.flush();
+    else { await Promise.resolve(); await Promise.resolve(); }
+
+    const echo = { id: `${disposition}-${ackOrder}-echo`, kind: "user", source: "queued", text: "Send now item" };
+    view.store.items = [view.store.items[0], view.store.items[1], echo];
+    view.store.state.items = view.store.items;
+    view.observePrimaryQueue(cx);
+    if (ackOrder === "after-echo") {
+      view.store.state.phase = "idle";
+      view.observePrimaryQueue(cx);
+      assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item"],
+        `${disposition}: an echo with no ACK cannot release backlog`);
+      resolveAck({ disposition });
+      await cx.flush();
+    }
+    view.store.state.phase = "idle";
+    view.observePrimaryQueue(cx);
+    await cx.flush();
+    assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item", "ordinary backlog"],
+      `${disposition}/${ackOrder}: matching echo and working-to-idle release one backlog item`);
+  }
+});
+
+test("a pending Send now ACK with no echo or output stays parked at idle", async () => {
+  for (const kind of ["primary", "peek"]) {
+    const { view, recipientId, cx, selected } = primarySteerReplay(kind, {
+      id: `${kind}-pending-no-echo`, request: async () => ({ disposition: "pending" }),
+    });
+    view.store.state.phase = "working";
+    view.pendingQueueControl("now", selected.id, cx);
+    await cx.flush();
+    view.store.state.phase = "idle";
+    view.observePrimaryQueue(cx);
+    await cx.flush();
+    assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item"], `${kind}: unconfirmed pending cannot drain backlog`);
+    assert.equal(view.sendQueue.active(recipientId)?.waitReason, "confirmation");
+    assert.equal(view.sendQueue.list(recipientId)[0]?.text, "ordinary backlog");
+  }
+});
+
+test("a pending Send now cannot claim the old streaming answer before its own echo", async () => {
+  for (const kind of ["primary", "peek"]) {
+    for (const finalShape of ["same-streaming-id", "new-id"]) {
+      const { view, recipientId, cx, oldUser, oldStream, selected } = primarySteerReplay(kind, {
+        id: `${kind}-pending-old-stream-final-${finalShape}`, request: async () => ({ disposition: "pending" }),
+      });
+      view.store.state.phase = "working";
+      view.pendingQueueControl("now", selected.id, cx);
+      await cx.flush();
+      const echo = { id: `${kind}-pending-own-echo-${finalShape}`, kind: "user", source: "queued", text: "Send now item" };
+      const p1Final = finalShape === "same-streaming-id"
+        ? { ...oldStream, streaming: false, stopReason: "settled", text: "P1 old answer" }
+        : { id: `${kind}-p1-new-id-final`, kind: "assistant", streaming: false, stopReason: "settled", text: "P1 old answer" };
+      view.store.items = [oldUser, p1Final];
+      view.store.state.items = view.store.items;
+      view.store.state.phase = "idle";
+      view.observePrimaryQueue(cx);
+      await cx.flush();
+
+      assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item"], `${kind}/${finalShape}: P1 final cannot release P2 backlog`);
+      assert.equal(view.sendQueue.active(recipientId)?.waitReason, "confirmation", `${kind}/${finalShape}: P2 pending remains unconfirmed`);
+      assert.equal(view.sendQueue.list(recipientId)[0]?.text, "ordinary backlog");
+
+      const p2Final = { id: `${kind}-p2-final-${finalShape}`, kind: "assistant", streaming: false, stopReason: "settled", text: "P2 answer" };
+      view.store.items = [oldUser, p1Final, echo, p2Final];
+      view.store.state.items = view.store.items;
+      view.store.state.phase = "idle";
+      view.observePrimaryQueue(cx);
+      await cx.flush();
+      assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item", "ordinary backlog"], `${kind}/${finalShape}: P2 echo and final release backlog`);
+    }
+  }
+});
+
+test("a fresh explicit P2 Host rejection survives P1's later streaming final", async () => {
+  const { view, recipientId, cx, oldUser, oldStream, selected } = primarySteerReplay("primary", {
+    id: "p2-explicit-rejection", request: async () => ({ disposition: "pending" }),
+  });
+  const oldNotice = { id: "p1-old-rejection", kind: "notice", source: "host", level: "error", text: "Codex rejected the message: old rejection" };
+  view.store.items = [oldUser, oldStream, oldNotice];
+  view.store.state.items = view.store.items;
+  const previousRun = view.sendQueue.active(recipientId);
+  const previousAttempt = {
+    runId: previousRun.runId, item: { id: previousRun.itemId, text: "old running" }, accepted: true,
+    busySeen: true, stopRequested: false, ackDisposition: "started",
+    baseItemIds: new Set([oldUser.id, oldStream.id, oldNotice.id]), baseStreamingIds: new Set([oldStream.id]),
+  };
+  view.primaryQueueAttempt = previousAttempt;
+  view.store.state.phase = "working";
+  view.pendingQueueControl("now", selected.id, cx);
+  await cx.flush();
+  const p2 = view.sendQueue.active(recipientId);
+  view.sendQueue.enqueue(recipientId, { route: "primary", text: "later backlog" });
+
+  const nested = { id: "p2-nested-parent", kind: "container" };
+  const wrongNotices = [
+    { id: "p2-nested-rejection", parent: nested.id, kind: "notice", source: "host", level: "error", text: "Codex rejected the message: nested" },
+    { id: "p2-generic-error", kind: "notice", source: "host", level: "error", text: "provider is temporarily unavailable" },
+  ];
+  view.store.items = [oldUser, oldStream, oldNotice, nested, ...wrongNotices];
+  view.store.state.items = view.store.items;
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipientId)?.runId, p2.runId, "nested and generic errors do not reject P2");
+
+  const p1Tool = { id: "p1-tool-after-p2-pending", kind: "tool", text: "P1 tool completed" };
+  const p1Text = { id: "p1-new-text-after-p2-pending", kind: "assistant", streaming: true, text: "P1 continues" };
+  view.store.items = [...view.store.items, p1Tool, p1Text];
+  view.store.state.items = view.store.items;
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipientId)?.runId, p2.runId, "P1 fresh provider output does not confirm pending P2");
+
+  const rejection = { id: "p2-fresh-rejection", kind: "notice", source: "host", level: "error", text: "Codex rejected the message: P2 was not accepted" };
+  view.store.items = [...view.store.items, rejection];
+  view.store.state.items = view.store.items;
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipientId)?.runId, previousRun.runId, "explicit rejection restores P1's active run");
+  assert.equal(view.primaryQueueAttempt, previousAttempt, "explicit rejection restores P1's local attempt");
+  assert.equal(view.sendQueue.stateFor(recipientId).paused?.status, "notTaken");
+  assert.deepEqual(view.sendQueue.list(recipientId).map((item) => item.text), ["ordinary backlog", "Send now item", "later backlog"],
+    "the rejected P2 payload remains intact exactly once");
+
+  view.drainRecipient = () => false;
+  view.store.items = [oldUser, { ...oldStream, streaming: false, stopReason: "settled", text: "P1 answer" }, oldNotice, nested, ...wrongNotices, rejection];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipientId), null, "P1 can complete from its own stream even after P2 rejection");
+  assert.equal(view.calls.length, 1, "P1 final cannot resend the pending P2 request");
+});
+
+test("pending and queued Send now stay parked through approval until their own echo and final", async () => {
+  for (const disposition of ["pending", "queued"]) {
+    const { view, recipientId, cx, selected } = primarySteerReplay("peek", {
+      id: `${disposition}-approval`, request: async () => ({ disposition }),
+    });
+    view.store.state.phase = "working";
+    view.pendingQueueControl("now", selected.id, cx);
+    await cx.flush();
+    const echo = { id: `${disposition}-approval-echo`, kind: "user", source: "queued", text: "Send now item" };
+    view.store.items = [view.store.items[0], echo];
+    view.store.state.items = view.store.items;
+    view.store.state.phase = "idle";
+    view.store.state.dialog = { id: "send-now-approval", method: "permission" };
+    view.store.state.dialogsPending = 1;
+    view.observePrimaryQueue(cx);
+    assert.equal(view.sendQueue.active(recipientId)?.runId != null, true, `${disposition}: approval keeps the turn active`);
+    assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item"]);
+
+    view.store.state.dialog = null;
+    view.store.state.dialogsPending = 0;
+    view.store.items = [view.store.items[0], echo, { id: `${disposition}-approval-final`, kind: "assistant", streaming: false, stopReason: "settled", text: "done" }];
+    view.store.state.items = view.store.items;
+    view.observePrimaryQueue(cx);
+    await cx.flush();
+    assert.deepEqual(view.calls.map((call) => call.args.text), ["Send now item", "ordinary backlog"], `${disposition}: own final releases backlog after approval`);
   }
 });
 

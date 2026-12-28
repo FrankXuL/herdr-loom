@@ -8,6 +8,7 @@
  *
  * The adapter calls these hooks (all optional):
  *   initialize(adapter, initializeResult)
+ *   steer(adapter, prompt, blocks)      // opt-in `_session/steering` delivery during an active turn
  *   transcriptRef(adapter, ref) -> absolute transcript path or null
  *   sessionIdFromRef(adapter, ref)
  *   applySessionMeta(adapter, sessionResult)
@@ -50,7 +51,7 @@ const states = new WeakMap();
 function stateFor(adapter) {
   let state = states.get(adapter);
   if (!state) {
-    state = { modern: false, listUnsupported: false, fork: false, modelMeta: new Map(), modelRatios: null, modelRatiosPromise: null };
+    state = { modern: false, listUnsupported: false, fork: false, steering: false, modelMeta: new Map(), modelRatios: null, modelRatiosPromise: null };
     states.set(adapter, state);
   }
   return state;
@@ -597,6 +598,7 @@ export const myflickerAcpExtension = {
 
   initialize(adapter, initialized) {
     const state = stateFor(adapter);
+    state.steering = initialized?._meta?.steering?.supported === true;
     const capabilities = initialized?.agentCapabilities?.sessionCapabilities;
     // 0.5.1 advertises list/fork/resume; 2.x drops `list` (returns -32601) and
     // makes session/load take a session id instead of an absolute transcript.
@@ -667,6 +669,7 @@ export const myflickerAcpExtension = {
     const contextWindow = contextWindowCapability(adapter);
     const providerRuntime = providerRuntimeCapability(adapter);
     return {
+      steer: state.steering === true,
       ...(contextWindow ? { contextWindow } : {}),
       ...(providerRuntime ? { providerRuntime } : {}),
       // A separate capability on purpose: the host's `fork` (per-message
@@ -674,6 +677,22 @@ export const myflickerAcpExtension = {
       ...(state.fork ? { sessionClone: true } : {}),
       rename: true,
     };
+  },
+
+  async steer(adapter, prompt, blocks) {
+    if (!stateFor(adapter).steering) return null;
+    const process = adapter.require();
+    const sessionId = adapter.requireSession();
+    const result = await process.request("_session/steering", {
+      sessionId,
+      prompt: blocks,
+      _meta: { steering: { idleBehavior: "promptRequired" } },
+    }, 30000);
+    if (result?.outcome === "injected") return { accepted: true, echo: true };
+    if (result?.outcome === "startedNewTurn") return { accepted: true, echo: false };
+    if (result?.outcome === "promptRequired") throw new Error(`${adapter.name} became idle before the steering message was delivered.`);
+    if (result?.outcome === "failed") throw new Error(`${adapter.name} could not deliver the steering message.`);
+    throw new Error(`${adapter.name} returned an unrecognized steering result.`);
   },
 
   /**

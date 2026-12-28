@@ -81,6 +81,22 @@ function stopReason(raw) {
   return "stop";
 }
 
+export function acpTurnResult(result) {
+  return { stopReason: stopReason(result?.stopReason), usage: normalizeUsage(result?.usage) };
+}
+
+export function acpUserMessage(prompt) {
+  const images = Array.isArray(prompt?.images) ? prompt.images : [];
+  return {
+    type: "user_message",
+    text: prompt?.lead ? prompt.lead.rest : prompt?.text,
+    images: images.length,
+    ...(images.length ? { imageBlocks: images } : {}),
+    ...(prompt?.lead?.skills?.length ? { skills: prompt.lead.skills } : {}),
+    clientId: prompt?.id,
+  };
+}
+
 function toolOutput(update) {
   const parts = [];
   const images = [];
@@ -176,6 +192,14 @@ class AcpMapper {
       }
       return events;
     }
+    events.push(...this.finishAssistantSegment(options));
+    this.tools.clear();
+    return events;
+  }
+
+  finishAssistantSegment(options = {}) {
+    if (!this.inAssistant) return [];
+    const events = [];
     this.closeBlock(events);
     events.push({
       type: "assistant_end",
@@ -191,7 +215,6 @@ class AcpMapper {
     this.openBlock = null;
     this.blocks = [];
     this.turnStarted = null;
-    this.tools.clear();
     return events;
   }
 
@@ -478,6 +501,9 @@ export class AcpAdapter {
   replayBuffer = null;
   activePrompt = false;
   promptGen = 0;
+  steeringPending = new Set();
+  deferredSettlement = null;
+  promptEchoes = [];
   aborting = false;
   fresh = false;
   supportsImages = false;
@@ -618,6 +644,9 @@ export class AcpAdapter {
   resetRunState() {
     this.activePrompt = false;
     this.promptGen++;
+    this.steeringPending.clear();
+    this.deferredSettlement = null;
+    this.promptEchoes = [];
     this.aborting = false;
     for (const [id, ask] of this.asks) {
       if (ask.kind === "permission") this.emit({ type: "ask_closed", id });
@@ -748,6 +777,7 @@ export class AcpAdapter {
     const kind = text(update.sessionUpdate);
     if (!kind) return;
     this.emit({ type: "heartbeat" });
+    if (kind === "user_message_chunk" && this.consumePromptEcho(update)) return;
     if (kind === "available_commands_update") {
       if (Array.isArray(update.availableCommands)) {
         this.availableCommands = normalizeCommands(update.availableCommands);
@@ -861,7 +891,39 @@ export class AcpAdapter {
     const sessionId = this.requireSession();
     const blocks = this.promptBlocks(prompt);
     if (!blocks.length) throw new Error("Nothing to send");
-    if (this.activePrompt) throw new Error(`${this.name} is still working: send it after this run, or press Esc to stop.`);
+    if (this.activePrompt) {
+      const canSteer = prompt?.busy === true
+        && (prompt?.mode === "auto" || prompt?.mode === "steer")
+        && !this.aborting
+        && this.asks.size === 0
+        && this.capabilities.steer
+        && typeof this.extension?.steer === "function";
+      if (!canSteer) throw new Error(`${this.name} is still working: send it after this run, or press Esc to stop.`);
+      const currentGeneration = this.promptGen;
+      const echo = { process, sessionId, generation: currentGeneration, blocks, index: 0, text: "" };
+      this.promptEchoes.push(echo);
+      this.steeringPending.add(echo);
+      let keepEcho = false;
+      try {
+        const accepted = await this.extension.steer(this, prompt, blocks);
+        if (!accepted?.accepted) throw new Error(`${this.name} did not accept the steering message.`);
+        const current = this.proc === process && this.sessionId === sessionId && currentGeneration === this.promptGen && this.activePrompt && !this.aborting;
+        keepEcho = Boolean(accepted.echo && current);
+        if (keepEcho) {
+          this.emitAll(this.mapper.finishAssistantSegment({ stopReason: "stop", model: this.modelRef() }));
+          this.emit(acpUserMessage(prompt));
+        }
+        return { disposition: "started" };
+      } finally {
+        if (!keepEcho) this.promptEchoes = this.promptEchoes.filter((item) => item !== echo);
+        this.steeringPending.delete(echo);
+        if (!this.steeringPending.size && this.deferredSettlement) {
+          const deferred = this.deferredSettlement;
+          this.deferredSettlement = null;
+          this.settle(deferred.process, deferred.generation, deferred.result);
+        }
+      }
+    }
     // A provider extension may take a slash command as a control op instead of
     // a prompt: `{ disposition: "handled" }` makes the host undo its optimistic
     // timeline entry, so switching an option leaves no message behind.
@@ -871,14 +933,17 @@ export class AcpAdapter {
     this.aborting = false;
     this.mapper.reset();
     const generation = this.promptGen;
-    this.emit({ type: "user_message", text: prompt.lead ? prompt.lead.rest : prompt.text, images: (prompt.images ?? []).length, ...prompt.images?.length ? { imageBlocks: prompt.images } : {}, ...prompt.lead?.skills?.length ? { skills: prompt.lead.skills } : {}, clientId: prompt.id });
+    if (this.capabilities.steer && typeof this.extension?.steer === "function") {
+      this.promptEchoes.push({ process, sessionId, generation, blocks, index: 0, text: "" });
+    }
+    this.emit(acpUserMessage(prompt));
     this.emit({ type: "run_started" });
     if (this.fresh) {
       this.fresh = false;
       this.emit({ type: "session", file: this.sessionRef(sessionId) });
     }
     process.request("session/prompt", { sessionId, prompt: blocks }, 0).then(
-      (result) => this.settle(process, generation, { stopReason: stopReason(result?.stopReason), usage: normalizeUsage(result?.usage) }),
+      (result) => this.settle(process, generation, acpTurnResult(result)),
       (error) => {
         if (this.proc !== process) return;
         this.settle(process, generation, { stopReason: "error", error: errorText(error) });
@@ -889,9 +954,15 @@ export class AcpAdapter {
 
   settle(process, generation, result) {
     if (this.proc !== process || generation !== this.promptGen) return;
+    if (this.steeringPending.size && !this.aborting) {
+      this.deferredSettlement = { process, generation, result };
+      return;
+    }
     const aborted = this.aborting;
     this.activePrompt = false;
     this.aborting = false;
+    this.promptEchoes = this.promptEchoes.filter((echo) => echo.process !== process || echo.generation !== generation);
+    this.promptGen++;
     this.emitAll(this.mapper.finishTurn({
       stopReason: aborted ? "aborted" : result.stopReason,
       model: this.modelRef(),
@@ -909,12 +980,45 @@ export class AcpAdapter {
   abort() {
     if (!this.proc || this.proc.exited || !this.sessionId) return;
     this.aborting = true;
+    this.steeringPending.clear();
+    this.promptEchoes = [];
     for (const [id, ask] of this.asks) {
       this.asks.delete(id);
       if (ask.kind === "permission") this.proc.respond(ask.rpcId, { outcome: { outcome: "cancelled" } });
       this.emit({ type: "ask_closed", id });
     }
     this.proc.notify("session/cancel", { sessionId: this.sessionId });
+    if (this.deferredSettlement) {
+      const deferred = this.deferredSettlement;
+      this.deferredSettlement = null;
+      this.settle(deferred.process, deferred.generation, deferred.result);
+    }
+  }
+
+  consumePromptEcho(update) {
+    const content = update?.content;
+    const expected = this.promptEchoes.find((item) => {
+      if (item.process !== this.proc || item.sessionId !== this.sessionId || item.generation !== this.promptGen) return false;
+      const block = item.blocks[item.index];
+      if (!block || content?.type !== block.type) return false;
+      if (block.type === "text") return typeof content.text === "string" && block.text.startsWith(item.text + content.text);
+      return block.type === "image" && content.data === block.data && content.mimeType === block.mimeType;
+    });
+    if (!expected) return false;
+    const block = expected.blocks[expected.index];
+    if (block.type === "text") {
+      expected.text += content.text;
+      if (expected.text === block.text) {
+        expected.index += 1;
+        expected.text = "";
+      }
+    } else if (block.type === "image" && content.data === block.data && content.mimeType === block.mimeType) {
+      expected.index += 1;
+    } else {
+      return false;
+    }
+    if (expected.index >= expected.blocks.length) this.promptEchoes = this.promptEchoes.filter((item) => item !== expected);
+    return true;
   }
 
   async history() {

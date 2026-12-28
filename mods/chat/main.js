@@ -2615,14 +2615,15 @@ export default class HerdrChat extends View {
       eventEvidence = { ...eventEvidence, prompt: rawEvidence.prompt };
     }
     const freshPrompt = eventEvidence.prompt;
-    const final = eventEvidence.final;
+    const pendingSteerWithoutPrompt = attempt.steer && attempt.ackDisposition === "pending" && !freshPrompt;
+    const final = pendingSteerWithoutPrompt ? null : eventEvidence.final;
     const queuedEcho = attempt.steer && freshPrompt?.source === "queued";
     if (queuedEcho && (busy || attempt.baseStreamingIds?.size > 0 || ["working", "compacting"].includes(prevPhase))) {
       attempt.queuedEchoObservedWhileBusy = true;
       attempt.busySeen = true;
     }
     // A same-frame user echo can confirm this attempt later in this method; preserve its working evidence first.
-    if (this.store.working() && (!attempt.ignoreAborted || (prevPhase === "idle" && this.store.working()))) {
+    if (busy && (!attempt.ignoreAborted || prevPhase === "idle")) {
       attempt.busySeen = true;
       if (attempt.ignoreAborted) attempt.ignoreAborted = false;
     }
@@ -2642,7 +2643,7 @@ export default class HerdrChat extends View {
       accepted: attempt.accepted,
       disposition: attempt.ackDisposition,
       hasPrompt: Boolean(freshPrompt),
-      providerOutput: eventEvidence.providerOutput,
+      providerOutput: pendingSteerWithoutPrompt ? false : eventEvidence.providerOutput,
       final,
       errorNotice: eventEvidence.errorNotice,
       error: this.store.state.phase === "error" ? this.store.state.error : null,
@@ -2653,8 +2654,9 @@ export default class HerdrChat extends View {
     const editorText = this.store.state.editorText;
     const itemText = attempt.sentText ?? attempt.item?.text;
     const promptReturned = attempt.promptItemId && !this.store.items.some((item) => item.id === attempt.promptItemId);
-    const hostRejected = promptReturned && this.store.items.some((item) => !attempt.baseItemIds.has(item.id)
-      && !item.parent && item.kind === "notice" && item.level === "error" && item.source === "host");
+    const hostRejected = this.store.items.some((item) => !attempt.baseItemIds.has(item.id)
+      && turnEvents.isPromptRejection(item)
+      && (promptReturned || attempt.steer && attempt.ackDisposition === "pending" && !freshPrompt));
     const returnedText = this.editorAcked && typeof editorText === "string" && editorText.startsWith(`${this.editorAcked}\n\n`)
       ? editorText.slice(this.editorAcked.length + 2) : editorText;
     const returnedForAttempt = promptReturned || (!attempt.accepted && !attempt.promptItemId)
@@ -2784,6 +2786,7 @@ export default class HerdrChat extends View {
           })) return;
           attempt.ackDisposition = acknowledgement.disposition;
           attempt.accepted ||= acknowledgement.disposition === "started";
+          attempt.busySeen ||= acknowledgement.disposition === "started" && (this.store.working() || attempt.steer);
           const currentActive = this.sendQueue.active(this.primaryQueueRecipientId);
           const stillCurrent = route === "primary"
             ? currentActive?.runId === runId
@@ -2827,14 +2830,11 @@ export default class HerdrChat extends View {
       try {
         let result;
         if (route === "delegated") {
-          if (!this.delegation) {
-            throw new Error("That Delegated Session is no longer attached");
-          } else {
-            result = await this.delegation.dispatch({
-              target: item.target, text: item.text, images: item.images.map((image) => image.path),
-              mode: steer ? "auto" : "followUp", runId, anchorItemId: this.latestPrimaryItemId(),
-            });
-          }
+          if (!this.delegation) throw new Error("That Delegated Session is no longer attached");
+          result = await this.delegation.dispatch({
+            target: item.target, text: item.text, images: item.images.map((image) => image.path),
+            mode: steer ? "auto" : "followUp", runId, anchorItemId: this.latestPrimaryItemId(),
+          });
         } else {
           if (!this.group) throw new Error("That Group Member is no longer attached");
           result = await this.group.dispatch({

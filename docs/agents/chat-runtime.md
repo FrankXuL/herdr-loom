@@ -23,13 +23,23 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 - **Leading slash & skill parsing**: In `runtime/herdr-chat/host/main.js`, `parseBuiltin` and `skillLead` inspect index `0` of outgoing `text`. Keep client-injected blocks (Quote Chips, one-shot directive envelopes) after the user's body text.
 - The approved Chat interaction design for timeline retention, one shared FIFO per recipient across composer and Peek entry points, `wb-file-preview` Markdown/media behavior, input cache rate, and context detail is in [Unified Chat interaction design](../chat-unified-ux-design.md). Its acceptance criteria complement [ADR-0005](../adr/0005-peer-group-chat-and-unified-multi-agent-timeline.md).
 
+## Delivery during an active turn
+
+Busy Enter and the main Send action enqueue in the app's per-recipient FIFO. Only explicit **Send now** attempts to insert into the current turn, when the recipient is busy, not waiting on a dialog, and reports steering support. Otherwise **Move to front** only reorders a pending item.
+
+Loom enables steering for Agy CLI versions 1.5.13 and later based on the [Antigravity ACP documentation](https://antigravity.google/docs/ide/extensions/acp/) and the [version observation](https://github.com/google-antigravity/antigravity-cli/issues/2422). This is Loom's compatibility floor.
+
+MyFlicker steering requires ACP initialize metadata `_meta.steering.supported === true` and uses `_session/steering`, as described in the [steering extension protocol](https://github.com/agentclientprotocol/codex-acp/blob/main/docs/steering.md). The capability comes from the connected agent.
+
+Stop pauses the pending queue. A fresh explicit message can still start while idle, and only **Continue queue** resumes the backlog. Use `mods/chat/turn-events.js` to interpret Host acknowledgements and turn completion for Primary Chat, Peek, Delegation Runs, and Member Turns. Each entry path identifies the events that belong to its turn and applies the decision to UI or persistence. `mods/chat/send-queue.js` owns each recipient's FIFO and recovery.
+
 ## Offline Chat Checks
 
 - `node scripts/check.mjs --no-native` runs static checks, all Node tests, and Python tests, then returns before looking for Herdr App. It does not impose a global network block.
 - `tests/chat-provider-offline-contract.test.mjs` exercises capability, send, and stop paths for all five provider adapters with fake I/O.
 - `tests/chat-send-queue.test.mjs` exercises the shared queue through Primary Chat, Delegated Session, Group Member, and Peek entry points.
 - `tests/chat-delegated-host.test.mjs` checks message ordering and steering over a simulated connection.
-- Use `mods/chat/turn-events.js` to interpret Host acknowledgements and turn completion for Primary Chat, Peek, Delegation Runs, and Member Turns. Each entry path identifies the events that belong to its turn and applies the decision to the UI or persistence. `mods/chat/send-queue.js` owns each recipient's FIFO and recovery.
+- `tests/chat-myflicker-2-acp.test.mjs` covers MyFlicker 2.x metadata negotiation, config options, and prompt handling with an offline ACP fixture, including delayed prompt replies.
 - `tests/chat-turn-events.test.mjs` covers the pure event policy, while `tests/helpers/chat-turn-scenarios.mjs` supplies shared offline scenarios to the queue and delegated-host checks.
 - These checks cover local contracts. They do not prove real application interaction, real model behavior, or external CLI behavior.
 

@@ -22,6 +22,7 @@ import { readFileSync } from "node:fs";
 import { chmod, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { acpTurnResult, acpUserMessage } from "./acp-adapter.js";
 
 const enhancedAdapters = new WeakSet();
 
@@ -244,13 +245,27 @@ function thoughtLevels(adapter) {
     .filter((value) => typeof value === "string" && value.length > 0);
 }
 
-function dynamicCapabilities(adapter, baseCapabilities) {
+function supportsBusySteering(version) {
+  const match = typeof version === "string" && version.match(/^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/);
+  if (!match) return false;
+  const actual = match.slice(1).map(Number);
+  const minimum = [1, 5, 13];
+  for (let index = 0; index < minimum.length; index += 1) {
+    if (actual[index] !== minimum[index]) return actual[index] > minimum[index];
+  }
+  return true;
+}
+
+function dynamicCapabilities(adapter, baseCapabilities, canSteer = false) {
   const active = isOrchestratorActive(adapter);
   const configLoaded = Array.isArray(adapter.configOptions) && adapter.configOptions.length > 0;
   const fallbackLevels = Array.isArray(baseCapabilities.thinkingLevels) ? baseCapabilities.thinkingLevels : [];
   const levels = active ? [] : configLoaded ? thoughtLevels(adapter) : fallbackLevels;
   return {
     ...baseCapabilities,
+    // Agy versions before 1.5.13 may terminate the session when a prompt is
+    // submitted during an active turn. Unknown versions stay on the safe path.
+    steer: canSteer,
     thinkingLevels: levels,
     ...(Array.isArray(adapter.availableModes) && adapter.availableModes.length
       ? { permissionModes: adapter.availableModes }
@@ -690,18 +705,29 @@ export function enhanceAgyAdapter(adapter) {
 
   const baseCapabilities = isPlainObject(adapter.capabilities) ? { ...adapter.capabilities } : {};
   const sessionNames = new Map();
+  let agyVersion = null;
+  let logicalPrompt = null;
   const originalEmit = adapter.emit.bind(adapter);
   adapter.emit = function wrappedEmit(event) {
+    if (event?.type === "version") agyVersion = text(event.version) ?? null;
+    if (event?.type === "exited") {
+      rejectPendingSteers(logicalPrompt, new Error("Antigravity exited before the steering prompt was accepted."));
+      logicalPrompt = null;
+    }
     if (event?.type === "session") {
       const id = text(event.id) ?? text(adapter.sessionId);
       if (id && typeof event.name === "string" && event.name.trim()) sessionNames.set(id, event.name.trim());
     }
-    return originalEmit(event);
+    const result = originalEmit(event);
+    if (event?.type === "version") {
+      originalEmit({ type: "capabilities", capabilities: { steer: supportsBusySteering(agyVersion) } });
+    }
+    return result;
   };
   Object.defineProperty(adapter, "capabilities", {
     configurable: true,
     enumerable: true,
-    get() { return dynamicCapabilities(adapter, baseCapabilities); },
+    get() { return dynamicCapabilities(adapter, baseCapabilities, supportsBusySteering(agyVersion)); },
   });
 
   const originalModelInfo = typeof adapter.modelInfo === "function" ? adapter.modelInfo.bind(adapter) : null;
@@ -720,6 +746,30 @@ export function enhanceAgyAdapter(adapter) {
   const clearStopRecovery = () => {
     if (stopRecovery?.timer) clearTimeout(stopRecovery.timer);
     stopRecovery = null;
+  };
+  const rejectPendingSteers = (turn, reason) => {
+    if (!turn) return;
+    for (const pending of turn.pendingSteers ?? []) {
+      if (pending.acknowledged || pending.cancelled) continue;
+      pending.cancelled = true;
+      pending.rejectAck(reason);
+    }
+  };
+  const commitSteer = (turn, pending) => {
+    if (pending.acknowledged || pending.cancelled) return;
+    if (logicalPrompt !== turn || turn.proc !== adapter.proc || turn.gen !== adapter.promptGen || adapter.aborting) return;
+    pending.acknowledged = true;
+    const index = turn.pendingSteers.indexOf(pending);
+    if (index >= 0) turn.pendingSteers.splice(index, 1);
+    if (adapter.mapper?.inAssistant) {
+      adapter.emitAll(adapter.mapper.finishTurn({ stopReason: "stop", model: adapter.modelRef() }));
+    }
+    adapter.emit(acpUserMessage(pending.prompt));
+    pending.resolveAck({ disposition: "started" });
+  };
+  const commitNextSteer = (turn) => {
+    const pending = turn.pendingSteers.find((item) => !item.acknowledged && !item.cancelled);
+    if (pending) commitSteer(turn, pending);
   };
   const sameStopPrompt = (left, right) => left?.proc === right.proc
     && left.gen === right.gen
@@ -740,6 +790,7 @@ export function enhanceAgyAdapter(adapter) {
     const capabilities = {
       thinkingLevels: active ? [] : thoughtLevels(adapter),
       permissionModes: Array.isArray(adapter.availableModes) ? adapter.availableModes : [],
+      steer: supportsBusySteering(agyVersion),
     };
     if (!reloadingOrchestrator) capabilities.orchestrator = orchestratorCapability(adapter);
     adapter.emit?.({ type: "capabilities", capabilities });
@@ -806,6 +857,8 @@ export function enhanceAgyAdapter(adapter) {
         try { await stopRecoveryPromise; } catch {}
       }
       clearStopRecovery();
+      rejectPendingSteers(logicalPrompt, new Error("Antigravity session changed before the steering prompt was accepted."));
+      logicalPrompt = null;
       resetTurnPlanTracking();
       return original.apply(this, args);
     };
@@ -818,6 +871,9 @@ export function enhanceAgyAdapter(adapter) {
         try { await stopRecoveryPromise; } catch {}
       }
       clearStopRecovery();
+      rejectPendingSteers(logicalPrompt, new Error("Antigravity reconnected before the steering prompt was accepted."));
+      agyVersion = null;
+      logicalPrompt = null;
       resetTurnPlanTracking();
       return originalStart(...args);
     };
@@ -825,18 +881,38 @@ export function enhanceAgyAdapter(adapter) {
 
   const originalSettle = typeof adapter.settle === "function" ? adapter.settle.bind(adapter) : null;
   if (originalSettle) {
-    adapter.settle = function wrappedSettle(proc, gen, end) {
-      try {
-        return originalSettle(proc, gen, end);
-      } finally {
-        if (stopRecovery?.proc === proc && stopRecovery.gen === gen) clearStopRecovery();
+    adapter.settle = function wrappedSettle(proc, gen, end, ownSteer = null) {
+      const turn = logicalPrompt;
+      const finish = (result) => {
+        try { return originalSettle(proc, gen, result); }
+        finally {
+          if (stopRecovery?.proc === proc && stopRecovery.gen === gen) clearStopRecovery();
+        }
+      };
+      if (turn && turn.proc === proc && turn.gen === gen && turn.sessionId === adapter.sessionId) {
+        if (turn.outstanding < 1) return;
+        if (adapter.aborting) {
+          rejectPendingSteers(turn, new Error("Antigravity steering prompt was cancelled by Stop."));
+          logicalPrompt = null;
+          try { return finish(end); }
+          finally { adapter.promptGen += 1; }
+        }
+        if (ownSteer && !ownSteer.acknowledged) commitSteer(turn, ownSteer);
+        else commitNextSteer(turn);
+        turn.outstanding -= 1;
+        if (end?.error || end?.stopReason === "error") turn.lastError = end;
+        if (turn.outstanding > 0) return;
+        logicalPrompt = null;
+        return finish(turn.lastError ?? end);
       }
+      return finish(end);
     };
   }
 
   const originalAbort = typeof adapter.abort === "function" ? adapter.abort.bind(adapter) : null;
   if (originalAbort) {
     adapter.abort = function wrappedAbort(...args) {
+      rejectPendingSteers(logicalPrompt, new Error("Antigravity steering prompt was cancelled by Stop."));
       const recovery = {
         proc: adapter.proc,
         gen: adapter.promptGen,
@@ -908,8 +984,82 @@ export function enhanceAgyAdapter(adapter) {
         orchestratorLock = false;
       }
     }
+    const mode = prompt?.mode;
+    const turn = logicalPrompt;
+    const canJoinTurn = supportsBusySteering(agyVersion)
+      && prompt?.busy === true
+      && (mode === "auto" || mode === "steer")
+      && adapter.activePrompt
+      && !adapter.aborting
+      && !(adapter.asks?.size > 0)
+      && turn?.proc === adapter.proc
+      && turn?.gen === adapter.promptGen
+      && turn?.sessionId === adapter.sessionId
+      && turn?.outstanding > 0;
+    if (canJoinTurn) {
+      const proc = turn.proc;
+      const sessionId = turn.sessionId;
+      const gen = turn.gen;
+      const blocks = adapter.promptBlocks(prompt);
+      if (!blocks.length) throw new Error("Nothing to send");
+      let response;
+      let resolveAck;
+      let rejectAck;
+      const acknowledgment = new Promise((resolve, reject) => {
+        resolveAck = resolve;
+        rejectAck = reject;
+      });
+      const pending = { prompt, resolveAck, rejectAck, acknowledged: false, cancelled: false };
+      try {
+        turn.outstanding += 1;
+        response = proc.request("session/prompt", { sessionId, prompt: blocks }, 0);
+      } catch (error) {
+        turn.outstanding -= 1;
+        throw error;
+      }
+      turn.pendingSteers.push(pending);
+      Promise.resolve(response).then(
+        (res) => {
+          adapter.settle(proc, gen, acpTurnResult(res), pending);
+        },
+        (error) => {
+          if (error?.agentExited) {
+            if (!pending.acknowledged) {
+              pending.cancelled = true;
+              rejectAck(error);
+            }
+            return;
+          }
+          if (!pending.acknowledged) {
+            pending.cancelled = true;
+            const index = turn.pendingSteers.indexOf(pending);
+            if (index >= 0) turn.pendingSteers.splice(index, 1);
+            turn.outstanding -= 1;
+            rejectAck(error);
+            return;
+          }
+          adapter.settle(proc, gen, { stopReason: "error", error: errText(error) }, pending);
+        },
+      );
+      return acknowledgment;
+    }
     if (!adapter.activePrompt && adapter.alive && adapter.sessionId) resetTurnPlanTracking();
-    return originalPrompt(prompt);
+    if (adapter.activePrompt) return originalPrompt(prompt);
+    const turnProc = adapter.proc;
+    const turnGen = adapter.promptGen;
+    const turnSessionId = adapter.sessionId;
+    const nextTurn = turnProc && turnSessionId
+      ? { proc: turnProc, gen: turnGen, sessionId: turnSessionId, outstanding: 1, lastError: null, pendingSteers: [] }
+      : null;
+    logicalPrompt = nextTurn;
+    try {
+      const result = await originalPrompt(prompt);
+      if (result?.disposition !== "started" && logicalPrompt === nextTurn) logicalPrompt = null;
+      return result;
+    } catch (error) {
+      if (logicalPrompt === nextTurn) logicalPrompt = null;
+      throw error;
+    }
   };
 
   const originalOnNotification = adapter.onNotification.bind(adapter);

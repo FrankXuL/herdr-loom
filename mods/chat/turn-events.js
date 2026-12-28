@@ -24,6 +24,11 @@ export function isProviderOutput(item) {
     || item?.kind === "plan");
 }
 
+export function isPromptRejection(item) {
+  return !item?.parent && item?.kind === "notice" && item.source === "host" && item.level === "error"
+    && typeof item.text === "string" && /^[^\r\n]+ rejected the message: /.test(item.text);
+}
+
 export function evidence(items = [], { baseIds = [], baseStreamingIds = [], prompt = null } = {}) {
   const base = setOf(baseIds);
   const streaming = setOf(baseStreamingIds);

@@ -31,6 +31,144 @@ const FENCE = /^\s*(`{3,}|~{3,})/;
 const HEADING = /^ {0,3}#{1,6}(\s|$)/;
 const LIST = /^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)/;
 const REFDEF = /^ {0,3}\[[^\]]+\]:\s/m;
+
+// Feed bare web addresses to TextView as CommonMark autolinks. Keep Markdown
+// syntax that already owns its URL, plus code, out of the linkifier.
+const URL_AT = /^https?:\/\/[^\s<>"'`，。！？；：、…]+/i;
+const URL_END = new Set(".,!?;:，。！？；：、…*\"'”’»");
+const CLOSE_PAIRS = { ")": "(", "]": "[", "}": "{", "）": "（", "】": "【", "〕": "〔", "〉": "〈", "》": "《", "」": "「", "』": "『" };
+const REFERENCE = /^ {0,3}\[([^\]]+)\]:/;
+
+function codeSpanEnd(text, start) {
+  let run = 1;
+  while (text[start + run] === "`") run++;
+  for (let i = start + run; i < text.length;) {
+    if (text[i] !== "`") { i++; continue; }
+    let close = 1;
+    while (text[i + close] === "`") close++;
+    if (close === run) return i + close;
+    i += close;
+  }
+  return -1;
+}
+
+function balancedEnd(text, start, open, close) {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "\\") { i++; continue; }
+    if (text[i] === "`") {
+      const end = codeSpanEnd(text, i);
+      if (end > i) { i = end - 1; continue; }
+    }
+    if (text[i] === open) depth++;
+    else if (text[i] === close && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function parenthesisEnd(text, start) {
+  const end = balancedEnd(text, start, "(", ")");
+  return end < 0 ? -1 : end + 1;
+}
+
+function markdownLinkEnd(text, start, references) {
+  const labelEnd = balancedEnd(text, start, "[", "]");
+  if (labelEnd < 0) return -1;
+  const next = text[labelEnd + 1];
+  if (next === "(") return parenthesisEnd(text, labelEnd + 1);
+  if (next === "[") {
+    const refEnd = balancedEnd(text, labelEnd + 1, "[", "]");
+    if (refEnd >= 0) return refEnd + 1;
+  }
+  const label = text.slice(start + 1, labelEnd).trim().replace(/\s+/g, " ").toLowerCase();
+  return references.has(label) ? labelEnd + 1 : -1;
+}
+
+function trimUrl(value) {
+  let url = value;
+  while (url && URL_END.has(url.at(-1))) url = url.slice(0, -1);
+  while (url) {
+    const close = url.at(-1);
+    const open = CLOSE_PAIRS[close];
+    if (!open) break;
+    const opens = [...url].filter((char) => char === open).length;
+    const closes = [...url].filter((char) => char === close).length;
+    if (closes <= opens) break;
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+
+function linkifyLine(line, references) {
+  if (!/https?:\/\//i.test(line)) return line;
+  let out = "";
+  for (let i = 0; i < line.length;) {
+    if (line[i] === "\\") {
+      const end = Math.min(line.length, i + 2);
+      out += line.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (line[i] === "`") {
+      const end = codeSpanEnd(line, i);
+      if (end > i) {
+        out += line.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    if (line[i] === "<") {
+      const end = line.indexOf(">", i + 1);
+      if (end >= 0 && /^<https?:\/\//i.test(line.slice(i, end + 1))) {
+        out += line.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    const linkStart = line[i] === "!" && line[i + 1] === "[" ? i + 1 : line[i] === "[" ? i : -1;
+    if (linkStart >= 0) {
+      const end = markdownLinkEnd(line, linkStart, references);
+      if (end > linkStart) {
+        out += line.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    const candidate = (line[i] === "h" || line[i] === "H") ? URL_AT.exec(line.slice(i))?.[0] : null;
+    const before = line[i - 1] ?? "";
+    if (candidate && !/[A-Za-z0-9_]/.test(before)) {
+      const url = trimUrl(candidate);
+      if (url.length >= "http://x".length) {
+        out += `<${url}>`;
+        i += url.length;
+        continue;
+      }
+    }
+    out += line[i++];
+  }
+  return out;
+}
+
+function linkifyMarkdown(text) {
+  const lines = String(text ?? "").split("\n");
+  const references = new Set(lines.map((line) => REFERENCE.exec(line)?.[1]?.trim().replace(/\s+/g, " ").toLowerCase()).filter(Boolean));
+  let fence = null;
+  return lines.map((line) => {
+    if (fence) {
+      const escaped = fence.marker[0] === "`" ? "`" : "~";
+      const close = new RegExp(`^ {0,3}${escaped}{${fence.marker.length},}[ \\t]*$`).test(line);
+      if (close) fence = null;
+      return line;
+    }
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (opening) {
+      fence = { marker: opening[1] };
+      return line;
+    }
+    if (/^(?: {4}|\t)/.test(line) || REFERENCE.test(line)) return line;
+    return linkifyLine(line, references);
+  }).join("\n");
+}
 export function mdChunks(text) {
   if (REFDEF.test(text)) return [{ text, heading: false }];
   const out = [];
@@ -64,8 +202,8 @@ const above = (heading, prev) => (prev == null ? 0 : heading ? SPACE.headingAbov
 // Markdown as its chunks, spaced (one TextView when it's one chunk).
 export function markdown(id, text, c) {
   const parts = mdChunks(text || " ");
-  if (parts.length === 1) return prose(id, parts[0].text, c?.openLink);
-  return v_flex().min_w(0).children(parts.map((p, j) => div().pt(above(p.heading, parts[j - 1])).child(prose(`${id}-${j}`, p.text, c?.openLink))));
+  if (parts.length === 1) return prose(id, linkifyMarkdown(parts[0].text), c?.openLink);
+  return v_flex().min_w(0).children(parts.map((p, j) => div().pt(above(p.heading, parts[j - 1])).child(prose(`${id}-${j}`, linkifyMarkdown(p.text), c?.openLink))));
 }
 
 // Whether a block starts or ends with a heading (for the space around it).

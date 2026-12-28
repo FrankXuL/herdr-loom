@@ -355,6 +355,9 @@ export default class HerdrChat extends View {
     this.queueOwnerChatId = p.queueOwnerChatId ?? this.chat;
     this.primaryQueueAttempt = null;
     this.primaryStopRequested = false;
+    this.primaryQueueRecipientId = primaryRecipientId(this.chat);
+    this.primaryQueueSessionFile = null;
+    this.primaryQueueBindingInitialized = false;
     this.provider = p.provider ?? null; // an id of PROVIDERS; null: the registry's, else DEFAULT_PROVIDER
     this.cwd = p.cwd || null;
     this.store = new Store();
@@ -1242,7 +1245,7 @@ export default class HerdrChat extends View {
       this.loadedAt = Date.now();
       if (!this.cwd) this.cwd = this.store.state.cwd;
       this.full.clear();
-      this.afterState(cx);
+      this.afterState(cx, { snapshot: true });
       this.syncCode(cx);
       this.syncAgentScrolls();
     } else if (rec.t === "patch") {
@@ -1269,14 +1272,18 @@ export default class HerdrChat extends View {
     }
   }
 
-  afterState(cx) {
+  afterState(cx, { snapshot = false } = {}) {
     const s = this.store.state;
-    this.observePrimaryQueue(cx);
+    const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
+    const wasBound = this.primaryQueueBindingInitialized;
+    const previousFile = this.primaryQueueSessionFile;
+    this.syncPrimaryQueueScope(file);
+    const scopeChanged = wasBound && previousFile !== null && previousFile !== file;
+    this.observePrimaryQueue(cx, { snapshot, scopeChanged });
     // The Primary Agent's native session file scopes its delegations: `/new`
     // and a `/resume` pick move the timeline to the arriving scope and save the
     // leaving one, so two primary conversations never see each other's cards.
     if (this.delegation) {
-      const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
       const previous = this.primarySessionFile;
       if (file !== previous) {
         this.primarySessionFile = file;
@@ -1446,7 +1453,7 @@ export default class HerdrChat extends View {
     // parser, and restore it when the send is definitively not taken.
     const hostBuiltin = Boolean(m && !images.length && cmd?.source === "builtin");
     if (!hostBuiltin) return this.admitSend({
-      recipientId: this.sub && this.peekRecipientId ? this.peekRecipientId : primaryRecipientId(this.chat),
+      recipientId: this.sub && this.peekRecipientId ? this.peekRecipientId : this.primaryQueueRecipientId,
       route: this.sub && this.peekRecipientId?.startsWith("group:") ? "group"
         : this.sub && this.peekRecipientId ? "delegated" : "primary",
       target: this.sub ? this.peekRecipientTarget : null,
@@ -1945,9 +1952,12 @@ export default class HerdrChat extends View {
   abort(cx) {
     if (!this.groupMode && !this.sub) {
       this.observePrimaryQueue(cx);
-      if (this.sendQueue.active(primaryRecipientId(this.chat))) {
+      const recipientId = this.primaryQueueRecipientId;
+      const active = this.sendQueue.active(recipientId);
+      if (active) {
+        this.sendQueue.requestStop(recipientId, active.runId);
         this.primaryStopRequested = true;
-        if (this.primaryQueueAttempt) this.primaryQueueAttempt.stopRequested = true;
+        if (this.primaryQueueAttempt?.runId === active.runId) this.primaryQueueAttempt.stopRequested = true;
       }
     }
     this.fire("abort", {}, cx, (d, cx) => {
@@ -2373,6 +2383,33 @@ export default class HerdrChat extends View {
     this.fire("set_thinking", { level: next }, cx);
   }
 
+  syncPrimaryQueueScope(sessionFile) {
+    if (this.groupMode || this.sub) return this.primaryQueueRecipientId;
+    const file = typeof sessionFile === "string" && sessionFile ? sessionFile : null;
+    if (this.primaryQueueBindingInitialized && this.primaryQueueSessionFile === file) return this.primaryQueueRecipientId;
+    const newSession = this.primaryQueueBindingInitialized && this.primaryQueueSessionFile !== null && file === null;
+    const switched = this.primaryQueueBindingInitialized && this.primaryQueueSessionFile !== null && this.primaryQueueSessionFile !== file;
+    const previousRecipientId = this.primaryQueueRecipientId;
+    const recipientId = this.sendQueue.bindPrimarySession(this.chat, file, { newSession });
+    this.primaryQueueRecipientId = recipientId;
+    this.primaryQueueSessionFile = file;
+    this.primaryQueueBindingInitialized = true;
+    if (!switched && this.editingSendQueue?.recipientId === previousRecipientId
+      && this.sendQueue.stateFor(recipientId).editing?.item?.id === this.editingSendQueue.id) {
+      this.editingSendQueue = { ...this.editingSendQueue, recipientId };
+    }
+    if (switched) {
+      if (this.editingSendQueue?.recipientId === previousRecipientId) {
+        this.sendQueue.cancelEdit(previousRecipientId, this.editingSendQueue.id);
+        this.editingSendQueue = null;
+        this.composer.clear();
+      }
+      this.primaryQueueAttempt = null;
+      this.primaryStopRequested = false;
+    }
+    return recipientId;
+  }
+
   queueRuntime(recipientId) {
     const unavailable = { busy: false, waiting: false, capabilities: { steer: false } };
     const hostState = () => ({
@@ -2382,7 +2419,7 @@ export default class HerdrChat extends View {
     });
     if (this.groupMode) return this.group?.recipientState?.(recipientId) ?? hostState();
     if (this.sub && this.peekRecipientId === recipientId) return hostState();
-    if (recipientId === primaryRecipientId(this.chat)) return hostState();
+    if (recipientId === this.primaryQueueRecipientId) return hostState();
     if (recipientId.startsWith("delegated:")) return this.delegation?.recipientState?.(recipientId) ?? unavailable;
     return unavailable;
   }
@@ -2391,7 +2428,7 @@ export default class HerdrChat extends View {
     return this.sendQueue.all().filter(({ item }) => {
       if (this.peekRecipientId) return item.recipientId === this.peekRecipientId;
       if (this.groupMode) return item.groupId === this.groupId;
-      return item.ownerChatId === this.queueOwnerChatId;
+      return item.recipientId === this.primaryQueueRecipientId || item.ownerChatId === this.queueOwnerChatId && item.recipientId.startsWith("delegated:");
     }).map(({ recipientId, item, active, paused }) => {
       const runtime = this.queueRuntime(recipientId);
       const targetLabel = item.label ?? item.target?.label ?? item.target?.provider ?? null;
@@ -2408,12 +2445,19 @@ export default class HerdrChat extends View {
     });
   }
 
+  queueRecipientVisible(recipientId) {
+    if (this.peekRecipientId) return recipientId === this.peekRecipientId;
+    if (this.groupMode) return recipientId.startsWith(`group:${this.groupId}:`);
+    if (recipientId.startsWith("primary:")) return recipientId === this.primaryQueueRecipientId;
+    return this.sendQueue.all().some(({ recipientId: key, item }) => key === recipientId && item.ownerChatId === this.queueOwnerChatId);
+  }
+
   composerQueueState() {
     const target = this.composer.delegationTarget();
     let recipientId = this.peekRecipientId;
     if (this.groupMode && target?.sessionId) recipientId = groupRecipientId(this.groupId, target.sessionId);
     else if (target?.kind === "session") recipientId = delegatedRecipientId(target.sessionId);
-    else if (!this.groupMode && !this.sub) recipientId = primaryRecipientId(this.chat);
+    else if (!this.groupMode && !this.sub) recipientId = this.primaryQueueRecipientId;
     if (!recipientId) return { busy: false, waiting: false, hasPending: false, canSteer: false };
     const state = this.sendQueue.stateFor(recipientId);
     const runtime = this.queueRuntime(recipientId);
@@ -2422,8 +2466,9 @@ export default class HerdrChat extends View {
       busy: runtime.busy === true,
       waiting: runtime.waiting === true,
       hasPending: state.items.length > 0,
-      active: Boolean(state.active),
+      active: state.active,
       canSteer: runtime.capabilities?.steer === true,
+      paused: state.paused,
     };
   }
 
@@ -2440,25 +2485,68 @@ export default class HerdrChat extends View {
 
   recipientSettled({ recipientId, runId, status, external = false } = {}, cx) {
     if (!recipientId || !runId) return;
+    const primary = recipientId.startsWith("primary:");
+    if (primary && recipientId !== this.primaryQueueRecipientId) return;
     const active = this.sendQueue.active(recipientId);
     if (!active) {
-      if (status === "completed") this.drainRecipient(recipientId, cx);
-      else if (status === "stopped" || status === "failed") this.sendQueue.pause(recipientId, status);
+      if (!primary && status === "completed") this.drainRecipient(recipientId, cx);
+      else if (!primary && (status === "stopped" || status === "failed")) this.sendQueue.pause(recipientId, status);
       cx?.notify();
       return;
     }
-    if (active.runId !== runId && !(external && active.observed)) return;
+    if (active.runId !== runId && !(external && !primary && active.observed && active.itemId === null)) return;
     if (!this.sendQueue.settle({ recipientId, runId: external ? active.runId : runId, status })) return;
     this.debug.mark();
     cx?.notify();
     if (status === "completed") this.drainRecipient(recipientId, cx);
   }
 
-  observePrimaryQueue(cx) {
+  observePrimaryQueue(cx, { snapshot = false, scopeChanged = false } = {}) {
     if (this.groupMode) return;
-    const recipientId = this.sub && this.peekRecipientId ? this.peekRecipientId : primaryRecipientId(this.chat);
+    const recipientId = this.sub && this.peekRecipientId ? this.peekRecipientId : this.primaryQueueRecipientId;
     let attempt = this.primaryQueueAttempt;
-    if (!attempt && (this.store.working() || this.store.state.dialog || this.store.state.dialogsPending) && this.sendQueue.hasPending(recipientId)) {
+    const busy = this.store.working();
+    const waiting = Boolean(this.store.state.dialog || this.store.state.dialogsPending);
+    if (!attempt && (!this.sub || busy || waiting) && (snapshot || scopeChanged || busy || waiting)
+      && ["idle", "working", "compacting", "error", "exited"].includes(this.store.state.phase)) {
+      const existing = this.sendQueue.active(recipientId);
+      let restoredStatus = this.store.state.phase === "error" ? "failed" : this.store.state.phase === "exited" ? "stopped" : null;
+      if (!restoredStatus && !busy && !waiting && existing?.accepted) {
+        let final = null;
+        for (let i = this.store.items.length - 1; i >= 0; i--) {
+          const item = this.store.items[i];
+          if (item.parent) continue;
+          if (item.kind === "user") break;
+          if (!final && item.kind === "assistant" && !item.streaming) final = item;
+        }
+        if (final?.stopReason === "aborted") restoredStatus = "stopped";
+        else if (final?.stopReason === "error") restoredStatus = "failed";
+      }
+      const restored = this.sendQueue.reconcile(recipientId, {
+        busy, waiting,
+        status: restoredStatus,
+      });
+      if (restored?.action === "settled") {
+        if (restored.status === "completed" && this.store.state.phase !== "error" && this.store.state.phase !== "exited") this.drainRecipient(recipientId, cx);
+        return;
+      }
+      const active = restored?.active ?? this.sendQueue.active(recipientId);
+      if (active && restored?.action === "running") {
+        const queued = this.sendQueue.list(recipientId).find((item) => item.id === active.itemId) ?? null;
+        attempt = this.primaryQueueAttempt = {
+          runId: active.runId, item: queued, accepted: active.accepted === true || active.observed === true, busySeen: busy && active.accepted === true || active.observed === true,
+          stopRequested: active.stopRequested === true,
+          ambient: active.observed === true, recovered: true,
+          baseItemIds: new Set(this.store.items.map((it) => it.id)),
+          baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
+        };
+      } else if (restored?.action === "none" && !this.sub && this.store.state.phase === "idle"
+        && !this.sendQueue.active(recipientId)) {
+        this.drainRecipient(recipientId, cx);
+        return;
+      }
+    }
+    if (!attempt && (busy || waiting) && this.sendQueue.hasPending(recipientId)) {
       const runId = this.sendQueue.observeRound(recipientId);
       if (!runId) return;
       attempt = this.primaryQueueAttempt = {
@@ -2477,9 +2565,9 @@ export default class HerdrChat extends View {
       if (attempt.ignoreAborted) attempt.ignoreAborted = false;
     }
 
-    const freshPrompt = attempt.item && this.store.items.find((item) => item.kind === "user" && !attempt.baseItemIds.has(item.id)
+    const freshPrompt = attempt.item && this.store.items.find((item) => !item.parent && item.kind === "user" && !attempt.baseItemIds.has(item.id)
       && ["composer", "queued"].includes(item.source));
-    const finalEvidence = this.store.items.some((item) => item.kind === "assistant" && !item.streaming
+    const finalEvidence = this.store.items.some((item) => !item.parent && item.kind === "assistant" && !item.streaming
       && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
     if ((freshPrompt || finalEvidence) && !attempt.accepted) {
       this.sendQueue.confirm(recipientId, attempt.runId, {
@@ -2500,32 +2588,32 @@ export default class HerdrChat extends View {
     }
     if (!attempt.accepted) {
       const editorText = this.store.state.editorText;
-      const itemText = attempt.sentText ?? attempt.item.text;
-      if (typeof editorText === "string" && editorText.includes(itemText)) {
+      const itemText = attempt.sentText ?? attempt.item?.text;
+      if (itemText && typeof editorText === "string" && editorText.includes(itemText)) {
         this.sendQueue.rejectPending(recipientId, attempt.runId, "The host returned this prompt without accepting it");
-        this.primaryQueueAttempt = null;
+        if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
         this.primaryRejectEditorText = editorText;
+      }
+      if (!busy && !waiting && (attempt.recovered || attempt.stopRequested || this.primaryStopRequested)) {
+        this.sendQueue.reconcile(recipientId, { busy: false, waiting: false, stopRequested: attempt.stopRequested || this.primaryStopRequested });
+        if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
+        this.primaryStopRequested = false;
       }
       return;
     }
-    const status = primaryRoundSettlement({
-      phase: this.store.state.phase,
-      busySeen: attempt.busySeen,
-      waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
-      stopRequested: attempt.stopRequested || this.primaryStopRequested,
-      ignoreAborted: attempt.ignoreAborted === true,
+    const status = primaryRoundSettlement({ phase: this.store.state.phase, busySeen: attempt.busySeen, waiting,
+      stopRequested: attempt.stopRequested || this.primaryStopRequested, ignoreAborted: attempt.ignoreAborted === true,
       error: this.store.state.phase === "error" ? this.store.state.error : null,
-      baseItemIds: attempt.baseItemIds,
-      baseStreamingIds: attempt.baseStreamingIds ?? [],
-      items: this.store.items,
-    });
-    if (!status || !this.sendQueue.settle({ recipientId, runId: attempt.runId, status })) return;
-    this.primaryQueueAttempt = null;
+      baseItemIds: attempt.baseItemIds, baseStreamingIds: attempt.baseStreamingIds ?? [], items: this.store.items.filter((item) => !item.parent) });
+    if (!status) return;
+    if (!this.sendQueue.settle({ recipientId, runId: attempt.runId, status })) return;
+    if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
     this.primaryStopRequested = false;
     if (status === "completed") this.drainRecipient(recipientId, cx);
   }
 
   drainRecipient(recipientId, cx) {
+    if (!this.groupMode && !this.sub && recipientId.startsWith("primary:") && recipientId !== this.primaryQueueRecipientId) return false;
     const runtime = this.queueRuntime(recipientId);
     if (runtime.busy || runtime.waiting) return false;
     const ticket = this.sendQueue.beginNext(recipientId);
@@ -2556,23 +2644,31 @@ export default class HerdrChat extends View {
         try {
           const data = await this.req("send", { text: sentText, ...(item.images?.length ? { images: item.images.map((image) => image.path) } : {}), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
           const disposition = data?.disposition ?? "started";
-          this.sendQueue.accept(recipientId, runId, { disposition });
+          if (!this.sendQueue.accept(recipientId, runId, { disposition })) return;
           attempt.accepted = disposition !== "pending";
+          const currentActive = this.sendQueue.active(this.primaryQueueRecipientId);
+          const stillCurrent = route === "primary"
+            ? currentActive?.runId === runId
+            : attachedPeek;
           if (disposition === "handled") {
-            this.sendQueue.settle({ recipientId, runId, status: "completed" });
-            this.primaryQueueAttempt = null;
-          } else this.observePrimaryQueue(cx);
+            if (this.sendQueue.settle({ recipientId, runId, status: "completed" })) {
+              if (this.primaryQueueAttempt?.runId === runId) this.primaryQueueAttempt = null;
+              if (stillCurrent) this.drainRecipient(route === "primary" ? this.primaryQueueRecipientId : recipientId, cx);
+            }
+          } else if (stillCurrent) this.observePrimaryQueue(cx);
           this.debug.mark();
           cx.notify();
         } catch (error) {
           const notTaken = error instanceof NotTaken;
-          this.sendQueue.fail(recipientId, runId, {
+          const currentActive = route === "primary" ? this.sendQueue.active(this.primaryQueueRecipientId) : null;
+          const stillCurrent = route !== "primary" || currentActive?.runId === runId;
+          if (!this.sendQueue.fail(recipientId, runId, {
             status: notTaken ? "notTaken" : "failed",
             uncertain: !notTaken,
             reason: message(error),
-          });
-          if (notTaken && envelopeSnapshot) this.autonomous?.restoreEnvelope(envelopeSnapshot);
-          if (notTaken) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
+          })) return;
+          if (notTaken && envelopeSnapshot && stillCurrent) this.autonomous?.restoreEnvelope(envelopeSnapshot);
+          if (notTaken && this.primaryQueueAttempt?.runId === runId) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
           this.flash(`Queue paused · ${message(error)}${notTaken ? "" : " (delivery needs confirmation)"}`, cx);
           this.debug.mark();
           cx.notify();
@@ -2629,6 +2725,16 @@ export default class HerdrChat extends View {
       ...(this.groupMode || this.peekGroupId ? { groupId: this.groupMode ? this.groupId : this.peekGroupId } : {}),
       label: target?.label ?? target?.provider ?? (route === "primary" ? this.providerName() : null),
     };
+    if (!runtime.busy && !runtime.waiting && current.paused?.status === "stopped" && !current.active && !editing?.id) {
+      const ticket = this.sendQueue.beginPausedFollowup(recipientId, payload);
+      if (!ticket) return false;
+      if (!composerCleared) this.composer.clear();
+      this.timeline.toBottom();
+      this.submitQueueTicket(recipientId, ticket, cx);
+      this.debug.mark();
+      cx.notify();
+      return true;
+    }
     const key = editing?.recipientId ?? recipientId;
     const item = editing?.id ? this.sendQueue.edit(key, editing.id, payload) : this.sendQueue.enqueue(key, payload);
     if (!item) {
@@ -2652,10 +2758,12 @@ export default class HerdrChat extends View {
     return true;
   }
 
-  pendingQueueControl(op, itemId, cx) {
+  pendingQueueControl(op, itemId, cx, expectedRunId = null) {
     const row = this.sendQueue.all().find((entry) => entry.item.id === itemId);
-    if (!row) return;
+    if (!row || !this.queueRecipientVisible(row.recipientId)) return;
     const { recipientId, item, active } = row;
+    if ((op === "retry" || op === "markSent")
+      && (!expectedRunId || active?.runId !== expectedRunId || active.phase !== "uncertain" || active.itemId !== item.id)) return;
     if (op === "remove") {
       this.sendQueue.remove(recipientId, item.id);
     } else if (op === "front") {
@@ -2663,7 +2771,8 @@ export default class HerdrChat extends View {
       this.drainRecipient(recipientId, cx);
     } else if (op === "now") {
       const runtime = this.queueRuntime(recipientId);
-      if (runtime.busy && !runtime.waiting && runtime.capabilities?.steer === true) {
+      if (runtime.busy && !runtime.waiting && runtime.capabilities?.steer === true
+        && (!active || active.phase === "running")) {
         const ticket = this.sendQueue.beginSteer(recipientId, item.id, { allowUntracked: runtime.busy === true });
         if (ticket) this.submitQueueTicket(recipientId, ticket, cx, { steer: true });
         else this.sendQueue.moveToFront(recipientId, item.id);
@@ -2688,6 +2797,15 @@ export default class HerdrChat extends View {
       this.debug.mark();
     } else if (op === "cancelEdit") {
       this.cancelSendQueueEdit(cx);
+    } else if (op === "retry") {
+      const runtime = this.queueRuntime(recipientId);
+      if (runtime.busy || runtime.waiting) return;
+      const ticket = this.sendQueue.retryUncertain(recipientId, item.id, expectedRunId);
+      if (ticket) this.submitQueueTicket(recipientId, ticket, cx);
+    } else if (op === "markSent") {
+      const runtime = this.queueRuntime(recipientId);
+      if (runtime.busy || runtime.waiting || !this.sendQueue.markSent(recipientId, item.id, expectedRunId)) return;
+      this.drainRecipient(recipientId, cx);
     } else if (op === "continue") {
       if (this.sendQueue.resume(recipientId)) this.drainRecipient(recipientId, cx);
     }
@@ -4454,8 +4572,8 @@ export default class HerdrChat extends View {
           return this.queueRow(op, id, cx);
         }
         if (what.startsWith("pending:")) {
-          const [, op, id] = what.split(":");
-          return this.pendingQueueControl(op, id, cx);
+          const [, op, id, runId] = what.split(":");
+          return this.pendingQueueControl(op, id, cx, runId ?? null);
         }
         if (what.startsWith("widget:")) {
           const k = what.slice(7);
@@ -5500,7 +5618,9 @@ export default class HerdrChat extends View {
     const followKey = keyName("followUp", null);
     const queue = this.composerQueueState();
     const queueBusy = queue.busy || queue.waiting || queue.active;
-    const queueHasWork = queueBusy || queue.hasPending;
+    const pausedForStop = queue.paused?.status === "stopped";
+    const queueHasPending = queue.hasPending && !pausedForStop;
+    const queueHasWork = queueBusy || queueHasPending;
     const enterAction = queueHasWork ? "queues" : "sends";
     const groupHint = this.flashText?.text ?? (this.composer.focused && !this.composer.value
       ? [sendKey && `${sendKey} sends to the @member`, "⌥↩ after this turn", "@ a Group Member", "/ commands in Peek", "Esc closes"].filter(Boolean).join(" · ")
@@ -5508,14 +5628,16 @@ export default class HerdrChat extends View {
     const hintText = this.groupMode ? groupHint : this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
       ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
       : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} ${enterAction}`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
-    const showSendNow = queueBusy || queue.hasPending;
-    const sendNowLabel = queue.busy && !queue.waiting && queue.canSteer ? "Send now" : "Move to front";
+    const canSendNow = queue.busy && !queue.waiting && !queue.paused && queue.canSteer
+      && (!queue.active || queue.active.phase === "running");
+    const showSendNow = canSendNow || (queue.hasPending && !queue.paused && !queue.waiting);
+    const sendNowLabel = canSendNow ? "Send now" : "Move to front";
     const composer = Popup.new("composer-anchor", this.composer.view(t, {
       ...c, working, footer, action: (a, cx) => this.action(a, cx),
       queueEditId: this.editingSendQueue?.id ?? null,
       cancelQueueEdit: (cx) => this.cancelSendQueueEdit(cx),
       queueBusy,
-      queueHasPending: queue.hasPending,
+      queueHasPending,
       showSendNow,
       sendNowLabel,
       sendNow: (cx) => this.send(cx, "auto", { sendNow: true }),

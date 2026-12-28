@@ -604,8 +604,10 @@ export function queueChips(v, s, t) {
   }
   const queueRows = groups.map((group) => {
     const paused = group.paused;
+    const uncertain = group.rows.find((row) => row.active?.phase === "uncertain" && row.active?.itemId === row.item?.id);
     const canContinue = Boolean(paused && paused.status !== "uncertain" && !group.waiting);
-    const statuses = [paused ? `Paused · ${paused.status ?? "Stopped"}` : null, group.waiting ? "Waiting for confirmation" : null].filter(Boolean);
+    const statuses = [uncertain ? "Delivery status unknown" : paused ? `Paused · ${paused.status ?? "Stopped"}` : null,
+      group.waiting ? "Waiting for confirmation" : null].filter(Boolean);
     const firstId = group.rows.find((row) => !row.locked)?.item?.id ?? group.rows[0]?.item?.id;
     const header = h_flex().id(`pending-queue-header-${group.recipientId}`).min_h(28).px(10).py(5).gap(7).items_center().flex_wrap().text_size(11.5)
       .child(icon(paused ? "clock" : "list-checks", 12).text_color(paused ? t.blocked : t.accent))
@@ -616,15 +618,18 @@ export function queueChips(v, s, t) {
       .hover((st) => st.bg(t.hover)).tooltip("Continue this recipient’s queue")
       .on_click((_e, cx) => { cx.stop_propagation(); v.control(`pending:continue:${firstId}`, cx); })
       .child("Continue queue"));
-    const rows = group.rows.map(({ item, locked, active, waiting, canSteer }, index) => {
+    const rows = group.rows.map(({ item, locked, active, waiting, canSteer, busy }, index) => {
       const attachments = (item.images ?? []).map((image) => typeof image === "string" ? image : image?.path).filter(Boolean);
       const quotes = item.quotes ?? [];
-      const sendState = locked ? (active?.phase === "uncertain" ? "Delivery unconfirmed" : active?.phase === "waiting" || waiting ? "Waiting" : "Sending") : null;
+      const uncertainDelivery = active?.phase === "uncertain" && active?.itemId === item.id;
+      const sendState = locked ? (uncertainDelivery ? null : active?.phase === "waiting" || waiting ? "Waiting" : "Sending") : null;
       const body = String(item.rawText ?? item.text ?? "");
-      const canSendNow = canSteer && !waiting && !paused;
-      const action = (name, label, tip) => h_flex().id(`pending-${name}-${item.id}`).flex_none().px(6).py(4).rounded(5).cursor_pointer().text_size(11)
-        .text_color(name === "remove" ? t.dim : t.accent).hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip(tip)
-        .on_click((_e, cx) => { cx.stop_propagation(); v.control(`pending:${name}:${item.id}`, cx); })
+      const canSendNow = busy && canSteer && !waiting && !paused && !locked
+        && (!active || active.phase === "running");
+      const canMoveToFront = index > 0;
+      const action = (name, label, tip, runId = null) => h_flex().id(`pending-${name}-${item.id}`).flex_none().px(6).py(4).rounded(5).cursor_pointer().text_size(11)
+        .text_color(name === "remove" || name === "markSent" ? t.dim : t.accent).hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+        .on_click((_e, cx) => { cx.stop_propagation(); v.control(`pending:${name}:${item.id}${runId ? `:${runId}` : ""}`, cx); })
         .child(label);
       const meta = [];
       if (attachments.length) meta.push(`${attachments.length} ${attachments.length === 1 ? "attachment" : "attachments"}`);
@@ -636,9 +641,16 @@ export function queueChips(v, s, t) {
           .child(div().flex_none().min_w(28).text_size(11).text_color(t.dim).child(`#${index + 1}`))
           .child(div().flex_1().min_w(100).truncate().text_size(12).line_height("17px").text_color(t.foreground).tooltip(body).child(body))
           .when(Boolean(sendState), (e) => e.child(div().flex_none().rounded(4).px(5).py(2).text_size(10.5).text_color(t.blocked).child(sendState)))
-          .when(!locked, (e) => e.child(h_flex().flex_none().gap(3).items_center().children([
+          .when(uncertainDelivery, (e) => e.child(v_flex().flex_none().min_w(0).gap(2)
+            .child(div().text_size(10.5).text_color(t.blocked).child("Check the conversation before retrying."))
+            .when(!busy && !waiting, (controls) => controls.child(h_flex().id(`pending-actions-${item.id}`).flex_wrap().gap(3).items_center().children([
+              action("retry", "Retry", "Retry may send a duplicate.", active.runId),
+              action("markSent", "Mark sent", "Confirm delivery without resending this message.", active.runId),
+            ])))))
+          .when(!locked && !uncertainDelivery, (e) => e.child(h_flex().id(`pending-actions-${item.id}`).flex_none().flex_wrap().gap(3).items_center().children([
             action("edit", "Edit", "Edit this pending message"),
-            action(canSendNow ? "now" : "front", canSendNow ? "Send now" : "Move to front", canSendNow ? "Attempt to send this message during the current turn" : "Move this message to the front of this recipient’s queue"),
+            ...(canSendNow ? [action("now", "Send now", "Attempt to send this message during the current turn")]
+              : canMoveToFront ? [action("front", "Move to front", "Move this message to the front of this recipient’s queue")] : []),
             action("remove", "Remove", "Remove this pending message"),
           ]))))
         .when(meta.length > 0, (e) => e.child(div().pl(35).text_size(10.5).text_color(t.dim).child(meta.join(" · "))))

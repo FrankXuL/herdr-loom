@@ -10,7 +10,7 @@ import {
   stripClientEnvelopes,
 } from "../mods/chat/autonomous-delegation.js";
 import { QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage } from "../mods/chat/delegation.js";
-import { primaryRecipientId } from "../mods/chat/send-queue.js";
+import { SendQueueCoordinator, primaryRecipientId } from "../mods/chat/send-queue.js";
 import { createAutonomousFixture, enable, ROOT } from "./autonomous-test-fixture.mjs";
 
 const source = (file) => readFile(new URL(`mods/chat/${file}`, `file://${ROOT}/`), "utf8");
@@ -256,11 +256,15 @@ function sendFixture({ commands = [], autonomous, reject }) {
   chat.chat = "test-chat";
   chat.store.items = [];
   chat.store.state.phase = "idle";
-  chat.sendQueue = {
-    accepted: [], failed: [],
-    accept(recipientId, runId, disposition) { this.accepted.push({ recipientId, runId, disposition }); },
-    fail(recipientId, runId, details) { this.failed.push({ recipientId, runId, details }); },
-  };
+  let queueState = { version: 1, recipients: {} };
+  let nextQueueId = 0;
+  chat.sendQueue = new SendQueueCoordinator({
+    read: () => queueState,
+    write: (value) => { queueState = value; },
+    createId: (prefix) => `${prefix}-fixture-${++nextQueueId}`,
+  });
+  chat.primaryQueueRecipientId = primaryRecipientId(chat.chat);
+  chat.primaryQueueAttempt = null;
   chat.observePrimaryQueue = () => {};
   chat.commandList = () => commands;
   chat.flash = () => {};
@@ -268,8 +272,10 @@ function sendFixture({ commands = [], autonomous, reject }) {
   const cx = { spawn(fn) { tasks.push(fn({ notify() {} })); }, notify() {} };
   chat.admitSend = (payload) => {
     admitted.push(payload);
-    const item = { ...payload, id: `queued-${admitted.length}` };
-    submitQueueTicket.call(chat, payload.recipientId, { item, runId: `run-${admitted.length}` }, cx);
+    chat.sendQueue.enqueue(payload.recipientId, payload);
+    const ticket = chat.sendQueue.beginNext(payload.recipientId);
+    assert.ok(ticket?.runId, "admission starts a real recipient ticket");
+    submitQueueTicket.call(chat, payload.recipientId, ticket, cx);
     return true;
   };
   chat.req = async (op, args) => {

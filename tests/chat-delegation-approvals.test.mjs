@@ -586,7 +586,8 @@ test("every Delegation Run card action is provided by the view's render context"
 function methodBody(source, signature) {
   const start = source.indexOf(signature);
   assert.ok(start >= 0, `could not find ${signature}`);
-  const open = source.indexOf("{", start);
+  const open = source.indexOf(") {", start) + 2;
+  assert.ok(open > start, `could not find the method body for ${signature}`);
   let depth = 0, quote = null, escaped = false, lineComment = false, blockComment = false;
   let end = -1;
   for (let i = open; i < source.length; i++) {
@@ -673,10 +674,10 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
 
 test("a restored parent Chat leaves promoted tabs to themselves", async () => {
   const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
-  const body = methodBody(mainSource, "  afterState(cx) {");
+  const body = methodBody(mainSource, "  afterState(cx, { snapshot = false } = {}) {");
   const afterState = new Function(
     "readRegistry", "registeredHost", "message", "samePlan",
-    `return function afterState(cx) {${body}};`,
+    `return function afterState(cx, { snapshot = false } = {}) {${body}};`,
   )(async () => null, () => null, (e) => String(e?.message ?? e), () => true);
 
   const bound = [];
@@ -693,9 +694,12 @@ test("a restored parent Chat leaves promoted tabs to themselves", async () => {
     dialog: { sync() {} },
     composer: { dialogKeys: false, askCard: null, menu: null },
     observePrimaryQueue() {},
+    syncPrimaryQueueScope(file) { this.syncedQueueScope = file; },
     publishContext() {},
     log() {}, syncAgentScrolls() {}, debug: { mark() {} },
     primarySessionFile: "/old.jsonl",
+    primaryQueueSessionFile: "/old.jsonl",
+    primaryQueueBindingInitialized: true,
   };
   const tasks = [];
   const cx = { spawn: (fn) => { tasks.push(fn({ notify() {} })); }, notify() {}, timer: { after() {}, every() {} } };

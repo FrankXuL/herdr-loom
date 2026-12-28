@@ -65,7 +65,7 @@ class NotTaken extends Error {}
 const answerAsyncQuestion = method("answerAsyncQuestion(id, answers, cx) {", { message: (e) => e.message, NotTaken });
 const { Store } = new Function("typedText", `${body(storeSource)}\nreturn { Store };`)((item) => item.text);
 const onRecord = method("onRecord(rec, cx) {");
-const afterState = method("afterState(cx) {", { samePlan: () => true });
+const afterState = method("afterState(cx, { snapshot = false } = {}) {", { samePlan: () => true });
 
 const theme = { border: "border", popover: "popover", foreground: "fg", dim: "dim", hover: "hover", accent: "accent", background: "bg", muted: "muted", input: "input", solid: "solid", raised: "raised", ansi1: "red" };
 const questions = [
@@ -178,7 +178,7 @@ test("session changes release old forms before editorText is returned to the com
   const view = {
     store: new Store(), asyncQuestions: manager, full: new Map(), dialog: { sync() {} },
     composer: { menu: null }, debug: { mark() {} }, syncCode() {}, syncAgentScrolls() {}, publishContext() {},
-    observePrimaryQueue() {},
+    observePrimaryQueue() {}, syncPrimaryQueueScope() {},
     onRecord, afterState, req: (op) => { ops.push(op); return Promise.resolve(); }, toComposer: (text) => returned.push(text),
   };
   const cx = makeCx();

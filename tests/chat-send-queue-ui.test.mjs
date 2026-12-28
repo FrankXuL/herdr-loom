@@ -139,7 +139,7 @@ test("queue rows show recipient, order, retained context, pause and expose isola
     { recipientId: "primary:chat-1", label: "Primary Chat", paused: { status: "stopped" }, item: { id: "p1", text: "Review the patch", images: [{ path: "/tmp/diff-shot.png" }], quotes: [{ id: "q1", label: "Codex reply" }] }, canSteer: false, locked: false },
     { recipientId: "primary:chat-1", label: "Primary Chat", paused: { status: "stopped" }, item: { id: "p2", text: "Check the edge cases" }, canSteer: false, locked: false },
     { recipientId: "group:room:member-1", label: "@Claude #1", paused: null, item: { id: "g1", text: "Waiting on confirmation" }, canSteer: true, locked: true, active: { phase: "waiting" }, waiting: true },
-    { recipientId: "delegated:session-2", label: "@Codex #2", paused: null, item: { id: "g2", text: "Summarize the test output" }, canSteer: true, locked: false },
+    { recipientId: "delegated:session-2", label: "@Codex #2", paused: null, item: { id: "g2", text: "Summarize the test output" }, canSteer: true, busy: true, active: { phase: "running" }, locked: false },
   ];
   const rendered = queueChips({ pendingQueueRows: () => rows, control: (key) => calls.push(key) }, { queue: { steering: [], followUp: ["host queued item"], followUpIds: [], followUpRemovable: [] }, capabilities: {} }, theme);
   const nodes = tree(rendered);
@@ -152,12 +152,81 @@ test("queue rows show recipient, order, retained context, pause and expose isola
   assert.equal(byId(rendered, "pending-edit-p1")?.tip, "Edit this pending message");
   assert.equal(byId(rendered, "pending-remove-g1"), undefined, "a confirmation-waiting item has no duplicate-prone controls");
   assert.equal(byId(rendered, "pending-now-g2")?.tip, "Attempt to send this message during the current turn");
-  assert.equal(byId(rendered, "pending-front-p1")?.childNodes[0], "Move to front");
+  assert.equal(byId(rendered, "pending-front-p1"), undefined, "the queue head has no Move to front action");
 
   byId(rendered, "pending-edit-p1").click({}, cx);
-  byId(rendered, "pending-front-p1").click({}, cx);
   byId(rendered, "pending-remove-p1").click({}, cx);
   byId(rendered, "pending-continue-p1").click({}, cx);
   byId(rendered, "pending-now-g2").click({}, cx);
-  assert.deepEqual(calls, ["pending:edit:p1", "pending:front:p1", "pending:remove:p1", "pending:continue:p1", "pending:now:g2"]);
+  assert.deepEqual(calls, ["pending:edit:p1", "pending:remove:p1", "pending:continue:p1", "pending:now:g2"]);
+});
+
+test("queue actions only offer Send now while the recipient is running and steerable", () => {
+  const rows = [
+    { recipientId: "group:g:busy", label: "@Codex #1", busy: true, canSteer: true, locked: false, active: { phase: "running" },
+      item: { id: "busy-head", text: "Head" } },
+    { recipientId: "group:g:busy", label: "@Codex #1", busy: true, canSteer: true, locked: false, active: { phase: "running" },
+      item: { id: "busy-next", text: "Next" } },
+    { recipientId: "group:g:dispatching", label: "@Pi #2", busy: true, canSteer: true, locked: false, active: { phase: "dispatching" },
+      item: { id: "dispatching-next", text: "Dispatching next" } },
+    { recipientId: "group:g:idle", label: "@Claude #1", busy: false, canSteer: true, locked: false,
+      item: { id: "idle-head", text: "Idle head" } },
+    { recipientId: "group:g:idle", label: "@Claude #1", busy: false, canSteer: true, locked: false,
+      item: { id: "idle-next", text: "Idle next" } },
+    { recipientId: "group:g:waiting", label: "@Pi #1", busy: true, waiting: true, canSteer: true, locked: false,
+      item: { id: "waiting-next", text: "Waiting next" } },
+    { recipientId: "group:g:waiting", label: "@Pi #1", busy: true, waiting: true, canSteer: true, locked: false,
+      item: { id: "waiting-last", text: "Waiting last" } },
+    { recipientId: "group:g:paused", label: "@Agy #1", busy: false, canSteer: true, paused: { status: "stopped" }, locked: false,
+      item: { id: "paused-head", text: "Paused head" } },
+  ];
+  const rendered = queueChips({ pendingQueueRows: () => rows, control() {} }, { queue: {} }, theme);
+
+  assert.equal(byId(rendered, "pending-now-busy-next")?.childNodes[0], "Send now");
+  assert.ok(byId(rendered, "pending-actions-busy-next")?.props.flex_wrap, "queue controls wrap at narrow widths");
+  assert.equal(byId(rendered, "pending-now-dispatching-next"), undefined, "dispatching work cannot be inserted into");
+  assert.equal(byId(rendered, "pending-now-idle-head"), undefined, "a busy-capable but idle recipient cannot claim to send now");
+  assert.equal(byId(rendered, "pending-front-idle-head"), undefined, "the idle queue head already has first position");
+  assert.equal(byId(rendered, "pending-front-idle-next")?.childNodes[0], "Move to front");
+  assert.equal(byId(rendered, "pending-now-waiting-next"), undefined, "confirmation wait cannot be steered");
+  assert.equal(byId(rendered, "pending-front-waiting-next"), undefined, "the waiting queue head already has first position");
+  assert.equal(byId(rendered, "pending-front-waiting-last")?.childNodes[0], "Move to front");
+  assert.equal(byId(rendered, "pending-continue-paused-head")?.childNodes[0], "Continue queue");
+  assert.equal(byId(rendered, "pending-now-paused-head"), undefined, "paused work cannot be steered");
+});
+
+test("uncertain delivery exposes only explicit retry and mark-sent decisions", () => {
+  const calls = [];
+  const rows = [{
+    recipientId: "delegated:session-3", label: "@Codex #3", busy: false, waiting: false, canSteer: true,
+    paused: { status: "uncertain" }, locked: true,
+    active: { runId: "qrun-7", itemId: "uncertain-7", phase: "uncertain" },
+    item: { id: "uncertain-7", text: "Possibly delivered", images: [{ path: "/tmp/context.png" }], quotes: [{ id: "q7", label: "Earlier answer" }] },
+  }, {
+    recipientId: "delegated:session-3", label: "@Codex #3", busy: false, waiting: false, canSteer: true,
+    paused: { status: "uncertain" }, locked: false,
+    active: { runId: "qrun-7", itemId: "uncertain-7", phase: "uncertain" },
+    item: { id: "following-7", text: "Later prompt" },
+  }];
+  const rendered = queueChips({ pendingQueueRows: () => rows, control: (key) => calls.push(key) }, { queue: {} }, theme);
+  const visible = text(rendered);
+  assert.match(visible, /Delivery status unknown/);
+  assert.match(visible, /Check the conversation before retrying/);
+  assert.match(visible, /Retry/);
+  assert.match(visible, /Mark sent/);
+  assert.match(visible, /context\.png/);
+  assert.match(visible, /Earlier answer/);
+  assert.equal(byId(rendered, "pending-continue-uncertain-7"), undefined, "ordinary Continue cannot bypass delivery confirmation");
+  assert.equal(byId(rendered, "pending-now-uncertain-7"), undefined, "uncertain delivery cannot be steered");
+  assert.equal(byId(rendered, "pending-edit-uncertain-7"), undefined, "uncertain delivery stays frozen until resolved");
+  assert.equal(byId(rendered, "pending-retry-following-7"), undefined, "only the uncertain item gets recovery controls");
+  assert.equal(byId(rendered, "pending-edit-following-7")?.tip, "Edit this pending message");
+  assert.equal(byId(rendered, "pending-remove-following-7")?.tip, "Remove this pending message");
+  assert.equal(byId(rendered, "pending-front-following-7")?.childNodes[0], "Move to front");
+  byId(rendered, "pending-retry-uncertain-7").click({}, cx);
+  byId(rendered, "pending-markSent-uncertain-7").click({}, cx);
+  assert.deepEqual(calls, ["pending:retry:uncertain-7:qrun-7", "pending:markSent:uncertain-7:qrun-7"]);
+  assert.equal(byId(rendered, "pending-retry-uncertain-7")?.tip, "Retry may send a duplicate.");
+  assert.equal(byId(rendered, "pending-markSent-uncertain-7")?.tip, "Confirm delivery without resending this message.");
+  assert.ok(byId(rendered, "pending-actions-uncertain-7")?.props.flex_wrap, "recovery controls wrap at narrow widths");
 });

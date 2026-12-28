@@ -40,16 +40,21 @@ function extractMethod(name) {
 
 const mainMethods = new Function(
   "primaryRecipientId", "planSendAdmission", "primaryRoundSettlement", "composeOutgoingMessage", "NotTaken", "message", "owners",
-  `return { ${["queueRuntime", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "close"].map(extractMethod).join(",\n")} };`,
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "abort", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
 )(primaryRecipientId, planSendAdmission, primaryRoundSettlement, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map());
 
+let nextViewId = 0;
+
 function primaryView({ phase = "idle", steer = false, request = async () => ({ disposition: "started" }), backing = { value: { version: 1, recipients: {} } } } = {}) {
+  const viewId = ++nextViewId;
   let nextId = 0;
   const calls = [];
   const flashes = [];
   const view = Object.assign(Object.create(mainMethods), {
     chat: "chat-main", queueOwnerChatId: "chat-main", groupMode: false, sub: null,
-    sendQueue: new SendQueueCoordinator({ read: () => backing.value, write: (value) => { backing.value = value; }, createId: (prefix) => `${prefix}-${++nextId}`, now: () => nextId }),
+    primarySessionFile: null, primaryQueueRecipientId: primaryRecipientId("chat-main"),
+    primaryQueueSessionFile: null, primaryQueueBindingInitialized: false,
+    sendQueue: new SendQueueCoordinator({ read: () => backing.value, write: (value) => { backing.value = value; }, createId: (prefix) => `view-${viewId}-${prefix}-${++nextId}`, now: () => nextId }),
     composer: {
       value: "", chips: [], quotes: [],
       delegationTarget: () => null,
@@ -66,6 +71,7 @@ function primaryView({ phase = "idle", steer = false, request = async () => ({ d
     },
     calls,
     flashes,
+    fire() {},
     req(op, args, cx, options) { calls.push({ op, args, options }); return request({ op, args, view, cx, calls }); },
     timeline: { toBottom() {} },
     debug: { mark() {} },
@@ -74,7 +80,7 @@ function primaryView({ phase = "idle", steer = false, request = async () => ({ d
     commandList: () => [],
     updater: { canRestart: () => false },
     autonomous: null,
-    viewer: false, termbar: false, uid: `test-${nextId}`,
+    viewer: false, termbar: false, uid: `test-view-${viewId}`,
     unregisterPromotedTab() {},
     groupScrolls: new Map(), agentStepsScrolls: new Map(), toolBodyScrolls: new Map(),
     latestPrimaryItemId: () => "primary-latest",
@@ -253,6 +259,39 @@ test("an uncertain dispatch is locked and cannot be retried by repeated idle edg
   assert.equal(queue.settle({ recipientId: recipient, runId: "older-run", status: "completed" }), false);
 });
 
+test("uncertain delivery needs a run-scoped UI choice to retry or mark sent", async () => {
+  const retryView = primaryView();
+  const retryRecipient = retryView.primaryQueueRecipientId;
+  const uncertain = retryView.sendQueue.enqueue(retryRecipient, { text: "possibly delivered" });
+  retryView.sendQueue.enqueue(retryRecipient, { text: "after uncertain" });
+  const attempt = retryView.sendQueue.beginNext(retryRecipient);
+  retryView.sendQueue.fail(retryRecipient, attempt.runId, { status: "uncertain", uncertain: true });
+  const idleCx = sendCx();
+  retryView.observePrimaryQueue(idleCx);
+  retryView.observePrimaryQueue(idleCx);
+  await idleCx.flush();
+  assert.equal(retryView.calls.length, 0, "idle snapshots do not retry an uncertain delivery");
+
+  retryView.control(`pending:retry:${uncertain.id}:${attempt.runId}`, idleCx);
+  await idleCx.flush();
+  assert.deepEqual(retryView.calls.map((call) => call.args.text), ["possibly delivered"]);
+  const retriedRunId = retryView.sendQueue.active(retryRecipient).runId;
+  assert.notEqual(retriedRunId, attempt.runId);
+  retryView.control(`pending:markSent:${uncertain.id}:${attempt.runId}`, idleCx);
+  assert.equal(retryView.sendQueue.active(retryRecipient).runId, retriedRunId, "a stale control cannot settle the retried run");
+
+  const sentView = primaryView();
+  const sentRecipient = sentView.primaryQueueRecipientId;
+  const delivered = sentView.sendQueue.enqueue(sentRecipient, { text: "already delivered" });
+  sentView.sendQueue.enqueue(sentRecipient, { text: "after confirmed" });
+  const uncertainRun = sentView.sendQueue.beginNext(sentRecipient);
+  sentView.sendQueue.fail(sentRecipient, uncertainRun.runId, { status: "uncertain", uncertain: true });
+  const sentCx = sendCx();
+  sentView.control(`pending:markSent:${delivered.id}:${uncertainRun.runId}`, sentCx);
+  await sentCx.flush();
+  assert.deepEqual(sentView.calls.map((call) => call.args.text), ["after confirmed"], "Mark sent drains the next item without retransmitting the uncertain one");
+});
+
 test("editing a pending row removes it from the runnable FIFO until it is saved or canceled", () => {
   const { queue } = queueHarness();
   const recipient = primaryRecipientId("chat-a");
@@ -309,6 +348,398 @@ test("the Primary Chat sender accepts an idle turn, queues a quick repeat, and r
   assert.equal(view.sendQueue.active(recipient).runId, secondRunId,
     "a late external completion for the old run cannot settle the newly dispatched queue item");
   assert.equal(view.calls.length, 2);
+});
+
+test("a rebuilt Primary Chat observes and drains one shared queue head exactly once", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const owner = primaryView({ backing });
+  const ownerCx = sendCx();
+  const recipient = primaryRecipientId(owner.chat);
+  owner.composer.value = "owner turn";
+  owner.send(ownerCx);
+  await ownerCx.flush();
+  const oldRunId = owner.sendQueue.active(recipient).runId;
+
+  const user = { id: "owner-user", kind: "user", source: "composer", text: "owner turn" };
+  owner.store.items = [user];
+  owner.store.state.items = owner.store.items;
+  owner.store.state.phase = "working";
+  owner.observePrimaryQueue(ownerCx);
+  owner.composer.value = "first queued";
+  owner.send(ownerCx);
+  await ownerCx.flush();
+  owner.composer.value = "second queued";
+  owner.send(ownerCx);
+  await ownerCx.flush();
+  owner.close();
+
+  const replacement = primaryView({ backing, phase: "working" });
+  const replacementCx = sendCx();
+  replacement.store.items = [user];
+  replacement.store.state.items = replacement.store.items;
+  replacement.observePrimaryQueue(replacementCx, { snapshot: true });
+  replacement.store.items = [user, { id: "owner-answer", kind: "assistant", streaming: false, stopReason: "settled" }];
+  replacement.store.state.items = replacement.store.items;
+  replacement.store.state.phase = "idle";
+  replacement.observePrimaryQueue(replacementCx);
+  await replacementCx.flush();
+  replacement.observePrimaryQueue(replacementCx);
+  await replacementCx.flush();
+
+  assert.deepEqual(replacement.calls.map((call) => call.args.text), ["first queued"]);
+  const replacementRunId = replacement.sendQueue.active(recipient).runId;
+  assert.notEqual(replacementRunId, oldRunId);
+  replacement.recipientSettled({ recipientId: recipient, runId: oldRunId, status: "completed", external: true }, replacementCx);
+  assert.equal(replacement.sendQueue.active(recipient).runId, replacementRunId, "a stale callback cannot settle the replacement run");
+  assert.deepEqual(replacement.sendQueue.list(recipient).map((item) => item.text), ["second queued"]);
+});
+
+test("a handled primary acknowledgement drains the next prompt", async () => {
+  let resolveFirst;
+  const view = primaryView({ request: ({ calls }) => calls.length === 1
+    ? new Promise((resolve) => { resolveFirst = resolve; })
+    : ({ disposition: "started" }) });
+  const recipient = primaryRecipientId(view.chat);
+  const cx = sendCx();
+  view.composer.value = "handled builtin";
+  view.send(cx);
+  await Promise.resolve();
+  await Promise.resolve();
+  view.composer.value = "queued behind handled";
+  view.send(cx);
+  await Promise.resolve();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["handled builtin"]);
+
+  resolveFirst({ disposition: "handled" });
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["handled builtin", "queued behind handled"]);
+  assert.equal(view.sendQueue.list(recipient).length, 0);
+});
+
+test("a fresh send bypasses an old stopped backlog; Continue drains only its first item", async () => {
+  const view = primaryView();
+  const recipient = primaryRecipientId(view.chat);
+  const startCx = sendCx();
+  view.composer.value = "active turn";
+  view.send(startCx);
+  await startCx.flush();
+  const stoppedRunId = view.sendQueue.active(recipient).runId;
+  const firstOld = view.sendQueue.enqueue(recipient, { text: "old backlog one" });
+  view.sendQueue.enqueue(recipient, { text: "old backlog two" });
+  const activeUser = { id: "active-user", kind: "user", source: "composer", text: "active turn" };
+  view.store.items = [activeUser];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "working";
+  view.observePrimaryQueue(startCx);
+  view.abort(startCx);
+  view.store.items = [activeUser, { id: "active-aborted", kind: "assistant", streaming: false, stopReason: "aborted" }];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(startCx);
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped");
+  assert.ok(stoppedRunId);
+
+  view.composer.value = "fresh after stop";
+  view.send(startCx);
+  await startCx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["active turn", "fresh after stop"]);
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.text), ["old backlog one", "old backlog two"]);
+
+  view.store.items = [
+    ...view.store.items,
+    { id: "fresh-user", kind: "user", source: "composer", text: "fresh after stop" },
+    { id: "fresh-answer", kind: "assistant", streaming: false, stopReason: "settled" },
+  ];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(startCx);
+  await startCx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["active turn", "fresh after stop"], "fresh completion does not drain stopped backlog");
+
+  view.pendingQueueControl("continue", firstOld.id, startCx);
+  await startCx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["active turn", "fresh after stop", "old backlog one"]);
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.text), ["old backlog two"]);
+});
+
+test("a stopped pending acknowledgement can be retried without unpausing its older backlog", async () => {
+  const view = primaryView({ request: ({ calls }) => ({ disposition: calls.length === 1 ? "pending" : "started" }) });
+  const recipient = view.primaryQueueRecipientId;
+  const cx = sendCx();
+  view.composer.value = "pending prompt";
+  view.send(cx);
+  await cx.flush();
+  const pendingRun = view.sendQueue.active(recipient);
+  assert.equal(pendingRun.phase, "waiting");
+  const backlog = view.sendQueue.enqueue(recipient, { text: "older backlog" });
+
+  view.store.state.phase = "working";
+  view.abort(cx);
+  view.store.state.phase = "idle";
+  view.store.items = [];
+  view.store.state.items = [];
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipient)?.phase, "uncertain", "Stop without host echo keeps the pending prompt recoverable");
+  const uncertainRun = view.sendQueue.active(recipient).runId;
+  const uncertainItem = view.sendQueue.list(recipient).find((item) => item.text === "pending prompt");
+  assert.ok(uncertainItem);
+
+  view.control(`pending:retry:${uncertainItem.id}:${uncertainRun}`, cx);
+  await cx.flush();
+  const retryRun = view.sendQueue.active(recipient);
+  assert.notEqual(retryRun?.runId, uncertainRun);
+  assert.equal(retryRun?.phase, "running");
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.id), [backlog.id]);
+
+  view.store.items = [
+    { id: "retry-user-1", kind: "user", source: "composer", text: "pending prompt" },
+    { id: "retry-answer-1", kind: "assistant", streaming: false, stopReason: "settled" },
+  ];
+  view.store.state.items = view.store.items;
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped", "resolving the pending prompt does not resume the prior backlog");
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["pending prompt", "pending prompt"]);
+
+  view.control(`pending:continue:${backlog.id}`, cx);
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["pending prompt", "pending prompt", "older backlog"]);
+});
+
+test("Primary Session scope hides another session's queue and rejects stale item controls", () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const view = primaryView({ backing });
+  const legacyRecipient = primaryRecipientId(view.chat);
+  const image = { path: "/attachments/a.png", size: 37 };
+  const itemA = view.sendQueue.enqueue(legacyRecipient, {
+    text: "only in session A", images: [image], route: "primary", ownerChatId: view.chat,
+  });
+  view.syncPrimaryQueueScope("session-A");
+  const recipientA = view.primaryQueueRecipientId;
+  assert.deepEqual(view.sendQueue.list(recipientA).map((item) => item.id), [itemA.id], "initial null-to-file binding preserves the existing Primary Chat queue");
+  assert.deepEqual(view.pendingQueueRows().map(({ item }) => item.id), [itemA.id]);
+
+  view.syncPrimaryQueueScope("session-B");
+  const recipientB = view.primaryQueueRecipientId;
+  assert.notEqual(recipientB, recipientA);
+  assert.deepEqual(view.pendingQueueRows(), [], "session B does not show session A's queue rows");
+  view.pendingQueueControl("remove", itemA.id, sendCx());
+  assert.equal(view.sendQueue.list(recipientA)[0].id, itemA.id, "a stale A row control cannot mutate its queue while B is active");
+
+  const itemB = view.sendQueue.enqueue(recipientB, { text: "only in session B", route: "primary", ownerChatId: view.chat });
+  view.syncPrimaryQueueScope("session-A");
+  assert.equal(view.primaryQueueRecipientId, recipientA);
+  assert.deepEqual(view.pendingQueueRows().map(({ item }) => item.id), [itemA.id]);
+  assert.deepEqual(view.sendQueue.list(recipientA)[0].images, [image]);
+  assert.notEqual(itemA.id, itemB.id);
+});
+
+test("a first Primary Session binding keeps an active queue edit cancellable and saveable", () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const cancelView = primaryView({ backing });
+  const legacyRecipient = cancelView.primaryQueueRecipientId;
+  const image = { path: "/attachments/edit.png", size: 73 };
+  const item = cancelView.sendQueue.enqueue(legacyRecipient, {
+    text: "original with image", images: [image], route: "primary", ownerChatId: cancelView.chat,
+  });
+  cancelView.toComposer = (text, images = []) => { cancelView.composer.value = text; cancelView.composer.chips = images.map((entry) => ({ ...entry })); };
+  const cancelCx = sendCx();
+
+  cancelView.pendingQueueControl("edit", item.id, cancelCx);
+  assert.equal(cancelView.editingSendQueue.recipientId, legacyRecipient);
+  cancelView.syncPrimaryQueueScope("session-A");
+  const recipientA = cancelView.primaryQueueRecipientId;
+  assert.equal(cancelView.editingSendQueue.recipientId, recipientA, "the view edit follows the coordinator's migrated edit entry");
+  assert.equal(cancelView.cancelSendQueueEdit(cancelCx), true);
+  assert.equal(cancelView.sendQueue.list(recipientA)[0].id, item.id, "cancel restores the exact item after first binding");
+
+  const saveView = primaryView({ backing: { value: { version: 1, recipients: {} } } });
+  const saveLegacyRecipient = saveView.primaryQueueRecipientId;
+  const savedItem = saveView.sendQueue.enqueue(saveLegacyRecipient, {
+    text: "original with image", images: [image], route: "primary", ownerChatId: saveView.chat,
+  });
+  saveView.toComposer = (text, images = []) => { saveView.composer.value = text; saveView.composer.chips = images.map((entry) => ({ ...entry })); };
+  const saveCx = sendCx();
+  saveView.pendingQueueControl("edit", savedItem.id, saveCx);
+  saveView.syncPrimaryQueueScope("session-A");
+  const saveRecipientA = saveView.primaryQueueRecipientId;
+  assert.equal(saveView.editingSendQueue.recipientId, saveRecipientA);
+  saveView.store.state.phase = "working";
+  saveView.composer.value = "saved after binding";
+  assert.equal(saveView.send(saveCx), true);
+  assert.equal(saveView.sendQueue.list(saveRecipientA)[0].text, "saved after binding");
+  assert.deepEqual(saveView.sendQueue.list(saveRecipientA)[0].images, [image]);
+
+  saveView.pendingQueueControl("edit", savedItem.id, saveCx);
+  assert.ok(saveView.editingSendQueue);
+  saveView.syncPrimaryQueueScope("session-B");
+  assert.equal(saveView.editingSendQueue, null, "a real session switch cancels the active edit safely");
+  assert.equal(saveView.composer.value, "", "switching session clears the edited prompt and attachment references");
+  assert.deepEqual(saveView.pendingQueueRows(), [], "session B cannot see A's restored edit");
+  saveView.syncPrimaryQueueScope("session-A");
+  assert.deepEqual(saveView.pendingQueueRows().map(({ item: row }) => row.id), [savedItem.id]);
+  assert.deepEqual(saveView.sendQueue.list(saveRecipientA)[0].images, [image]);
+});
+
+test("a late handled acknowledgement from Primary Session A cannot settle or drain session B", async () => {
+  let resolveA;
+  const view = primaryView({ request: ({ calls }) => calls.length === 1
+    ? new Promise((resolve) => { resolveA = resolve; })
+    : ({ disposition: "started" }) });
+  const cx = sendCx();
+  view.syncPrimaryQueueScope("session-A");
+  const recipientA = view.primaryQueueRecipientId;
+  view.composer.value = "A active";
+  view.send(cx);
+  await Promise.resolve();
+  await Promise.resolve();
+  view.composer.value = "A backlog";
+  view.send(cx);
+  await Promise.resolve();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["A active"]);
+
+  view.syncPrimaryQueueScope("session-B");
+  const recipientB = view.primaryQueueRecipientId;
+  view.composer.value = "B active";
+  view.send(cx);
+  await Promise.resolve();
+  await Promise.resolve();
+  const runB = view.sendQueue.active(recipientB).runId;
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["A active", "B active"]);
+
+  resolveA({ disposition: "handled" });
+  await cx.flush();
+  assert.equal(view.sendQueue.active(recipientB).runId, runB, "A's late ACK cannot settle B's active run");
+  assert.deepEqual(view.sendQueue.list(recipientA).map((item) => item.text), ["A backlog"]);
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["A active", "B active"], "A backlog never dispatches into B");
+
+  view.syncPrimaryQueueScope("session-A");
+  view.observePrimaryQueue(cx, { scopeChanged: true });
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["A active", "B active", "A backlog"], "returning to A drains its idle queue head once");
+  assert.equal(view.sendQueue.active(recipientB).runId, runB, "returning to A does not settle B's active run");
+  assert.deepEqual(view.sendQueue.list(recipientA), []);
+});
+
+test("a handled acknowledgement captured before first session binding drains the preserved queue", async () => {
+  let resolveFirst;
+  const view = primaryView({ request: ({ calls }) => calls.length === 1
+    ? new Promise((resolve) => { resolveFirst = resolve; })
+    : ({ disposition: "started" }) });
+  const cx = sendCx();
+  const legacyRecipient = view.primaryQueueRecipientId;
+  view.composer.value = "before first file";
+  view.send(cx);
+  await Promise.resolve();
+  await Promise.resolve();
+  view.composer.value = "queue head preserved by bind";
+  view.send(cx);
+  await Promise.resolve();
+  view.syncPrimaryQueueScope("session-A");
+  const scopedRecipient = view.primaryQueueRecipientId;
+  assert.notEqual(scopedRecipient, legacyRecipient);
+
+  resolveFirst({ disposition: "handled" });
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["before first file", "queue head preserved by bind"]);
+  assert.equal(view.sendQueue.list(scopedRecipient).length, 0);
+});
+
+test("a rebuilt idle Primary Chat releases an accepted run with no backlog before a fresh send", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const owner = primaryView({ backing });
+  const ownerCx = sendCx();
+  const recipient = primaryRecipientId(owner.chat);
+  owner.composer.value = "owner turn";
+  owner.send(ownerCx);
+  await ownerCx.flush();
+  const oldRunId = owner.sendQueue.active(recipient).runId;
+  owner.store.state.phase = "working";
+  owner.observePrimaryQueue(ownerCx);
+  owner.close();
+
+  const replacement = primaryView({ backing, phase: "idle" });
+  const replacementCx = sendCx();
+  replacement.observePrimaryQueue(replacementCx, { snapshot: true });
+  replacement.composer.value = "fresh after reopen";
+  replacement.send(replacementCx);
+  await replacementCx.flush();
+  assert.deepEqual(replacement.calls.map((call) => call.args.text), ["fresh after reopen"]);
+  assert.notEqual(replacement.sendQueue.active(recipient)?.runId, oldRunId);
+});
+
+test("an ordinary idle patch cannot settle a just-started turn before working is observed", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const owner = primaryView({ backing });
+  const ownerCx = sendCx();
+  const recipient = primaryRecipientId(owner.chat);
+  owner.composer.value = "just started";
+  owner.send(ownerCx);
+  await ownerCx.flush();
+  const oldRunId = owner.sendQueue.active(recipient).runId;
+  const pending = owner.sendQueue.enqueue(recipient, { text: "wait for real completion" });
+
+  const otherView = primaryView({ backing, phase: "idle" });
+  const otherCx = sendCx();
+  otherView.observePrimaryQueue(otherCx);
+  await otherCx.flush();
+  assert.equal(otherView.calls.length, 0, "an ordinary idle patch is not a fresh lifecycle snapshot");
+  assert.equal(otherView.sendQueue.active(recipient).runId, oldRunId);
+  assert.deepEqual(otherView.sendQueue.list(recipient).map((item) => item.id), [pending.id]);
+});
+
+test("a rebuilt idle snapshot preserves stop or failure evidence and requires Continue for backlog", async () => {
+  for (const scenario of [
+    { name: "aborted", stopReason: "aborted", phase: "idle", expected: "stopped", requestStop: false, drain: false },
+    { name: "error", stopReason: "error", phase: "error", expected: "failed", requestStop: false, drain: false },
+    { name: "requested stop without tail", stopReason: null, phase: "idle", expected: "stopped", requestStop: true, drain: false },
+    { name: "settled after historical and nested errors", stopReason: "settled", phase: "idle", expected: "completed", requestStop: false, drain: true },
+  ]) {
+    const backing = { value: { version: 1, recipients: {} } };
+    const owner = primaryView({ backing });
+    const ownerCx = sendCx();
+    const recipient = owner.primaryQueueRecipientId;
+    owner.composer.value = `${scenario.name} active`;
+    owner.send(ownerCx);
+    await ownerCx.flush();
+    const user = { id: `user-${scenario.name}`, kind: "user", source: "composer", text: `${scenario.name} active` };
+    owner.store.items = [user];
+    owner.store.state.items = owner.store.items;
+    owner.store.state.phase = "working";
+    owner.observePrimaryQueue(ownerCx);
+    const queued = owner.sendQueue.enqueue(recipient, { text: `${scenario.name} backlog` });
+    if (scenario.requestStop) owner.abort(ownerCx);
+    owner.close();
+
+    const replacement = primaryView({ backing, phase: scenario.phase });
+    const replacementCx = sendCx();
+    replacement.store.items = scenario.stopReason
+      ? [
+        user,
+        { id: `old-aborted-${scenario.name}`, kind: "assistant", streaming: false, stopReason: "aborted" },
+        { id: `final-${scenario.name}`, kind: "assistant", streaming: false, stopReason: scenario.stopReason },
+        { id: `nested-error-${scenario.name}`, parent: "agent-1", kind: "assistant", streaming: false, stopReason: "error" },
+      ]
+      : [user];
+    replacement.store.state.items = replacement.store.items;
+    if (scenario.phase === "error") replacement.store.state.error = new Error("replayed error");
+    replacement.observePrimaryQueue(replacementCx, { snapshot: true });
+    await replacementCx.flush();
+
+    if (scenario.drain) {
+      assert.deepEqual(replacement.calls.map((call) => call.args.text), [`${scenario.name} backlog`], "only the latest top-level settled turn drains");
+      assert.ok(replacement.sendQueue.active(recipient)?.runId);
+    } else {
+      assert.equal(replacement.calls.length, 0, `${scenario.name} evidence must not auto-send backlog`);
+      assert.equal(replacement.sendQueue.active(recipient), null);
+      assert.equal(replacement.sendQueue.stateFor(recipient).paused.status, scenario.expected);
+      assert.deepEqual(replacement.sendQueue.list(recipient).map((item) => item.id), [queued.id]);
+      replacement.control(`pending:continue:${queued.id}`, replacementCx);
+      await replacementCx.flush();
+      assert.deepEqual(replacement.calls.map((call) => call.args.text), [`${scenario.name} backlog`]);
+    }
+  }
 });
 
 test("a restored busy Primary Chat queues behind its ambient round and drains only after idle", async () => {

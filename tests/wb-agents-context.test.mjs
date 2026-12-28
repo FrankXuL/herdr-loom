@@ -240,7 +240,7 @@ test("chat main publishes state and live host identity updates, then cleans up o
   assert.match(source, /ContextPublisher.*from "\.\/context-publish\.js"/);
   assert.match(source, /new ContextPublisher\(\{/);
 
-  const afterState = source.match(/\n  afterState\(cx\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
+  const afterState = source.match(/\n  afterState\(cx, \{ snapshot = false \} = \{\}\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   assert.match(afterState, /this\.publishContext\(\)/, "snapshots and state patches must publish the latest usage");
 
   assert.match(source, /cx\.timer\.every\(400, \(cx\) => this\.tick\(cx\)\)/);

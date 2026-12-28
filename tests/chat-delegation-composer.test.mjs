@@ -607,6 +607,7 @@ test("child chats keep file mentions and normal sends without delegation provide
     commandList: () => [],
     timeline: { toBottom() {} },
     chat: "child-chat",
+    primaryQueueRecipientId: primaryRecipientId("child-chat"),
     admitSend(payload) { admitted.push(payload); return true; },
     delegation: null,
     sendDelegation() { assert.fail("a child chat must not dispatch a provider pill"); },

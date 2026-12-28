@@ -360,7 +360,7 @@ export class GroupController {
   }
 
   runtimeFor(id) {
-    return this.runtime.get(id) ?? { host: null, starting: null, dialog: null, waiting: null };
+    return this.runtime.get(id) ?? { host: null, starting: null, dialog: null, waiting: null, stopping: null };
   }
 
   #alive(id) {
@@ -421,7 +421,9 @@ export class GroupController {
     const live = member ? this.runtimeFor(member.id) : null;
     const host = member ? this.#alive(member.id) : null;
     const hostState = host?.store?.state;
-    const waiting = Boolean(live?.dialog || live?.waiting || hostState?.dialog || hostState?.waiting);
+    // Connection.#emitDialog mirrors HostStore dialog changes through onUpdate;
+    // this live copy is also what Stop can invalidate without mutating HostStore.
+    const waiting = Boolean(live?.dialog || live?.waiting);
     const busy = Boolean(live?.starting || hostState?.phase === "working" || hostState?.phase === "compacting"
       || (this.state()?.turns ?? []).some((turn) => turn.memberId === memberId && WORKING.has(turn.status) && !waiting));
     return { busy, waiting, capabilities: { steer: hostState?.capabilities?.steer === true } };
@@ -666,6 +668,7 @@ export class GroupController {
     if (member.status !== "open") throw new Error(`${member.label} is closed`);
     if (member.promoted) throw new Error(`${member.label} is in its own tab`);
     const live = this.runtimeFor(member.id);
+    if (live.stopping) await live.stopping;
     if (live.dialog || live.waiting) throw new Error(`${member.label} needs you — approve it or answer in Peek`);
     const priorTurnIds = (this.state()?.turns ?? [])
       .filter((entry) => entry.memberId === member.id)
@@ -1089,19 +1092,39 @@ export class GroupController {
   // Stop this member's in-flight turn, whether it is running, still starting, or
   // a queued follow-up: all of them settle as stopped (spec #34 P1-8).
   async stopMember(id) {
+    const live = this.runtimeFor(id);
+    if (live.stopping) return live.stopping;
     const host = this.#alive(id);
+    const dialogAtStart = live.dialog;
+    const waitingAtStart = live.waiting;
     // Let the host publish its terminal result first. `#settle` below is a
     // fallback for queued turns and hosts that stop without a terminal frame;
     // it copies each turn's latest stream text while keeping Stopped status.
+    const stopping = (async () => {
+      if (host) {
+        try {
+          await host.stop?.();
+        } catch (error) {
+          // An active Host still owns its approval when abort fails. Do not settle
+          // locally or release queued prompts into work that may still be running.
+          if (host.isAlive?.() !== false) throw error;
+        }
+      }
+      // Stop succeeded or the Host is confirmed gone. This also covers Hosts
+      // that stop without a terminal frame, whose turns settle through fallback.
+      if (live.dialog === dialogAtStart) live.dialog = null;
+      if (live.waiting === waitingAtStart) live.waiting = null;
+      const turns = (this.state()?.turns ?? []).filter((turn) => turn.memberId === id && !TERMINAL.has(turn.status));
+      for (const turn of turns) await this.#settle(turn.id, { status: "stopped" });
+      if (turns.length) this.onChange();
+      return turns.length > 0;
+    })();
+    live.stopping = stopping;
     try {
-      await host?.stop?.();
-    } catch {
-      // A failed abort still settles the visible turns locally below.
+      return await stopping;
+    } finally {
+      if (live.stopping === stopping) live.stopping = null;
     }
-    const turns = (this.state()?.turns ?? []).filter((turn) => turn.memberId === id && !TERMINAL.has(turn.status));
-    for (const turn of turns) await this.#settle(turn.id, { status: "stopped" });
-    if (turns.length) this.onChange();
-    return turns.length > 0;
   }
 
   // The person's Close: settle its unfinished turns, shut the host down, and

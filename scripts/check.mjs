@@ -445,6 +445,11 @@ function main(argv = process.argv.slice(2)) {
   runCommand(process.execPath, ["--test", ...nodeTests], REPO_ROOT);
   runCommand("python3", ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"], REPO_ROOT);
 
+  if (argv.includes("--no-native")) {
+    console.log("Skipping `herdr-app check` (--no-native).");
+    return;
+  }
+
   const herdrApp = findHerdrApp();
   const targets = modsToCheck(changedRepoFiles(REPO_ROOT), listModDirs(REPO_ROOT));
   if (herdrApp) {

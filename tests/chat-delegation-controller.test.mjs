@@ -176,6 +176,95 @@ test("stop aborts only its Delegation Run and preserves its terminal status agai
   assert.equal(hosts[1].stopped, 1, "stopping an already stopped run is idempotent");
 });
 
+test("a successful Delegated Session Host.stop clears the approval through its terminal event", async () => {
+  let update;
+  let activeRunId = null;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        async send({ runId }) { activeRunId = runId; return { disposition: "started" }; },
+        async stop() { update({ status: "stopped" }, activeRunId); },
+        close() {},
+      };
+    },
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "request permission", images: [] });
+  update({
+    dialog: {
+      id: "delegated-stop-approval", method: "permission", title: "Allow command?",
+      choices: [{ id: "allow", kind: "allow", label: "Allow" }, { id: "deny", kind: "deny", label: "Deny" }],
+    },
+  }, null);
+  assert.equal(controller.sessionState(run.sessionId).waiting?.id, "delegated-stop-approval");
+
+  await controller.stop(run.id);
+  assert.equal(run.status, "stopped");
+  assert.equal(run.dialog, null);
+  assert.equal(run.waiting, null);
+  assert.equal(controller.sessionState(run.sessionId).waiting, null);
+});
+test("a rejected Delegated Session Host.stop leaves the active run and approval intact", async () => {
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        async send() { return { disposition: "started" }; },
+        async stop() { throw new Error("abort request failed"); },
+        close() {},
+      };
+    },
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "request permission", images: [] });
+  update({
+    dialog: {
+      id: "delegated-stop-failure", method: "permission", title: "Allow command?",
+      choices: [{ id: "allow", kind: "allow", label: "Allow" }, { id: "deny", kind: "deny", label: "Deny" }],
+    },
+  }, null);
+
+  await assert.rejects(controller.stop(run.id), /abort request failed/);
+  assert.equal(run.status, "running", "a failed Host.stop does not falsely settle a Delegation Run locally");
+  assert.equal(run.dialog?.id, "delegated-stop-failure");
+  assert.equal(controller.sessionState(run.sessionId).waiting?.id, "delegated-stop-failure");
+});
+test("handled and pending Host receipts settle only at their real terminal boundaries", async () => {
+  let update;
+  let disposition = "handled";
+  let resolveAcceptance;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        async send({ runId }) {
+          if (disposition === "handled") {
+            update({ status: "completed", result: "command handled" }, runId);
+            return { disposition: "handled" };
+          }
+          return new Promise((resolve) => { resolveAcceptance = () => resolve({ disposition: "pending" }); });
+        },
+        async stop() {},
+        close() {},
+      };
+    },
+  });
+  const handled = await controller.dispatch({ provider: "codex", text: "/help", images: [] });
+  assert.equal(handled.status, "completed", "handled arrives with the Host's terminal event");
+
+  disposition = "pending";
+  const pendingDispatch = controller.dispatch({ provider: "codex", text: "accepted after echo", images: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  const pending = controller.runs.at(-1);
+  assert.equal(pending.status, "starting", "pending send remains unresolved until its actual acceptance");
+  update({ status: "running" }, pending.id);
+  resolveAcceptance();
+  await pendingDispatch;
+  assert.equal(pending.status, "running", "the accepted pending receipt does not leave the run hanging");
+});
 test("stopping while a host starts marks the Delegation Run stopped before sending", async () => {
   const start = deferred();
   let sends = 0;

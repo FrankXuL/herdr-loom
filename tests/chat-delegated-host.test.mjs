@@ -429,6 +429,55 @@ test("a prompt removed before the pending reply still rejects send", async () =>
   host.close();
 });
 
+test("provider output cannot accept a prompt after that prompt was withdrawn", async () => {
+  for (const removeBeforeOutput of [false, true]) {
+    const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+    const { host } = await startDelegatedHost(runtime);
+    const sending = host.send({ text: "Withdraw before output" });
+    await until(() => request(runtime.link, "send"), "the send request");
+    const sendReq = request(runtime.link, "send");
+    const user = { id: `user-withdraw-output-${removeBeforeOutput}`, kind: "user", text: "Withdraw before output", source: "composer", ts: 18 };
+    runtime.link.push([{ t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] }]);
+    if (removeBeforeOutput) {
+      runtime.link.push([{ t: "patch", seq: 2, state: { phase: "idle" }, remove: [user.id] }]);
+      runtime.link.patch(3, { phase: "working" }, [{ id: "other-turn-tool", kind: "tool", title: "Unrelated work", status: "running" }]);
+      runtime.link.respond(sendReq.id, { disposition: "pending" });
+    } else {
+      runtime.link.push([{
+        t: "patch", seq: 2, state: { phase: "working" },
+        upsert: [{ id: "other-turn-tool", kind: "tool", title: "Unrelated work", status: "running" }],
+        remove: [user.id],
+      }]);
+      runtime.link.respond(sendReq.id, { disposition: "pending" });
+    }
+    const outcome = await settleWithin(sending, "a withdrawn prompt with unrelated provider output");
+    assert.equal(outcome.state, "rejected", "unrelated output cannot accept a withdrawn prompt");
+    host.close();
+  }
+});
+
+test("a late ACK after Stop returns stopped instead of throwing an empty rejection", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime);
+  const sending = host.send({ text: "Stop before ACK" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  const user = { id: "user-stop-before-ack", kind: "user", text: "Stop before ACK", source: "composer", ts: 19 };
+  runtime.link.patch(1, { phase: "working" }, [user]);
+  const stopping = host.stop();
+  await until(() => request(runtime.link, "abort"), "the abort request");
+  runtime.link.respond(request(runtime.link, "abort").id, { aborted: true });
+  assert.deepEqual(await stopping, { aborted: true });
+  runtime.link.push([
+    { t: "patch", seq: 2, state: { phase: "idle" }, remove: [user.id] },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+  ]);
+  assert.deepEqual(await settleWithin(sending, "a send acknowledged after Stop"), {
+    state: "fulfilled", value: { disposition: "stopped" },
+  });
+  host.close();
+});
+
 test("a rejected send ACK cannot become an accepted run after an optimistic working patch", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
@@ -465,6 +514,92 @@ test("an early provider echo and working phase do not accept a pending send", as
   const outcome = await observeWithin(sending, 20);
   assert.equal(outcome.state, "pending", "optimistic user state, the provider echo, and working phase are not acceptance evidence");
   assert.equal(updates.some((update) => update.status === "running"), false);
+  host.close();
+});
+
+test("idle after an echo waits for the send disposition before settling the run", async () => {
+  for (const disposition of ["started", "handled"]) {
+    const updates = [];
+    const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+    const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+    const sending = host.send({ text: `Fast ${disposition} turn` });
+    await until(() => request(runtime.link, "send"), "the send request");
+    const sendReq = request(runtime.link, "send");
+    const user = { id: `user-fast-${disposition}`, kind: "user", text: `Fast ${disposition} turn`, source: "composer", ts: 16 };
+    if (disposition === "handled") {
+      runtime.link.push([
+        { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] },
+        { t: "patch", seq: 2, state: { phase: "idle" }, remove: [user.id] },
+        { t: "res", id: sendReq.id, ok: true, data: { disposition } },
+      ]);
+    } else runtime.link.push([
+      { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] },
+      { t: "patch", seq: 2, state: { phase: "idle" } },
+      { t: "res", id: sendReq.id, ok: true, data: { disposition } },
+    ]);
+
+    assert.deepEqual(await settleWithin(sending, `${disposition} acknowledgement after idle`), {
+      state: "fulfilled", value: { disposition },
+    });
+    await until(() => updates.some((update) => update.status === "completed"), `${disposition} completion`);
+    assert.equal(updates.filter((update) => update.status === "completed").length, 1, `${disposition} settles exactly once`);
+    assert.equal(updates.some((update) => update.status === "failed" || update.status === "stopped"), false);
+    host.close();
+  }
+});
+
+test("a pending ACK plus a retained prompt settles only after working becomes idle", async () => {
+  for (const ackBeforeIdle of [true, false]) {
+    const updates = [];
+    const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+    const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+    const sending = host.send({ text: "No answer, but the prompt remains" });
+    await until(() => request(runtime.link, "send"), "the send request");
+    const sendReq = request(runtime.link, "send");
+    const user = { id: `user-pending-idle-${ackBeforeIdle}`, kind: "user", text: "No answer, but the prompt remains", source: "composer", ts: 17 };
+    runtime.link.push([
+      { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user] },
+      ...(ackBeforeIdle ? [{ t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } }] : []),
+    ]);
+    assert.equal((await observeWithin(sending, 20)).state, "pending", "working and a retained echo alone do not accept the send");
+    runtime.link.push([
+      { t: "patch", seq: 2, state: { phase: "idle" } },
+      ...(!ackBeforeIdle ? [{ t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } }] : []),
+    ]);
+    assert.deepEqual(await settleWithin(sending, "a retained pending prompt after idle"), {
+      state: "fulfilled", value: { disposition: "pending" },
+    });
+    await until(() => updates.some((update) => update.status === "completed"), "the no-final-reply completion");
+    assert.equal(updates.filter((update) => update.status === "completed" && update.noFinalReply).length, 1);
+    assert.equal(updates.some((update) => update.status === "failed" || update.status === "stopped"), false);
+    host.close();
+  }
+});
+
+test("a completed provider turn keeps its result when the send ACK arrives late", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update) => updates.push(update) });
+  runtime.link.onSend = (record) => {
+    if (record.t === "req" && record.op === "attach_image") runtime.link.respond(record.id, { path: "/app/data/attached/late-ack.png" });
+    if (record.t === "req" && record.op === "detach_image") runtime.link.respond(record.id, {});
+  };
+  const sending = host.send({ text: "Complete before ACK", images: ["/tmp/late-ack.png"] });
+  await until(() => request(runtime.link, "send"), "the send request");
+  const sendReq = request(runtime.link, "send");
+  const user = { id: "user-complete-before-ack", kind: "user", text: "Complete before ACK", source: "composer", ts: 20 };
+  runtime.link.push([
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [user, { id: "answer-before-ack", kind: "assistant", text: "Done", streaming: true }] },
+    { t: "patch", seq: 2, state: { phase: "idle" }, upsert: [{ id: "answer-before-ack", kind: "assistant", text: "Done", streaming: false }] },
+  ]);
+  await until(() => updates.some((update) => update.status === "completed"), "the completed provider turn");
+  runtime.link.respond(sendReq.id, { disposition: "started" });
+  assert.deepEqual(await settleWithin(sending, "a late started ACK after completion"), {
+    state: "fulfilled", value: { disposition: "started" },
+  });
+  assert.deepEqual(updates.filter((update) => update.status === "completed").map((update) => update.result), ["Done"]);
+  assert.equal(updates.some((update) => update.status === "stopped"), false);
+  assert.equal(request(runtime.link, "detach_image"), undefined, "a completed turn keeps its attached image in use");
   host.close();
 });
 
@@ -628,12 +763,163 @@ test("the real delegation controller settles dispatch on adapter acceptance and 
   assert.equal(run.state, "fulfilled");
   assert.equal(run.value.status, "running");
   assert.equal(runtime.link.closed, false, "the accepted run keeps its event channel while active");
+  const recipientId = `delegated:${run.value.sessionId}`;
+  assert.deepEqual(controller.recipientState(recipientId).capabilities, { steer: false }, "the real controller starts from the host snapshot's default capability");
+  runtime.link.patch(3, { capabilities: { steer: true } }, []);
+  await until(() => controller.recipientState(recipientId).capabilities.steer, "the host steer capability to reach the controller");
+  runtime.link.patch(4, { capabilities: { steer: false } }, []);
+  await until(() => !controller.recipientState(recipientId).capabilities.steer, "the updated host capability to reach the controller");
 
   const closing = controller.close();
   await until(() => request(runtime.link, "shutdown"), "the graceful shutdown request");
   runtime.link.respond(request(runtime.link, "shutdown").id);
   await closing;
   assert.equal(runtime.link.closed, true, "closing the controller gracefully ends the delegated host client");
+});
+
+test("a real steer-capable host assigns one final answer to the merged run across ACK and echo orderings", async () => {
+  for (const finalId of ["same-stream", "new-final"]) for (const ackFirst of [true, false]) for (const finalWithEcho of [true, false]) {
+    const updates = [];
+    const settled = [];
+    const runtime = loadRuntime({
+      config: config({ codex: "codex" }),
+      agents: [{ key: "codex", installed: true }],
+      linkRecords: [
+        { t: "welcome", v: 1 },
+        { t: "snapshot", seq: 0, state: { phase: "idle", capabilities: { steer: true } }, items: [] },
+      ],
+    });
+    const cx = fakeCx(runtime.clock);
+    const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+    const controller = new DelegationController({ installedProviders: adapter.installedProviders, startHost: adapter.startHost,
+      onRecipientSettled: (event) => settled.push(event), now: () => runtime.clock.value });
+    const firstDispatch = controller.dispatch({ provider: "codex", text: "original" });
+    const firstRun = controller.runs[0];
+    await until(() => request(runtime.link, "send", 0), "the first send request");
+    runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "started" });
+    await firstDispatch;
+    runtime.link.patch(1, { phase: "working" }, [
+      { id: "steer-user-1", kind: "user", source: "composer", text: "original", ts: 1 },
+      { id: "same-stream", kind: "assistant", text: "partial", streaming: true, ts: 2 },
+    ]);
+    await until(() => controller.recipientState(`delegated:${firstRun.sessionId}`).busy, "the first host turn to be busy");
+    assert.equal(controller.recipientState(`delegated:${firstRun.sessionId}`).capabilities.steer, true);
+
+    const secondDispatch = controller.dispatch({ sessionId: firstRun.sessionId, text: "steer prompt", mode: "auto" });
+    await until(() => request(runtime.link, "send", 1), "the steer request");
+    const secondRun = controller.runs[1];
+    const answer = { id: finalId, kind: "assistant", text: "one merged answer", streaming: false, ts: 4 };
+    const echo = { t: "patch", seq: 2, state: { phase: finalWithEcho ? "idle" : "working" }, upsert: [
+      { id: "steer-user-2", kind: "user", source: "queued", text: "steer prompt", ts: 3 },
+      ...(finalWithEcho ? [answer] : []),
+    ] };
+    const ack = { t: "res", id: request(runtime.link, "send", 1).id, ok: true, data: { disposition: "queued" } };
+    runtime.link.push(ackFirst ? [ack] : [echo]);
+    if (ackFirst) runtime.link.push([echo]);
+    else runtime.link.push([ack]);
+    await secondDispatch;
+    assert.ok(["running", "completed"].includes(secondRun.status), "the matching steer echo resolves the queued adapter ACK as accepted");
+    if (!finalWithEcho) {
+      runtime.link.patch(3, { phase: "working" }, [answer]);
+      runtime.link.patch(4, { phase: "idle" }, []);
+    }
+    await until(() => ["completed", "failed", "stopped"].includes(secondRun.status), "the merged steer run to settle");
+    assert.equal(firstRun.steered, true, JSON.stringify(controller.runs.map(({ id, status, steered }) => ({ id, status, steered }))));
+    assert.equal(firstRun.status, "stopped");
+    assert.equal(secondRun.status, "completed");
+    assert.equal(secondRun.result, "one merged answer");
+    assert.equal(controller.runs.filter((run) => run.status === "completed" && run.result === "one merged answer").length, 1);
+    assert.deepEqual(settled, [{ recipientId: `delegated:${firstRun.sessionId}`, runId: secondRun.id, status: "completed" }]);
+    runtime.link.patch(finalWithEcho ? 3 : 5, { phase: "working" }, [{ id: `peek-${ackFirst}-${finalWithEcho}`, kind: "user", source: "external", text: "A new Peek turn", ts: 5 }]);
+    await until(() => controller.runs.some((run) => run.external && run.text === "A new Peek turn"), "the next Peek turn to become an external run");
+    const closing = controller.close();
+    await until(() => request(runtime.link, "shutdown"), "the host shutdown request");
+    runtime.link.respond(request(runtime.link, "shutdown").id);
+    await closing;
+  }
+});
+
+test("a steer candidate without its matching echo releases as queued at idle and cannot claim old output", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }],
+    linkRecords: [
+      { t: "welcome", v: 1 },
+      { t: "snapshot", seq: 0, state: { phase: "idle", capabilities: { steer: true } }, items: [] },
+    ],
+  });
+  const cx = fakeCx(runtime.clock);
+  const adapter = runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" });
+  const controller = new DelegationController({ installedProviders: adapter.installedProviders, startHost: adapter.startHost, now: () => runtime.clock.value });
+  const firstDispatch = controller.dispatch({ provider: "codex", text: "first" });
+  const firstRun = controller.runs[0];
+  await until(() => request(runtime.link, "send", 0), "the first send request");
+  runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "started" });
+  await firstDispatch;
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "queued-user-first", kind: "user", source: "composer", text: "first" },
+    { id: "queued-old-answer", kind: "assistant", text: "old partial", streaming: true },
+  ]);
+  await until(() => controller.recipientState(`delegated:${firstRun.sessionId}`).busy, "the first turn to be busy");
+  const secondDispatch = controller.dispatch({ sessionId: firstRun.sessionId, text: "steer without echo", mode: "auto" });
+  await until(() => request(runtime.link, "send", 1), "the steer request");
+  const secondReq = request(runtime.link, "send", 1);
+  runtime.link.respond(secondReq.id, { disposition: "queued" });
+  runtime.link.patch(2, { phase: "idle" }, [{ id: "queued-old-answer", kind: "assistant", text: "old final", streaming: false }]);
+  const secondRun = await settleWithin(secondDispatch, "a queued steer without an echo");
+  assert.equal(secondRun.state, "fulfilled");
+  assert.equal(secondRun.value.status, "starting", "without its prompt echo it remains an independent queued run");
+  await until(() => firstRun.status === "completed", "the original turn to complete normally");
+  assert.equal(firstRun.steered, false);
+  const closing = controller.close();
+  await until(() => request(runtime.link, "shutdown"), "the host shutdown request");
+  runtime.link.respond(request(runtime.link, "shutdown").id);
+  await closing;
+});
+
+test("a rejected steer echo releases the original final, and a pending steer ACK without output settles its send", async () => {
+  const updates = [];
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }],
+    linkRecords: [
+      { t: "welcome", v: 1 },
+      { t: "snapshot", seq: 0, state: { phase: "idle", capabilities: { steer: true } }, items: [] },
+    ],
+  });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push({ ...update, runId }) });
+  const original = host.send({ runId: "original", text: "original prompt" });
+  await until(() => request(runtime.link, "send", 0), "the original send");
+  runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "started" });
+  await original;
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "original-user", kind: "user", text: "original prompt", source: "composer" },
+    { id: "original-answer", kind: "assistant", text: "original partial", streaming: true },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const rejectedSteer = host.send({ runId: "rejected-steer", text: "steer that is rejected", mode: "auto" });
+  await until(() => request(runtime.link, "send", 1), "the rejected steer send");
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "steer-user-rejected", kind: "user", text: "steer that is rejected", source: "queued" },
+    { id: "original-answer", kind: "assistant", text: "original final", streaming: false },
+  ]);
+  runtime.link.respond(request(runtime.link, "send", 1).id, {}, false);
+  assert.equal((await settleWithin(rejectedSteer, "a negative steer ACK")).state, "rejected");
+  await until(() => updates.some((update) => update.runId === "original" && update.status === "completed"), "the original run to resume and finish");
+  assert.equal(updates.filter((update) => update.runId === "original" && update.status === "completed").at(-1).result, "original final");
+  assert.equal(updates.some((update) => update.runId === "rejected-steer" && update.status === "completed"), false);
+
+  runtime.link.patch(3, { phase: "working" }, [
+    { id: "next-user", kind: "user", text: "next prompt", source: "composer" },
+    { id: "next-answer", kind: "assistant", text: "next partial", streaming: true },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  const pendingSteer = host.send({ runId: "pending-steer", text: "accepted steer with delayed body", mode: "auto" });
+  await until(() => request(runtime.link, "send", 2), "the pending steer send");
+  runtime.link.respond(request(runtime.link, "send", 2).id, { disposition: "pending" });
+  const pendingOutcome = await settleWithin(pendingSteer, "a direct pending steer ACK without output");
+  assert.equal(pendingOutcome.state, "fulfilled");
+  assert.deepEqual(pendingOutcome.value, { disposition: "pending" });
+  host.close();
 });
 
 test("a provider assistant error overrides a generic host error after acceptance", async () => {

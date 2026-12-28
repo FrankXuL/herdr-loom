@@ -1860,9 +1860,15 @@ export default class HerdrChat extends View {
   }
 
   stopMember(id, cx) {
-    this.group?.stopMember(id);
-    this.debug.mark();
-    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.group?.stopMember(id);
+      } catch (error) {
+        this.flash(`Stop Group Member: ${message(error)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   closeMember(id, cx) {
@@ -2563,13 +2569,21 @@ export default class HerdrChat extends View {
     if (!active || active.runId !== attempt.runId) return;
     const prevPhase = this.primaryObservedPhase;
     this.primaryObservedPhase = this.store.state.phase;
-    if (this.store.working() && attempt.accepted && (!attempt.ignoreAborted || (prevPhase === "idle" && this.store.working()))) {
+    const queuedEcho = attempt.steer && attempt.item && this.store.items.find((item) => !item.parent && item.kind === "user"
+      && item.source === "queued" && !attempt.baseItemIds.has(item.id) && item.text === (attempt.sentText ?? attempt.item.text));
+    if (queuedEcho && (this.store.working() || ["working", "compacting"].includes(prevPhase))) {
+      attempt.queuedEchoObservedWhileBusy = true;
+    }
+    // A same-frame user echo can confirm this attempt later in this method; preserve its working evidence first.
+    if (this.store.working() && (!attempt.ignoreAborted || (prevPhase === "idle" && this.store.working()))) {
       attempt.busySeen = true;
       if (attempt.ignoreAborted) attempt.ignoreAborted = false;
     }
+    if (attempt.steer && attempt.ackDisposition === "queued" && attempt.queuedEchoObservedWhileBusy) attempt.busySeen = true;
 
     const freshPrompt = attempt.item && this.store.items.find((item) => !item.parent && item.kind === "user" && !attempt.baseItemIds.has(item.id)
       && ["composer", "queued"].includes(item.source));
+    if (freshPrompt) attempt.promptItemId = freshPrompt.id;
     const finalEvidence = this.store.items.some((item) => !item.parent && item.kind === "assistant" && !item.streaming
       && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
     if ((freshPrompt || finalEvidence) && !attempt.accepted) {
@@ -2589,14 +2603,37 @@ export default class HerdrChat extends View {
       };
       attempt.contextSaved = true;
     }
-    if (!attempt.accepted) {
-      const editorText = this.store.state.editorText;
-      const itemText = attempt.sentText ?? attempt.item?.text;
-      if (itemText && typeof editorText === "string" && editorText.includes(itemText)) {
-        this.sendQueue.rejectPending(recipientId, attempt.runId, "The host returned this prompt without accepting it");
-        if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
-        this.primaryRejectEditorText = editorText;
+    const editorText = this.store.state.editorText;
+    const itemText = attempt.sentText ?? attempt.item?.text;
+    const promptReturned = attempt.promptItemId && !this.store.items.some((item) => item.id === attempt.promptItemId);
+    const hostRejected = promptReturned && this.store.items.some((item) => !attempt.baseItemIds.has(item.id)
+      && !item.parent && item.kind === "notice" && item.level === "error" && item.source === "host");
+    const returnedText = this.editorAcked && typeof editorText === "string" && editorText.startsWith(`${this.editorAcked}\n\n`)
+      ? editorText.slice(this.editorAcked.length + 2) : editorText;
+    const returnedForAttempt = promptReturned || (!attempt.accepted && !attempt.promptItemId)
+      || attempt.ackDisposition === "queued" && !attempt.promptItemId;
+    const editorReturned = returnedForAttempt && editorText !== this.editorAcked && itemText
+      && typeof returnedText === "string" && returnedText.includes(itemText);
+    if (returnedForAttempt && attempt.ackDisposition !== "started" && (editorReturned || hostRejected)) {
+      if (this.sendQueue.fail(recipientId, attempt.runId, {
+        status: "notTaken", reason: "The host returned this prompt without accepting it", item: attempt.item,
+      })) {
+        if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
+        if (editorReturned) this.primaryRejectEditorText = editorText;
+        this.primaryStopRequested = false;
+        return;
       }
+    }
+    if (attempt.ackDisposition === "pending" && promptReturned && this.store.state.phase === "idle" && !waiting && !finalEvidence
+      && !attempt.stopRequested && !this.primaryStopRequested && active.phase !== "uncertain") {
+      // The host can revoke an optimistic row after returning pending; keep the full payload under the existing
+      // explicit Retry / Mark sent controls until a later editorText or error notice proves it was rejected.
+      if (this.sendQueue.fail(recipientId, attempt.runId, {
+        status: "uncertain", uncertain: true, reason: "The host removed the prompt without a final result", item: attempt.item, allowAccepted: true,
+      })) attempt.accepted = false;
+      return;
+    }
+    if (!attempt.accepted) {
       if (!busy && !waiting && (attempt.recovered || attempt.stopRequested || this.primaryStopRequested)) {
         this.sendQueue.reconcile(recipientId, { busy: false, waiting: false, stopRequested: attempt.stopRequested || this.primaryStopRequested });
         if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
@@ -2609,6 +2646,11 @@ export default class HerdrChat extends View {
       error: this.store.state.phase === "error" ? this.store.state.error : null,
       baseItemIds: attempt.baseItemIds, baseStreamingIds: attempt.baseStreamingIds ?? [], items: this.store.items.filter((item) => !item.parent) });
     if (!status) return;
+    // A bare idle edge is not enough when the host may still return this prompt to the Composer.
+    const acceptedNoFinalEvidence = finalEvidence || !attempt.item || attempt.recovered
+      || attempt.ackDisposition === "started"
+      || ["pending", "queued"].includes(attempt.ackDisposition) && freshPrompt;
+    if (status === "completed" && !acceptedNoFinalEvidence) return;
     if (!this.sendQueue.settle({ recipientId, runId: attempt.runId, status })) return;
     if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
     this.primaryStopRequested = false;
@@ -2632,6 +2674,7 @@ export default class HerdrChat extends View {
     if (route === "primary" || attachedPeek) {
       const attempt = {
         runId, item, accepted: false, busySeen: false, stopRequested: false, contextSaved: false,
+        ackDisposition: null, steer,
         ignoreAborted: steer, previousAttempt: this.primaryQueueAttempt,
         baseItemIds: new Set(this.store.items.map((it) => it.id)),
         baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
@@ -2648,7 +2691,8 @@ export default class HerdrChat extends View {
           const data = await this.req("send", { text: sentText, ...(item.images?.length ? { images: item.images.map((image) => image.path) } : {}), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
           const disposition = data?.disposition ?? "started";
           if (!this.sendQueue.accept(recipientId, runId, { disposition })) return;
-          attempt.accepted = disposition !== "pending";
+          attempt.ackDisposition = disposition;
+          attempt.accepted ||= disposition !== "pending";
           const currentActive = this.sendQueue.active(this.primaryQueueRecipientId);
           const stillCurrent = route === "primary"
             ? currentActive?.runId === runId
@@ -2664,13 +2708,25 @@ export default class HerdrChat extends View {
         } catch (error) {
           const notTaken = error instanceof NotTaken;
           const currentActive = route === "primary" ? this.sendQueue.active(this.primaryQueueRecipientId) : null;
-          const stillCurrent = route !== "primary" || currentActive?.runId === runId;
+          const stillCurrent = route === "primary"
+            ? currentActive?.runId === runId
+            : !attachedPeek || this.peekRecipientId === recipientId && this.sendQueue.active(recipientId)?.runId === runId;
+          const promptReturned = stillCurrent && attempt.promptItemId && !this.store.items.some((item) => item.id === attempt.promptItemId);
+          const finalEvidence = stillCurrent && this.store.items.some((item) => !item.parent && item.kind === "assistant" && !item.streaming
+            && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
           if (!this.sendQueue.fail(recipientId, runId, {
             status: notTaken ? "notTaken" : "failed",
             uncertain: !notTaken,
             reason: message(error),
+            item,
+            allowAccepted: !notTaken && Boolean(promptReturned) && !finalEvidence,
           })) return;
-          if (notTaken && envelopeSnapshot && stillCurrent) this.autonomous?.restoreEnvelope(envelopeSnapshot);
+          if (!stillCurrent) {
+            this.debug.mark();
+            cx.notify();
+            return;
+          }
+          if (notTaken && envelopeSnapshot) this.autonomous?.restoreEnvelope(envelopeSnapshot);
           if (notTaken && this.primaryQueueAttempt?.runId === runId) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
           this.flash(`Queue paused · ${message(error)}${notTaken ? "" : " (delivery needs confirmation)"}`, cx);
           this.debug.mark();

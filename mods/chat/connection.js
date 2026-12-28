@@ -426,10 +426,22 @@ export class DelegatedHost {
 
     for (const run of this.runs) {
       if (run.terminal || !run.baseIds) continue;
-      this.#trackAnswerItems(run, upserts);
       for (const item of upserts) {
         if (!run.baseIds.has(item.id) && isPromptItem(item, run)) run.promptIds.add(item.id);
       }
+      if (run.steerCandidate && !run.steerEcho && upserts.some((item) => run.promptIds.has(item.id))) {
+        run.steerEcho = true;
+        run.started = true;
+        this.holdSteerPrior(run);
+        // A merged steer continues the currently streaming answer, so an item
+        // that existed at this send's boundary belongs to the merged turn too.
+        for (const id of run.steeringBaseStreamingIds) run.baseIds.delete(id);
+        if (run.steerAck) this.confirmSteer(run);
+      }
+      // Once a matching steer echo has tentatively joined this turn to a new
+      // send, keep the old run frozen until the send ACK confirms or rejects
+      // that interpretation. The new answer must not leak into its result.
+      if (!run.steerPendingBy) this.#trackAnswerItems(run, upserts);
       // A queued follow-up starts when its own prompt echo appears or when the
       // host begins the next turn; only then may new output accept it.
       if (run.queued && (run.promptIds.size > 0 || becameBusy)) {
@@ -437,19 +449,10 @@ export class DelegatedHost {
         run.started = true;
       }
       if (!run.accepted) {
-        for (const id of removes) {
-          if (run.promptIds.has(id)) {
-            this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
-            break;
-          }
-        }
-        if (!run.rejection && ids) {
-          for (const id of run.promptIds) {
-            if (!ids.has(id)) {
-              this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
-              break;
-            }
-          }
+        const promptRemoved = [...run.promptIds].some((id) => removes.includes(id) || ids && !ids.has(id));
+        if (promptRemoved) {
+          run.promptRemoved = true;
+          if (run.started) this.rejectSend(run, new Error("The delegated agent returned the prompt without accepting it"));
         }
       }
     }
@@ -460,6 +463,7 @@ export class DelegatedHost {
     let acceptNext = true;
     for (const run of this.runs) {
       if (run.terminal || !run.baseIds) continue;
+      if (run.steerPendingBy) continue;
       for (const item of upserts) {
         if (run.baseIds.has(item.id)) continue;
         if (item.kind === "notice" && item.level === "error") run.lastError = item.text || "The delegated agent reported an error";
@@ -469,7 +473,9 @@ export class DelegatedHost {
           run.lastError = detail || run.lastError || "The delegated agent failed during its turn";
         }
       }
-      if (acceptNext && !run.accepted && !run.queued && !run.rejection && upserts.some((item) => !run.baseIds.has(item.id) && isProviderOutput(item))) {
+      if (acceptNext && !run.accepted && !run.queued && !run.promptRemoved && !run.rejection
+        && (!run.steerCandidate || run.steerEcho && run.steerAck)
+        && upserts.some((item) => !run.baseIds.has(item.id) && isProviderOutput(item))) {
         this.acceptPending(run);
         acceptNext = false;
       }
@@ -505,9 +511,10 @@ export class DelegatedHost {
   maybeFinish(beforePhase) {
     const phase = this.store.state.phase;
     const busy = phase === "working" || phase === "compacting";
+    const waiting = Boolean(this.store.state.dialog || this.store.state.dialogsPending);
     for (const run of this.runs) {
       // A queued follow-up has not started yet: the current turn is not its own.
-      if (run.terminal || run.rejection || run.queued) continue;
+      if (run.terminal || run.rejection || run.queued || run.steerPendingBy) continue;
       if (busy) run.sawWorking = true;
       // A provider can answer so quickly that no busy frame is observed. Its
       // settled assistant item is the evidence that this turn finished.
@@ -534,16 +541,31 @@ export class DelegatedHost {
       this.#markExited();
       return;
     }
-    if (busy || this.stopRequested) return;
+    if (busy || waiting || this.stopRequested) return;
     if (phase === "idle" || beforePhase === "working" || beforePhase === "compacting") {
       for (const run of this.runs) {
         if (run.terminal || run.rejection || run.queued) continue;
+        if (run.steerCandidate && run.steerAck && !run.steerEcho) {
+          run.steerCandidate = false;
+          run.queued = true;
+          run.acceptance.resolve();
+        }
         if (run.accepted) {
           if ((run.sawWorking || run.sawFinal) && !run.completionPending) {
             run.completionPending = true;
             this.queueFinish(run);
           }
-        } else if (run.sawWorking && run.promptIds.size > 0) {
+        } else if (run.steerCandidate && run.steerEcho && !run.steerAck) {
+          continue;
+        } else if (run.started && phase === "idle" && !waiting && run.sawWorking && run.promptIds.size > 0) {
+          if (run.lastError || run.assistantError) {
+            this.rejectSend(run, new Error(run.assistantError || run.lastError));
+          } else {
+            this.acceptPending(run);
+            run.completionPending = true;
+            this.queueFinish(run);
+          }
+        } else if (run.started && run.sawWorking && run.promptIds.size > 0) {
           this.rejectSend(run, new Error(runError(run, null, "The delegated agent ended its turn before confirming the prompt")));
         }
       }
@@ -561,7 +583,9 @@ export class DelegatedHost {
     const run = {
       runId, baseIds: null, promptIds: new Set(), answerItems: [], lastAssistantText: null,
       text, images, mode, startedAt: Date.now(),
-      accepted: false, started: false, queued: false, sawWorking: false, completionPending: false,
+      accepted: false, started: false, queued: false, promptRemoved: false, sawWorking: false, completionPending: false,
+      steerCandidate: false,
+      steerAck: false, steerEcho: false, steeringBaseStreamingIds: null,
       rejection: null, terminal: false, acceptance,
       lastError: null, assistantError: null, lastProgress: null, lastStream: null, finishQueued: false,
     };
@@ -579,17 +603,67 @@ export class DelegatedHost {
       }
       // Ignore host activity while images attach. Only items new relative to this
       // send boundary can confirm that this prompt was accepted.
+      run.steerCandidate = mode === "auto" && ["working", "compacting"].includes(this.store.state.phase)
+        && this.store.state.capabilities?.steer === true;
+      if (run.steerCandidate) {
+        run.steeringBaseStreamingIds = new Set(this.store.items.filter((item) => item.kind === "assistant" && item.streaming).map((item) => item.id));
+      }
       run.baseIds = new Set(this.store.items.map((item) => item.id));
       const data = await this.connection.req("send", { text, images: copies, mode }, { timeout: DELEGATION_SEND_MS });
       if (run.rejection) throw run.rejection;
+      if (run.terminal && !run.accepted) {
+        await this.detachUnused(copies);
+        return { disposition: "stopped" };
+      }
+      if (data.disposition !== "handled" && run.promptRemoved) {
+        const error = new Error("The delegated agent returned the prompt without accepting it");
+        if (!run.terminal) this.rejectSend(run, error);
+        throw run.rejection ?? error;
+      }
       if (data.disposition === "pending") {
         run.started = true;
+        // `pending` is a direct acceptance, unlike `queued`. A steer-capable
+        // host can therefore acknowledge the send before its echo or answer;
+        // do not leave this candidate waiting forever for provider output.
+        if (run.steerCandidate) {
+          if (run.steerEcho) this.confirmSteer(run);
+          else {
+            run.steerCandidate = false;
+            this.acceptPending(run);
+          }
+        }
+        this.maybeFinish(this.store.state.phase);
         await run.acceptance.promise;
+        if (run.accepted && run.steerEcho) this.confirmSteer(run);
+        else if (run.steerPriorRuns?.length) this.releaseSteer(run);
         return data;
       }
+      if (data.disposition === "queued" && run.steerCandidate) {
+        run.steerAck = true;
+        if (run.steerEcho) {
+          this.confirmSteer(run);
+          this.maybeFinish(this.store.state.phase);
+          return { disposition: "started" };
+        }
+        if (["idle", "error", "exited"].includes(this.store.state.phase) || run.terminal) {
+          run.steerCandidate = false;
+          run.queued = true;
+          return data;
+        }
+        await run.acceptance.promise;
+        if (run.accepted) return { disposition: "started" };
+        if (run.terminal) return { disposition: "stopped" };
+        return { disposition: "queued" };
+      }
+      if (run.steerCandidate && run.steerEcho && data.disposition !== "handled") this.confirmSteer(run);
+      else if (run.steerPriorRuns?.length) this.releaseSteer(run);
       this.accept(run, data.disposition);
       return data;
     } catch (error) {
+      if (run.steerPriorRuns?.length) {
+        this.releaseSteer(run);
+        if (!run.accepted && !run.terminal) this.rejectSend(run, error);
+      }
       if (error instanceof NotTaken || run.rejection) {
         if (!run.terminal) run.terminal = true;
         await this.detachUnused(copies);
@@ -634,6 +708,31 @@ export class DelegatedHost {
     this.publishRunning(run);
     run.acceptance.resolve();
     if (run.completionPending) this.queueFinish(run);
+  }
+
+  confirmSteer(run) {
+    run.queued = false;
+    this.acceptPending(run);
+    for (const prior of run.steerPriorRuns ?? []) {
+      if (prior.steerPendingBy === run && !prior.terminal) prior.terminal = true;
+      prior.steerPendingBy = null;
+    }
+    run.steerPriorRuns = [];
+  }
+
+  holdSteerPrior(run) {
+    run.steerPriorRuns = this.runs.slice(0, this.runs.indexOf(run))
+      .filter((prior) => prior.accepted && !prior.terminal);
+    for (const prior of run.steerPriorRuns) prior.steerPendingBy = run;
+  }
+
+  releaseSteer(run) {
+    for (const prior of run.steerPriorRuns ?? []) {
+      prior.steerPendingBy = null;
+      if (prior.accepted && prior.completionPending) this.queueFinish(prior);
+    }
+    run.steerPriorRuns = [];
+    this.maybeFinish(this.store.state.phase);
   }
 
   publishRunning(run) {
@@ -707,7 +806,7 @@ export class DelegatedHost {
     this.cx.spawn(async (cx) => {
       await cx.sleep(50);
       run.finishQueued = false;
-      if (this.closed || run.terminal || !run.accepted || !run.completionPending) return;
+      if (this.closed || run.terminal || run.steerPendingBy || !run.accepted || !run.completionPending) return;
       if (run.lastError) {
         this.finish(run, "failed", run.assistantError || run.lastError);
         return;
@@ -959,6 +1058,7 @@ function hostHandle({ cx, host, terminal, extra = null }) {
     address: terminal,
     send: (payload) => host.send(payload),
     answer: (payload) => host.answer(payload),
+    getCapabilities: () => host.store.state.capabilities ?? {},
     stop: () => host.stop(),
     close: () => host.close(),
     // Graceful close (ADR-0001): ask the host to end, wait for its terminal,

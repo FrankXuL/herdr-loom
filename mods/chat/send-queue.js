@@ -380,13 +380,18 @@ export class SendQueueCoordinator {
     return true;
   }
 
-  fail(recipientId, runId, { status = "failed", uncertain = false, reason = null } = {}) {
+  fail(recipientId, runId, { status = "failed", uncertain = false, reason = null, item = null, allowAccepted = false } = {}) {
     const state = this.#state();
     const key = this.#ackKey(state, this.#key(recipientId), runId);
     const entry = copy(this.#entry(state, key));
     if (entry.active?.runId !== runId) return false;
-    if (entry.active.accepted && uncertain) return false;
+    if (entry.active.accepted && uncertain && !allowAccepted) return false;
+    const canRestoreItem = (uncertain || status === "notTaken") && entry.active.itemId && item?.id === entry.active.itemId;
+    if (canRestoreItem && !entry.items.some((queued) => queued.id === entry.active.itemId)) {
+      entry.items.unshift(copy({ ...item, recipientId: key }));
+    }
     if (uncertain) {
+      if (allowAccepted) entry.active.accepted = false;
       entry.active.phase = "uncertain";
       entry.active.waitReason = "confirmation";
       entry.paused = { status: "uncertain", reason: reason ?? "Waiting for delivery confirmation", at: this.now() };

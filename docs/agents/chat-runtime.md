@@ -23,6 +23,14 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 - **Leading slash & skill parsing**: In `runtime/herdr-chat/host/main.js`, `parseBuiltin` and `skillLead` inspect index `0` of outgoing `text`. Keep client-injected blocks (Quote Chips, one-shot directive envelopes) after the user's body text.
 - The approved Chat interaction design for timeline retention, one shared FIFO per recipient across composer and Peek entry points, `wb-file-preview` Markdown/media behavior, input cache rate, and context detail is in [Unified Chat interaction design](../chat-unified-ux-design.md). Its acceptance criteria complement [ADR-0005](../adr/0005-peer-group-chat-and-unified-multi-agent-timeline.md).
 
+## Offline Chat Checks
+
+- `node scripts/check.mjs --no-native` runs static checks, all Node tests, and Python tests, then returns before looking for Herdr App. It does not impose a global network block.
+- `tests/chat-provider-offline-contract.test.mjs` exercises capability, send, and stop paths for all five provider adapters with fake I/O.
+- `tests/chat-send-queue.test.mjs` exercises the shared queue through Primary Chat, Delegated Session, Group Member, and Peek entry points.
+- `tests/chat-delegated-host.test.mjs` checks message ordering and steering over a simulated connection.
+- These checks cover local contracts. They do not prove real application interaction, real model behavior, or external CLI behavior.
+
 ## Navigating Large Files
 
 - **`runtime/herdr-chat/host/main.js`** (~170k lines): Bundled syntax-highlighting grammars fill the top ~158k lines; actual host source sections start at `// host/` markers (`grep -n '^// host/' runtime/herdr-chat/host/main.js`).

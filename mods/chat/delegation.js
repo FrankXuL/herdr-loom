@@ -331,13 +331,14 @@ export class DelegationController {
     const session = sessionId ? this.sessions.get(sessionId) : null;
     const host = this.#aliveHost(session);
     const state = host?.store?.state;
+    const capabilities = host?.getCapabilities?.() ?? state?.capabilities ?? {};
     const waiting = Boolean(session?.dialog || session?.waiting || state?.dialog || state?.waiting);
     const busy = Boolean(session?.starting || state?.phase === "working" || state?.phase === "compacting"
       || (session?.runIds ?? []).some((id) => {
         const run = this.runById.get(id);
         return run && !TERMINAL.has(run.status) && !run.dialog && !run.waiting;
       }));
-    return { busy, waiting, capabilities: { steer: state?.capabilities?.steer === true } };
+    return { busy, waiting, capabilities: { steer: capabilities.steer === true } };
   }
 
   #notifyRecipientSettled(run, status) {

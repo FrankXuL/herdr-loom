@@ -31,21 +31,6 @@ export function planSendAdmission({ busy = false, waiting = false, hasPending = 
   return "moveToFront";
 }
 
-/** Evidence-based completion for Primary Chat's snapshot/patch lifecycle. */
-export function primaryRoundSettlement({ phase, busySeen = false, waiting = false, stopRequested = false, ignoreAborted = false, error = null, baseItemIds = [], baseStreamingIds = [], items = [] } = {}) {
-  if (waiting) return null;
-  if (phase === "error" || error) return "failed";
-  if (phase !== "idle") return null;
-  const base = baseItemIds instanceof Set ? baseItemIds : new Set(baseItemIds);
-  const streaming = baseStreamingIds instanceof Set ? baseStreamingIds : new Set(baseStreamingIds);
-  const finals = items.filter((item) => item.kind === "assistant" && !item.parent && !item.streaming && (!base.has(item.id) || streaming.has(item.id)));
-  const final = finals[finals.length - 1];
-  if (stopRequested) return "stopped";
-  if (final?.stopReason === "aborted") return ignoreAborted && !busySeen ? null : "stopped";
-  if (final?.stopReason === "error") return "failed";
-  return busySeen || finals.length ? "completed" : null;
-}
-
 /**
  * Shared, storage-agnostic per-recipient FIFO. Runtime controllers own turn
  * lifecycle; they only call `settle` once when the current recipient round is
@@ -323,13 +308,22 @@ export class SendQueueCoordinator {
     return { runId, item: copy(item) };
   }
 
-  accept(recipientId, runId, { disposition = "started" } = {}) {
+  accept(recipientId, runId, { disposition = "started", boundaryItemId = null, baseStreamingIds = [], prompt = null } = {}) {
     const state = this.#state();
     const key = this.#ackKey(state, this.#key(recipientId), runId);
     const entry = copy(this.#entry(state, key));
     if (entry.active?.runId !== runId) return false;
     if (entry.active.accepted) return true;
     const wasUncertain = entry.active.phase === "uncertain";
+    if (disposition === "queued") {
+      const item = entry.active.itemId ? entry.items.find((queued) => queued.id === entry.active.itemId) : null;
+      entry.active.boundaryItemId = typeof boundaryItemId === "string" && boundaryItemId ? boundaryItemId : null;
+      entry.active.baseStreamingIds = (Array.isArray(baseStreamingIds) ? baseStreamingIds : []).filter((id) => typeof id === "string" && id);
+      const text = typeof prompt?.text === "string" ? prompt.text : item?.text;
+      const rawText = typeof prompt?.rawText === "string" ? prompt.rawText : item?.rawText ?? text;
+      const images = Math.max(0, Number(prompt?.images ?? item?.images?.length) || 0);
+      if (typeof text === "string") entry.active.prompt = { text, rawText, images };
+    }
     if (disposition !== "pending" && entry.active.itemId) entry.items = entry.items.filter((item) => item.id !== entry.active.itemId);
     entry.active.accepted = disposition !== "pending";
     entry.active.phase = disposition === "pending" && wasUncertain ? "uncertain"
@@ -351,6 +345,7 @@ export class SendQueueCoordinator {
     entry.active.accepted = true;
     entry.active.phase = waiting ? "waiting" : "running";
     entry.active.waitReason = waiting ? (reason ?? "approval") : null;
+    delete entry.active.prompt;
     if (entry.paused?.status === "uncertain") {
       entry.paused = copy(entry.active.pausedBefore ?? null);
     }
@@ -462,6 +457,16 @@ export class SendQueueCoordinator {
     return true;
   }
 
+  clearStopRequest(recipientId, runId) {
+    const state = this.#state();
+    const key = this.#ackKey(state, this.#key(recipientId), runId);
+    const entry = copy(this.#entry(state, key));
+    if (entry.active?.runId !== runId || !entry.active.stopRequested) return false;
+    entry.active.stopRequested = false;
+    this.#save(key, entry, state);
+    return true;
+  }
+
   /** Reconcile persisted work only against a trustworthy host snapshot. */
   reconcile(recipientId, { busy = false, waiting = false, status = null, stopRequested = false } = {}) {
     const key = this.#key(recipientId);
@@ -475,12 +480,12 @@ export class SendQueueCoordinator {
       return { active: null, status: terminal, action: "settled" };
     }
     if (waiting) {
-      if (active.accepted) this.wait(key, active.runId, "approval");
+      if (active.accepted && active.waitReason !== "host-queue") this.wait(key, active.runId, "approval");
       return { active: this.active(key), status: null, action: "running" };
     }
     if (busy) {
       if (active.accepted || active.observed) {
-        if (active.phase !== "running") {
+        if (active.phase !== "running" && active.waitReason !== "host-queue") {
           active.phase = "running";
           active.waitReason = null;
           this.#save(key, entry, state);
@@ -507,6 +512,9 @@ export class SendQueueCoordinator {
       return { active: copy(active), status: "stopped", action: "uncertain" };
     }
     if (active.accepted || active.observed) {
+      if (active.waitReason === "host-queue") {
+        return { active: copy(active), status: null, action: "running" };
+      }
       this.settle({ recipientId: key, runId: active.runId, status: "completed" });
       return { active: null, status: "completed", action: "settled" };
     }

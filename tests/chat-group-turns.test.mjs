@@ -618,7 +618,9 @@ test("files come from a warm member's own workspace, else from the Group Chat's 
 const connectionSource = await readFile(new URL("../mods/chat/connection.js", import.meta.url), "utf8");
 const storeSource = await readFile(new URL("../mods/chat/store.js", import.meta.url), "utf8");
 const utilSource = await readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8");
+const turnEventsSource = await readFile(new URL("../mods/chat/turn-events.js", import.meta.url), "utf8");
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
+const turnEvents = new Function(`${moduleBody(turnEventsSource)}\nreturn { activity, matchesPrompt, isProviderOutput, evidence, acknowledgement, terminalResult, decideTurn };`)();
 
 // The host's TCP link, faked: the handshake a member host answers with.
 class FakeLink {
@@ -666,7 +668,7 @@ function loadConnection({ config = {}, registryEntry = null, terminals = () => [
   const { Store } = new Function("typedText", `${moduleBody(storeSource)}\nreturn { Store };`)(util.typedText);
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
-    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
+    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date", "turnEvents",
     `${moduleBody(connectionSource)}\nreturn { groupAdapter };`,
   )(
     () => "/app",
@@ -687,7 +689,7 @@ function loadConnection({ config = {}, registryEntry = null, terminals = () => [
     terminals,
     async () => new FakeLink(linkRecords ?? undefined),
     Store, util.DEFAULT_PROVIDER, util.MOD, util.PROVIDERS, util.hexId, util.message, util.typedText, util.providerFromAgentKey, util.providerRegistryReady,
-    { now: () => 1_000 },
+    { now: () => 1_000 }, turnEvents,
   );
   return { ...connection, started };
 }

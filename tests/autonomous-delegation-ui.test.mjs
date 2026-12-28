@@ -11,6 +11,7 @@ import {
 } from "../mods/chat/autonomous-delegation.js";
 import { QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage } from "../mods/chat/delegation.js";
 import { SendQueueCoordinator, primaryRecipientId } from "../mods/chat/send-queue.js";
+import * as turnEvents from "../mods/chat/turn-events.js";
 import { createAutonomousFixture, enable, ROOT } from "./autonomous-test-fixture.mjs";
 
 const source = (file) => readFile(new URL(`mods/chat/${file}`, `file://${ROOT}/`), "utf8");
@@ -248,6 +249,7 @@ function sendFixture({ commands = [], autonomous, reject }) {
   const submitQueueTicket = boundMethod(mainSource, "  submitQueueTicket(recipientId, ticket, cx, { steer = false } = {}) {", {
     NotTaken,
     message: (error) => error?.message ?? String(error),
+    turnEvents,
   });
   const sent = [];
   const admitted = [];

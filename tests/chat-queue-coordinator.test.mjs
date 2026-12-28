@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {
   SendQueueCoordinator,
   primaryRecipientId,
-  primaryRoundSettlement,
 } from "../mods/chat/send-queue.js";
+import * as turnEvents from "../mods/chat/turn-events.js";
 
 function harness() {
   let stored = null;
@@ -279,10 +279,10 @@ test("restoring an edit during uncertain delivery keeps uncertainty and prevents
 });
 
 test("Primary round settlement ignores nested assistant children", () => {
-  assert.equal(primaryRoundSettlement({
-    phase: "idle",
-    items: [{ id: "nested", kind: "assistant", parent: "tool-parent", stopReason: "error" }],
-  }), null);
+  const evidence = turnEvents.evidence([
+    { id: "nested", kind: "assistant", parent: "tool-parent", stopReason: "error" },
+  ]);
+  assert.equal(turnEvents.decideTurn({ phase: "idle", final: evidence.final }).status, null);
 });
 
 test("accepted work reattaches to its original run while busy and releases on idle", () => {

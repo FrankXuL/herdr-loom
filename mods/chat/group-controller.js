@@ -13,6 +13,7 @@ import { stripClientEnvelopes } from "./autonomous-delegation.js";
 import { GROUP_TITLE, byRecentActivity, groupTitleText } from "./group-rules.js";
 import { composeGroupMessage, encodeGroupContext, loadGroupContextLimits, stripGroupContext } from "./group-context.js";
 import { permissionDialog, waitingDialog } from "./delegation.js";
+import * as turnEvents from "./turn-events.js";
 
 const WORKING = new Set(["starting", "running"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -423,8 +424,12 @@ export class GroupController {
     const hostState = host?.store?.state;
     // Connection.#emitDialog mirrors HostStore dialog changes through onUpdate;
     // this live copy is also what Stop can invalidate without mutating HostStore.
-    const waiting = Boolean(live?.dialog || live?.waiting);
-    const busy = Boolean(live?.starting || hostState?.phase === "working" || hostState?.phase === "compacting"
+    const activity = turnEvents.activity({
+      phase: hostState?.phase,
+      dialog: live?.dialog ?? live?.waiting,
+    });
+    const waiting = activity.waiting;
+    const busy = Boolean(live?.starting || activity.busy
       || (this.state()?.turns ?? []).some((turn) => turn.memberId === memberId && WORKING.has(turn.status) && !waiting));
     return { busy, waiting, capabilities: { steer: hostState?.capabilities?.steer === true } };
   }
@@ -610,10 +615,15 @@ export class GroupController {
           if (!stateOnly) api.acceptTurn(turnId);
         }
       }
-      const nextPatch = { ...patch };
       const liveText = this.turnLive.get(turnId)?.streamText;
-      if ((patch?.status === "stopped" || patch?.status === "failed") && !String(nextPatch.result ?? "").trim()
-        && typeof liveText === "string" && liveText.trim()) nextPatch.result = liveText;
+      const nextPatch = { ...patch };
+      if (patch?.status === "stopped" || patch?.status === "failed") {
+        nextPatch.result = turnEvents.terminalResult(patch.status, {
+          steered: patch.steered === true,
+          result: nextPatch.result,
+          streamText: liveText,
+        });
+      }
       const settled = api.settleTurn(turnId, nextPatch);
       // GroupStore's legacy stop contract clears partial results. Keep the
       // final readable tail on a stopped queue turn while its status still
@@ -716,10 +726,20 @@ export class GroupController {
       const started = (this.state()?.turns ?? []).find((candidate) => candidate.id === turn.id);
       if (started && TERMINAL.has(started.status)) return started;
       const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
+      const acknowledgement = turnEvents.acknowledgement(data?.disposition, mode, { accepted: true });
       // Only a prompt the host accepted can supersede an earlier run. A
       // rejected or host-queued send must not make the active turn look stopped.
-      if (mode === "auto" && data?.disposition !== "queued" && data?.disposition !== "handled") {
+      if (acknowledgement.supersedes) {
         await this.#settleSuperseded(member.id, priorTurnIds);
+      }
+      if (acknowledgement.status === "stopped") {
+        // A stopped ACK is sent before the Host accepted this prompt. Keep the
+        // dispatch placeholder out of shared context and leave its cursor alone.
+        const currentTurn = (this.state()?.turns ?? []).find((candidate) => candidate.id === turn.id);
+        if (currentTurn && !TERMINAL.has(currentTurn.status)) {
+          await this.#settle(turn.id, { status: "stopped" });
+        }
+        return this.state()?.turns.find((candidate) => candidate.id === turn.id) ?? turn;
       }
       let accepted = null;
       await this.store.update((draft, api) => {
@@ -729,15 +749,20 @@ export class GroupController {
         accepted = stateOnly
           ? (currentTurn ?? null)
           : api.acceptTurn(turn.id);
-        if (accepted && accepted.status === "starting" && data?.disposition !== "queued") accepted.status = "running";
+        if (accepted && accepted.status === "starting" && !TERMINAL.has(acknowledgement.status)) {
+          accepted.status = acknowledgement.status;
+        }
         // A session switch resets the cursor even as a bare state command; an
         // envelope only advances it when the host took real conversation.
         const command = commandName(body);
         if (isSessionReset(command)) api.updateMember(member.id, { syncedBodySeq: 0 });
         else if (!stateOnly && envelope) api.updateMember(member.id, { syncedBodySeq: Math.max(current.syncedBodySeq ?? 0, envelope.snapshotBodySeq) });
       });
+      if (accepted && TERMINAL.has(acknowledgement.status)) {
+        await this.#settle(turn.id, { status: acknowledgement.status });
+      }
       this.onChange();
-      return accepted ?? turn;
+      return this.state()?.turns.find((candidate) => candidate.id === turn.id) ?? accepted ?? turn;
     } catch (error) {
       // A member this prompt just created, whose host never took it, leaves no
       // history behind: the roster row and its placeholder turn are reaped and the

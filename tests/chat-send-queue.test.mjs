@@ -6,11 +6,12 @@ import {
   delegatedRecipientId,
   groupRecipientId,
   planSendAdmission,
-  primaryRoundSettlement,
   primaryRecipientId,
 } from "../mods/chat/send-queue.js";
 import { composeOutgoingMessage } from "../mods/chat/delegation.js";
 import { planMemberSend } from "../mods/chat/group-controller.js";
+import * as turnEvents from "../mods/chat/turn-events.js";
+import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
 const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 class NotTaken extends Error {}
@@ -40,9 +41,9 @@ function extractMethod(name) {
 }
 
 const mainMethods = new Function(
-  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "primaryRoundSettlement", "composeOutgoingMessage", "NotTaken", "message", "owners",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "sendDelegation", "sendMember", "abort", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
-)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, primaryRoundSettlement, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map());
+  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents",
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
+)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents);
 
 let nextViewId = 0;
 
@@ -226,12 +227,13 @@ test("Primary Chat settlement uses the final item, ignores old tool failures, an
   const old = { id: "old-answer", kind: "assistant", stopReason: "settled" };
   const failedTool = { id: "tool-failure", kind: "assistant", stopReason: "error" };
   const tail = { id: "tail-answer", kind: "assistant", stopReason: "settled" };
-  assert.equal(primaryRoundSettlement({ phase: "idle", busySeen: true, baseItemIds, items: [old] }), "completed");
-  assert.equal(primaryRoundSettlement({ phase: "idle", baseItemIds, items: [old, failedTool, tail] }), "completed");
-  assert.equal(primaryRoundSettlement({ phase: "idle", baseItemIds, items: [old, { id: "aborted", kind: "assistant", stopReason: "aborted" }] }), "stopped");
-  assert.equal(primaryRoundSettlement({ phase: "idle", baseItemIds, items: [old, { id: "error", kind: "assistant", stopReason: "error" }] }), "failed");
-  assert.equal(primaryRoundSettlement({ phase: "idle", busySeen: true, waiting: true, baseItemIds, items: [old] }), null);
-  assert.equal(primaryRoundSettlement({ phase: "idle", baseItemIds, items: [old] }), null, "a repeated idle snapshot cannot finish an old run");
+  const final = (items) => turnEvents.evidence(items, { baseIds: baseItemIds }).final;
+  assert.equal(turnEvents.decideTurn({ phase: "idle", busySeen: true, accepted: true, final: final([old]) }).status, "completed");
+  assert.equal(turnEvents.decideTurn({ phase: "idle", final: final([old, failedTool, tail]) }).status, "completed");
+  assert.equal(turnEvents.decideTurn({ phase: "idle", final: final([old, { id: "aborted", kind: "assistant", stopReason: "aborted" }]) }).status, "stopped");
+  assert.equal(turnEvents.decideTurn({ phase: "idle", accepted: true, final: final([old, { id: "error", kind: "assistant", stopReason: "error" }]) }).status, "failed");
+  assert.equal(turnEvents.decideTurn({ phase: "idle", busySeen: true, accepted: true, waiting: true, final: final([old]) }).status, null);
+  assert.equal(turnEvents.decideTurn({ phase: "idle", final: final([old]) }).status, null, "a repeated idle snapshot cannot finish an old run");
 });
 
 test("queue rows can be edited, removed, and moved to front only within their recipient", () => {
@@ -1802,3 +1804,330 @@ test("a revoked uncertain Primary message remains parked across repeated reopen 
     assert.deepEqual(view.list(recipient).map((queued) => queued.id), [item.id, backlog.id]);
   }
 });
+
+test("a fresh Host error notice waits for its ACK before classifying delivery", async () => {
+  for (const disposition of ["pending", "started"]) {
+    let resolveSend;
+    const view = primaryView({ request: () => new Promise((resolve) => { resolveSend = resolve; }) });
+    const recipient = view.primaryQueueRecipientId;
+    const cx = sendCx();
+    view.composer.value = "prompt rejected by Host";
+    view.send(cx);
+    await Promise.resolve();
+    await Promise.resolve();
+    const ticket = view.sendQueue.active(recipient);
+    view.sendQueue.enqueue(recipient, { route: "primary", text: "backlog" });
+
+    const prompt = { id: `host-reject-user-${disposition}`, kind: "user", source: "composer", text: "prompt rejected by Host" };
+    view.store.items = [prompt];
+    view.store.state.items = view.store.items;
+    view.store.state.phase = "working";
+    view.observePrimaryQueue(cx);
+    view.store.items = [prompt, { id: `host-reject-notice-${disposition}`, kind: "notice", source: "host", level: "error", text: "provider rejected prompt" }];
+    view.store.state.items = view.store.items;
+    view.store.state.phase = "idle";
+    view.observePrimaryQueue(cx);
+
+    assert.equal(view.sendQueue.active(recipient)?.runId, ticket.runId, `${disposition}: an error notice alone waits for the Host ACK`);
+    assert.equal(view.calls.length, 1, `${disposition}: the unresolved turn cannot drain backlog`);
+
+    resolveSend({ disposition });
+    await cx.flush();
+    const entry = view.sendQueue.stateFor(recipient);
+    assert.equal(entry.active, null);
+    assert.equal(entry.paused?.status, disposition === "pending" ? "notTaken" : "failed");
+    assert.deepEqual(entry.items.map((item) => item.text), disposition === "pending"
+      ? ["prompt rejected by Host", "backlog"] : ["backlog"]);
+    assert.equal(view.calls.length, 1, `${disposition}: Host rejection does not dispatch the next queued message`);
+  }
+});
+
+test("a pending Host rejection with editorText restores once and preserves the prior attempt", async () => {
+  let resolveSend;
+  const view = primaryView({ request: () => new Promise((resolve) => { resolveSend = resolve; }) });
+  const recipient = view.primaryQueueRecipientId;
+  const cx = sendCx();
+  view.composer.value = "returned with explicit editorText";
+  view.send(cx);
+  await Promise.resolve();
+  await Promise.resolve();
+  const ticket = view.sendQueue.active(recipient);
+  assert.ok(ticket);
+  view.sendQueue.enqueue(recipient, { route: "primary", text: "backlog" });
+
+  const prompt = { id: "returned-with-error-user", kind: "user", source: "composer", text: "returned with explicit editorText" };
+  view.store.items = [prompt];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "working";
+  view.observePrimaryQueue(cx);
+  resolveSend({ disposition: "pending" });
+  await cx.flush();
+  const previousAttempt = { runId: "previous-steer-attempt" };
+  view.primaryQueueAttempt.previousAttempt = previousAttempt;
+  const returnedText = view.primaryQueueAttempt.sentText;
+
+  view.store.items = [{ id: "returned-with-error-notice", kind: "notice", source: "host", level: "error", text: "Host returned this prompt" }];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.store.state.editorText = returnedText;
+  view.observePrimaryQueue(cx);
+
+  const entry = view.sendQueue.stateFor(recipient);
+  assert.equal(view.primaryRejectEditorText, returnedText, "the explicit editor return is recorded for echo suppression");
+  assert.equal(view.primaryQueueAttempt, previousAttempt, "the rejected attempt restores its superseded local attempt");
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.equal(entry.paused?.status, "notTaken");
+  assert.deepEqual(entry.items.map((item) => item.text), ["returned with explicit editorText", "backlog"], "the full original payload is restored once");
+  assert.equal(view.calls.length, 1, "rejection cannot dispatch backlog");
+  assert.equal(view.sendQueue.list(recipient).filter((item) => item.text === "returned with explicit editorText").length, 1);
+});
+
+test("reopening a queued Primary ACK ignores same-text history until the anchored next-turn echo arrives", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const original = primaryView({ backing, request: async () => ({ disposition: "queued" }) });
+  const recipient = original.primaryQueueRecipientId;
+  const oldHistory = { id: "reopen-old-same-text", kind: "user", source: "composer", text: "same queued text" };
+  original.store.items = [oldHistory];
+  original.store.state.items = original.store.items;
+  const originalCx = sendCx();
+  original.composer.value = "same queued text";
+  original.send(originalCx);
+  await originalCx.flush();
+  const queuedRun = original.sendQueue.active(recipient);
+  assert.equal(queuedRun?.waitReason, "host-queue");
+  original.sendQueue.enqueue(recipient, { route: "primary", text: "ordinary backlog" });
+
+  const reopened = primaryView({ backing, request: async () => ({ disposition: "started" }) });
+  reopened.store.items = [oldHistory];
+  reopened.store.state.items = reopened.store.items;
+  const cx = sendCx();
+  reopened.observePrimaryQueue(cx, { snapshot: true });
+  assert.equal(reopened.sendQueue.active(recipient)?.runId, queuedRun.runId);
+  assert.equal(reopened.calls.length, 0, "restore does not dispatch from a repeated idle frame");
+  reopened.observePrimaryQueue(cx, { snapshot: true });
+  assert.equal(reopened.sendQueue.active(recipient)?.runId, queuedRun.runId, "old same-text history is behind the saved boundary");
+  assert.equal(reopened.calls.length, 0, "old history cannot release the backlog");
+
+  const echo = { id: "reopen-new-queued-echo", kind: "user", source: "queued", text: "same queued text" };
+  reopened.store.items = [oldHistory, echo];
+  reopened.store.state.items = reopened.store.items;
+  reopened.store.state.phase = "working";
+  reopened.observePrimaryQueue(cx);
+  reopened.store.state.phase = "idle";
+  reopened.observePrimaryQueue(cx);
+  await cx.flush();
+
+  assert.equal(reopened.calls.length, 1, "the anchored echo starts the next FIFO item once");
+  assert.equal(reopened.calls[0].args.text, "ordinary backlog");
+});
+
+test("a prior approval-to-idle transition cannot release a restored Host-queued run", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const original = primaryView({ backing, request: async () => ({ disposition: "queued" }) });
+  const recipient = original.primaryQueueRecipientId;
+  const prior = { id: "prior-turn-user", kind: "user", source: "composer", text: "prior approved turn" };
+  original.store.items = [prior];
+  original.store.state.items = original.store.items;
+  original.composer.value = "queued behind approval";
+  const originalCx = sendCx();
+  original.send(originalCx);
+  await originalCx.flush();
+  const queuedRunId = original.sendQueue.active(recipient).runId;
+  original.sendQueue.enqueue(recipient, { route: "primary", text: "approval backlog" });
+
+  const reopened = primaryView({ backing, request: async () => ({ disposition: "started" }) });
+  reopened.store.items = [prior];
+  reopened.store.state.items = reopened.store.items;
+  reopened.store.state.phase = "working";
+  const cx = sendCx();
+  reopened.observePrimaryQueue(cx, { snapshot: true });
+  assert.equal(reopened.sendQueue.active(recipient)?.waitReason, "host-queue",
+    "a previous busy frame leaves the queued ACK unresolved");
+  reopened.store.state.phase = "idle";
+  reopened.store.state.dialog = { id: "prior-approval", method: "permission" };
+  reopened.store.state.dialogsPending = 1;
+  reopened.observePrimaryQueue(cx);
+  assert.equal(reopened.sendQueue.active(recipient)?.runId, queuedRunId);
+  assert.equal(reopened.sendQueue.active(recipient)?.waitReason, "host-queue");
+
+  reopened.store.state.dialog = null;
+  reopened.store.state.dialogsPending = 0;
+  reopened.observePrimaryQueue(cx, { snapshot: true });
+  await cx.flush();
+  assert.equal(reopened.sendQueue.active(recipient)?.runId, queuedRunId,
+    "the previous turn becoming idle cannot settle the queued run");
+  assert.equal(reopened.sendQueue.active(recipient)?.waitReason, "host-queue");
+  assert.equal(reopened.calls.length, 0, "previous turn idle does not dispatch backlog");
+
+  const echo = { id: "queued-after-prior-approval", kind: "user", source: "queued", text: "queued behind approval" };
+  reopened.store.items = [prior, echo];
+  reopened.store.state.items = reopened.store.items;
+  reopened.store.state.phase = "working";
+  reopened.observePrimaryQueue(cx);
+  reopened.store.state.phase = "idle";
+  reopened.observePrimaryQueue(cx);
+  await cx.flush();
+  assert.equal(reopened.calls.length, 1, "the queued run releases backlog only after its own echo and idle");
+  assert.equal(reopened.calls[0].args.text, "approval backlog");
+});
+
+test("a pending Quote Chip send matches the exact text sent to the Host", async () => {
+  const view = primaryView({ request: async () => ({ disposition: "pending" }) });
+  const recipient = view.primaryQueueRecipientId;
+  const cx = sendCx();
+  view.composer.value = "Explain this excerpt";
+  view.composer.quotes = [{ id: "quote-chip-echo", text: "A distinct quoted passage." }];
+  view.send(cx);
+  await cx.flush();
+  const sentText = view.calls[0].args.text;
+  assert.notEqual(sentText, "Explain this excerpt", "the Host request contains the structured Quote Chip context");
+
+  const echo = { id: "quote-chip-host-echo", kind: "user", source: "composer", text: sentText };
+  view.store.items = [echo];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "working";
+  view.observePrimaryQueue(cx);
+  assert.equal(view.primaryQueueAttempt.promptItemId, echo.id, "matching prioritizes the actual req(send).text");
+
+  const final = { id: "quote-chip-final", kind: "assistant", streaming: false, stopReason: "settled", text: "Explained." };
+  view.store.items = [echo, final];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(cx);
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused, null);
+});
+
+test("Stop in a Peek settles its active recipient stopped on an idle frame without an assistant item", () => {
+  const view = primaryView({ phase: "working" });
+  const recipient = delegatedRecipientId("peek-session");
+  const cx = sendCx();
+  view.sub = "host-peek";
+  view.peekMode = true;
+  view.peekRecipientId = recipient;
+  view.peekRecipientTarget = { kind: "session", sessionId: "peek-session", provider: "codex" };
+
+  const sent = view.sendQueue.enqueue(recipient, { route: "delegated", text: "running in Peek" });
+  view.sendQueue.enqueue(recipient, { route: "delegated", text: "after Stop" });
+  const ticket = view.sendQueue.beginNext(recipient);
+  assert.equal(ticket.item.id, sent.id);
+  view.sendQueue.accept(recipient, ticket.runId, { disposition: "started" });
+  view.primaryQueueAttempt = {
+    runId: ticket.runId, item: sent, accepted: true, busySeen: true, stopRequested: false,
+    ackDisposition: "started", baseItemIds: new Set(), baseStreamingIds: new Set(),
+  };
+
+  view.abort(cx);
+  assert.equal(view.sendQueue.active(recipient).stopRequested, true,
+    "Stop in Peek must mark the shared active recipient before the host returns idle");
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(cx);
+
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused?.status, "stopped");
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.text), ["after Stop"]);
+});
+
+test("a definitive NotTaken from Stop restores completion semantics for the same Primary or Peek run", async () => {
+  for (const kind of ["primary", "peek"]) {
+    const view = primaryView({ phase: "working", request: async ({ op }) => {
+      if (op === "abort") throw new NotTaken("not connected to the host");
+      return { disposition: "started" };
+    } });
+    view.fire = mainMethods.fire;
+    const recipient = kind === "primary" ? view.primaryQueueRecipientId : delegatedRecipientId("failed-stop-peek");
+    if (kind === "peek") {
+      view.sub = "host-peek";
+      view.peekMode = true;
+      view.peekRecipientId = recipient;
+    }
+    const cx = sendCx();
+    const sent = view.sendQueue.enqueue(recipient, { route: kind === "primary" ? "primary" : "delegated", text: "active round" });
+    view.sendQueue.enqueue(recipient, { route: kind === "primary" ? "primary" : "delegated", text: "backlog" });
+    const ticket = view.sendQueue.beginNext(recipient);
+    view.sendQueue.accept(recipient, ticket.runId, { disposition: "started" });
+    view.primaryQueueAttempt = {
+      runId: ticket.runId, item: sent, accepted: true, busySeen: true, stopRequested: false,
+      ackDisposition: "started", baseItemIds: new Set(), baseStreamingIds: new Set(),
+    };
+    view.drainRecipient = () => false;
+
+    view.abort(cx);
+    await cx.flush();
+    assert.equal(view.sendQueue.active(recipient)?.stopRequested, false,
+      `${kind}: NotTaken must undo only this run's optimistic Stop`);
+
+    const final = { id: `answer-${kind}`, kind: "assistant", text: "finished normally", streaming: false };
+    view.store.items = [final];
+    view.store.state.items = view.store.items;
+    view.store.state.phase = "idle";
+    view.observePrimaryQueue(cx);
+    assert.equal(view.sendQueue.active(recipient), null, `${kind}: the original run completes normally`);
+    assert.equal(view.sendQueue.stateFor(recipient).paused, null, `${kind}: a rejected Stop does not pause backlog`);
+    assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.text), ["backlog"]);
+  }
+});
+
+for (const kind of ["primary", "peek"]) for (const scenario of CHAT_TURN_SCENARIOS) {
+  test(`${kind} applies shared ${scenario.id} events once and preserves queue boundaries`, async () => {
+    for (const ackOrder of scenario.ackOrders) {
+      let resolveAck;
+      const disposition = scenario.disposition ?? "started";
+      const view = primaryView({
+        request: ({ calls }) => calls.length === 1 && ackOrder === "after"
+          ? new Promise((resolve) => { resolveAck = resolve; })
+          : ({ disposition }),
+      });
+      const recipientId = kind === "primary" ? view.primaryQueueRecipientId : delegatedRecipientId(`scenario-${scenario.id}`);
+      if (kind === "peek") {
+        view.sub = "peek-host";
+        view.peekMode = true;
+        view.peekRecipientId = recipientId;
+        view.peekRecipientTarget = { kind: "session", sessionId: `scenario-${scenario.id}`, provider: "codex" };
+      }
+      const cx = sendCx();
+      const promptText = `prompt ${scenario.id}`;
+      view.composer.value = promptText;
+      view.send(cx);
+      await Promise.resolve();
+      await Promise.resolve();
+      const active = view.sendQueue.active(recipientId);
+      assert.ok(active, `${kind}/${scenario.id}/${ackOrder}: Send owns a queue ticket`);
+      const backlog = view.sendQueue.enqueue(recipientId, { route: kind === "primary" ? "primary" : "delegated", text: `backlog ${scenario.id}` });
+      if (ackOrder === "before") await cx.flush();
+
+      let items = [];
+      for (const [step, event] of scenario.events.entries()) {
+        items = [...items, ...scenarioUpserts(event, scenario.id, step, promptText)];
+        view.store.items = items;
+        view.store.state.items = items;
+        Object.assign(view.store.state, event.state);
+        view.observePrimaryQueue(cx);
+        if (ackOrder === "before") await cx.flush();
+        else await Promise.resolve();
+        if (event.state.dialog || event.state.dialogsPending) {
+          assert.equal(view.sendQueue.active(recipientId)?.runId, active.runId, `${kind}/${scenario.id}: approval does not settle the active ticket`);
+          assert.equal(view.calls.length, 1, `${kind}/${scenario.id}: approval blocks queue dispatch`);
+        }
+      }
+      if (ackOrder === "after") {
+        const hasFinal = scenario.events.some((event, step) => scenarioUpserts(event, scenario.id, step, promptText)
+          .some((item) => item.kind === "assistant" && !item.streaming));
+        if (!hasFinal) assert.equal(view.calls.length, 1, `${kind}/${scenario.id}: echo without provider output waits for its ACK`);
+        resolveAck({ disposition });
+        await cx.flush();
+      }
+
+      const entry = view.sendQueue.stateFor(recipientId);
+      if (["failed", "stopped"].includes(scenario.expectedStatus)) {
+        assert.equal(entry.active, null, `${kind}/${scenario.id}/${ackOrder}: terminal state releases the ticket`);
+        assert.equal(entry.paused?.status, scenario.expectedStatus, `${kind}/${scenario.id}: failure/stop pauses backlog`);
+        assert.deepEqual(entry.items.map((item) => item.text), [`backlog ${scenario.id}`]);
+        assert.equal(view.calls.length, 1, `${kind}/${scenario.id}: a failed or stopped round does not send backlog`);
+      } else {
+        assert.equal(entry.active?.itemId, backlog.id, `${kind}/${scenario.id}: completion drains one FIFO head`);
+        assert.equal(view.calls.length, 2, `${kind}/${scenario.id}: duplicate idle cannot send the backlog twice`);
+      }
+    }
+  });
+}

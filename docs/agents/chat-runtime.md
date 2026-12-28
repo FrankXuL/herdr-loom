@@ -29,6 +29,8 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 - `tests/chat-provider-offline-contract.test.mjs` exercises capability, send, and stop paths for all five provider adapters with fake I/O.
 - `tests/chat-send-queue.test.mjs` exercises the shared queue through Primary Chat, Delegated Session, Group Member, and Peek entry points.
 - `tests/chat-delegated-host.test.mjs` checks message ordering and steering over a simulated connection.
+- Use `mods/chat/turn-events.js` to interpret Host acknowledgements and turn completion for Primary Chat, Peek, Delegation Runs, and Member Turns. Each entry path identifies the events that belong to its turn and applies the decision to the UI or persistence. `mods/chat/send-queue.js` owns each recipient's FIFO and recovery.
+- `tests/chat-turn-events.test.mjs` covers the pure event policy, while `tests/helpers/chat-turn-scenarios.mjs` supplies shared offline scenarios to the queue and delegated-host checks.
 - These checks cover local contracts. They do not prove real application interaction, real model behavior, or external CLI behavior.
 
 ## Navigating Large Files

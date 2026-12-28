@@ -197,15 +197,65 @@ test("a successful Host.stop without a terminal receipt uses the stopped fallbac
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();
   const { turn, host } = await permissionTurn(controller, adapter, codex, { text: "stop without event", id: "approval-no-terminal" });
+  host.updates({ streamText: "last readable output" }, turn.id);
   host.stop = async () => {};
 
   await controller.stopMember(codex.id);
   assert.equal(controller.state().turns.find((entry) => entry.id === turn.id).status, "stopped",
     "the fallback settles a Host that stops without a terminal event");
+  assert.equal(controller.state().turns.find((entry) => entry.id === turn.id).result, "last readable output");
   assert.equal(controller.recipientState(`group:g-test:${codex.id}`).waiting, false);
   assert.equal(controller.runs().find((entry) => entry.id === turn.id).dialog, null);
   const next = await controller.dispatch({ target: memberTarget(codex), text: "next turn" });
   assert.equal(next.status, "starting", "the old Host snapshot does not block the next turn");
+});
+test("a stopped Host acknowledgement leaves old and shared-body cursors unchanged", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const prior = await controller.dispatch({ target: memberTarget(codex), text: "keep this turn" });
+  const host = hostFor(adapter, codex);
+  host.updates({ status: "completed", result: "prior accepted answer" }, prior.id);
+  const cursor = controller.member(codex.id).syncedBodySeq;
+
+  host.disposition = "stopped";
+  const stopped = await controller.dispatch({ target: memberTarget(codex), text: "Host stopped this prompt" });
+  const turns = controller.state().turns;
+
+  assert.equal(turns.find((turn) => turn.id === prior.id).status, "completed");
+  assert.equal(turns.find((turn) => turn.id === prior.id).steered, undefined);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.userBodySeq, null, "the Host did not accept the stopped prompt into shared context");
+  assert.equal(controller.member(codex.id).syncedBodySeq, cursor, "a stopped ACK cannot consume the prior shared-body delta");
+});
+test("failed Member Turns preserve their trailing live text without promoting it to a final answer", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "fail after progress" });
+  const host = hostFor(adapter, codex);
+  host.updates({ streamText: "last readable output" }, turn.id);
+  host.updates({ status: "failed", error: "provider ended" }, turn.id);
+
+  const failed = controller.state().turns.find((entry) => entry.id === turn.id);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "provider ended");
+  assert.equal(failed.result, "last readable output");
+});
+test("a steered Member Turn has no duplicate reply body", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const prior = await controller.dispatch({ target: memberTarget(codex), text: "first prompt" });
+  const host = hostFor(adapter, codex);
+  host.disposition = "started";
+  host.updates({ status: "running", streamText: "old partial reply" }, prior.id);
+
+  const steered = await controller.dispatch({ target: memberTarget(codex), text: "steering prompt", mode: "auto" });
+  const old = controller.state().turns.find((turn) => turn.id === prior.id);
+
+  assert.equal(old.status, "stopped");
+  assert.equal(old.steered, true);
+  assert.equal(old.result, null);
+  assert.equal(old.replyBodySeq, null, "the superseded turn does not publish a reply in shared context");
+  assert.equal(steered.status, "running");
 });
 test("a rejected stop from a Host that is confirmed dead settles and clears its approval", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });

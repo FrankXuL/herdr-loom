@@ -137,11 +137,13 @@ test("an error update without an explicit status fails the Delegation Run", asyn
   });
 
   const run = await controller.dispatch({ provider: "codex", text: "Run", images: [] });
+  update({ streamText: "last readable output" }, run.id);
   update({ error: "The child session ended" });
   update({ progress: "late update" });
 
   assert.equal(run.status, "failed");
   assert.equal(run.error, "The child session ended");
+  assert.equal(run.result, "last readable output");
   assert.equal(run.progress, null);
 });
 
@@ -165,10 +167,12 @@ test("stop aborts only its Delegation Run and preserves its terminal status agai
 
   const first = await controller.dispatch({ provider: "codex", text: "Keep working", images: [] });
   const second = await controller.dispatch({ provider: "claude", text: "Stop this one", images: [] });
+  hosts[1].onUpdate({ streamText: "last readable output" }, second.id);
   await controller.stop(second.id);
 
   assert.equal(first.status, "running");
   assert.equal(second.status, "stopped");
+  assert.equal(second.result, "last readable output");
   assert.deepEqual(hosts.map(({ stopped }) => stopped), [0, 1]);
   hosts[1].onUpdate({ status: "completed", result: "late completion" });
   await controller.stop(second.id);
@@ -265,6 +269,34 @@ test("handled and pending Host receipts settle only at their real terminal bound
   await pendingDispatch;
   assert.equal(pending.status, "running", "the accepted pending receipt does not leave the run hanging");
 });
+
+test("a stopped Host acknowledgement neither steers the prior run nor revives the new run", async () => {
+  let sends = 0;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => ({
+      async send() {
+        sends++;
+        return { disposition: sends === 1 ? "started" : "stopped" };
+      },
+      async stop() {},
+      close() {},
+    }),
+  });
+
+  const prior = await controller.dispatch({ provider: "codex", text: "Keep this run", images: [] });
+  const stopped = await controller.dispatch({
+    target: { kind: "session", id: prior.sessionId },
+    text: "This send was stopped by the Host",
+    images: [],
+    mode: "auto",
+  });
+
+  assert.equal(prior.status, "running", "a stopped acknowledgement did not supersede the earlier run");
+  assert.equal(prior.steered, false);
+  assert.equal(stopped.status, "stopped", "the new run keeps the Host's stopped disposition");
+});
+
 test("stopping while a host starts marks the Delegation Run stopped before sending", async () => {
   const start = deferred();
   let sends = 0;
@@ -549,9 +581,11 @@ test("overlapping Delegated Session sends supersede only prior runs after the ac
   const firstAck = deferred();
   const secondAck = deferred();
   const sendStarted = [];
+  let update;
   const controller = new DelegationController({
     installedProviders: async () => ["codex"],
-    startHost: async () => {
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
       const acknowledgements = [firstAck, secondAck];
       return {
         send() {
@@ -568,6 +602,7 @@ test("overlapping Delegated Session sends supersede only prior runs after the ac
   while (sendStarted.length < 1) await new Promise((resolve) => setImmediate(resolve));
   const secondDispatch = controller.dispatch({ target: resolved.target, text: "second", images: [], runId: "qrun-overlap-2" });
   while (sendStarted.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  update({ streamText: "old partial reply" }, "qrun-overlap-1");
 
   secondAck.resolve({ disposition: "started" });
   const second = await secondDispatch;
@@ -575,6 +610,8 @@ test("overlapping Delegated Session sends supersede only prior runs after the ac
   const first = await firstDispatch;
   assert.equal(first.status, "stopped");
   assert.equal(first.steered, true);
+  assert.equal(first.result, null, "a steered run cannot duplicate partial output as its own reply");
+  assert.equal(first.streamText, null);
   assert.equal(second.status, "running", "the first ACK cannot supersede the newer run");
 });
 

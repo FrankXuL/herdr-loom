@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import * as turnEvents from "./turn-events.js";
 
 const TERMINAL = new Set(["completed", "stopped", "failed"]);
 const STATUSES = new Set(["starting", "running", "completed", "stopped", "failed"]);
@@ -332,8 +333,9 @@ export class DelegationController {
     const host = this.#aliveHost(session);
     const state = host?.store?.state;
     const capabilities = host?.getCapabilities?.() ?? state?.capabilities ?? {};
-    const waiting = Boolean(session?.dialog || session?.waiting || state?.dialog || state?.waiting);
-    const busy = Boolean(session?.starting || state?.phase === "working" || state?.phase === "compacting"
+    const activity = turnEvents.activity(state);
+    const waiting = Boolean(session?.dialog || session?.waiting || state?.waiting || activity.waiting);
+    const busy = Boolean(session?.starting || activity.busy
       || (session?.runIds ?? []).some((id) => {
         const run = this.runById.get(id);
         return run && !TERMINAL.has(run.status) && !run.dialog && !run.waiting;
@@ -623,13 +625,14 @@ export class DelegationController {
         throw abortError("Delegation stopped before sending");
       }
       const data = await host.send({ runId: id, text, images, mode });
+      const acknowledgement = turnEvents.acknowledgement(data?.disposition, mode, { accepted: true });
       // A rejected/unaccepted steer must leave the prior run intact. Supersede
       // it only after the host took this prompt, and never for a queued turn.
-      if (mode === "auto" && data?.disposition !== "queued" && data?.disposition !== "handled") {
+      if (acknowledgement.supersedes) {
         this.#settleSuperseded(session, priorRunIds);
       }
       if (run.status === "starting") {
-        this.#setStatus(run, data?.disposition === "queued" ? "starting" : "running");
+        this.#setStatus(run, acknowledgement.status);
       }
       return run;
     } catch (error) {
@@ -702,8 +705,7 @@ export class DelegationController {
   // same in memory, in the sidecar and after a restart.
   #markStopped(run) {
     run.status = "stopped";
-    if (run.steered) run.result = null;
-    else if (!String(run.result ?? "").trim() && typeof run.streamText === "string" && run.streamText.trim()) run.result = run.streamText;
+    run.result = turnEvents.terminalResult("stopped", { steered: run.steered, result: run.result, streamText: run.streamText });
     run.streamText = null;
     this.#clearDialogs(run);
   }
@@ -924,7 +926,7 @@ export class DelegationController {
       else {
         run.status = status;
         if (status === "failed") {
-          if (!String(run.result ?? "").trim() && typeof run.streamText === "string" && run.streamText.trim()) run.result = run.streamText;
+          run.result = turnEvents.terminalResult(status, { result: run.result, streamText: run.streamText });
           run.streamText = null;
         }
         if (TERMINAL.has(status)) this.#clearDialogs(run);

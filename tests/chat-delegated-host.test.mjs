@@ -5,16 +5,21 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { providerStatuses } from "../runtime/providers/registry.mjs";
+import { GroupController, memberTarget } from "../mods/chat/group-controller.js";
+import { GroupStore } from "../mods/chat/groups.js";
+import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
 
-const [connectionSource, storeSource, utilSource, delegationSource] = await Promise.all([
+const [connectionSource, storeSource, utilSource, delegationSource, turnEventsSource] = await Promise.all([
   readFile(new URL("../mods/chat/connection.js", import.meta.url), "utf8"),
   readFile(new URL("../mods/chat/store.js", import.meta.url), "utf8"),
   readFile(new URL("../mods/chat/util.js", import.meta.url), "utf8"),
   readFile(new URL("../mods/chat/delegation.js", import.meta.url), "utf8"),
+  readFile(new URL("../mods/chat/turn-events.js", import.meta.url), "utf8"),
 ]);
-const { DelegationController } = new Function("randomUUID", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID);
+const turnEvents = new Function(`${moduleBody(turnEventsSource)}\nreturn { activity, matchesPrompt, isProviderOutput, evidence, acknowledgement, terminalResult, decideTurn };`)();
+const { DelegationController } = new Function("randomUUID", "turnEvents", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID, turnEvents);
 
 function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [], linkRecords = null, onHc = null } = {}) {
   const files = new Map([
@@ -67,8 +72,8 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   let knownAgentsCalls = 0;
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
-    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date",
-    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf, reattachTarget, squatterFor };`,
+    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date", "turnEvents",
+    `${moduleBody(connectionSource)}\nreturn { delegationAdapter, groupAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf, reattachTarget, squatterFor };`,
   )(
     () => appHome,
     async (args) => {
@@ -105,6 +110,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     util.providerFromAgentKey,
     util.providerRegistryReady,
     { now: () => clock.value },
+    turnEvents,
   );
   return { ...connection, files, started, links, link, appHome, clock, registryCalls, knownAgentsCalls: () => knownAgentsCalls, providerRegistryReady: util.providerRegistryReady };
 }
@@ -1110,6 +1116,37 @@ test("a rejected abort can be retried without losing the delegated run", async (
   host.close();
 });
 
+test("a refused Stop leaves a Peek turn live and lets its later reply complete", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-peek-refused-stop", kind: "user", text: "Continue the check", source: "composer", ts: 15 },
+    { id: "assistant-peek-refused-stop", kind: "assistant", text: "Still checking", streaming: true, ts: 16 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+
+  const stopping = host.stop();
+  await until(() => request(runtime.link, "abort"), "the abort request");
+  const abort = request(runtime.link, "abort");
+  assert.equal(updates.some(([id, update]) => id === runId && update.status === "stopped"), false,
+    "Stop stays pending until the host accepts the abort");
+  runtime.link.push([{ t: "res", id: abort.id, ok: false, error: "abort refused" }]);
+  await assert.rejects(stopping, /abort refused/);
+
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "tool-peek-after-refusal", kind: "tool", title: "Continue checking", status: "running" },
+  ]);
+  runtime.link.patch(3, { phase: "idle" }, [
+    { id: "answer-peek-after-refusal", kind: "assistant", text: "The check passed", streaming: false, ts: 17 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status === "completed"), "the Peek answer after Stop was refused");
+  assert.equal(updates.some(([id, update]) => id === runId && update.status === "stopped"), false,
+    "a rejected abort does not settle the external turn as stopped");
+  host.close();
+});
+
 test("a queued follow-up ignores the previous run's output until its own turn starts", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
@@ -1153,6 +1190,152 @@ test("a queued follow-up ignores the previous run's output until its own turn st
   await until(() => updates.some(([id, update]) => id === "run-2" && update.status === "completed"), "run 2 to finish on its own turn");
   const finished = updates.find(([id, update]) => id === "run-2" && update.status === "completed");
   assert.match(String(finished[1].result), /follow up answer/);
+  host.close();
+});
+
+test("a Host-held queued turn settles with no body after busy, or from its own fast final", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const noBody = host.send({ runId: "queued-no-body", text: "queued work" });
+  await until(() => request(runtime.link, "send", 0), "the queued no-body send");
+  runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "queued" });
+  assert.deepEqual(await noBody, { disposition: "queued" });
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "queued-no-body-user", kind: "user", source: "queued", text: "queued work" },
+  ]);
+  runtime.link.patch(2, { phase: "idle" });
+  await until(() => updates.some(([id, update]) => id === "queued-no-body" && update.status === "completed"),
+    "the queued no-body turn to settle after its own busy phase");
+  const noBodyResult = updates.find(([id, update]) => id === "queued-no-body" && update.status === "completed")[1];
+  assert.equal(noBodyResult.noFinalReply, true);
+  assert.equal(noBodyResult.result, null);
+
+  const fast = host.send({ runId: "queued-fast", text: "queued fast work" });
+  await until(() => request(runtime.link, "send", 1), "the queued fast send");
+  runtime.link.respond(request(runtime.link, "send", 1).id, { disposition: "queued" });
+  assert.deepEqual(await fast, { disposition: "queued" });
+  runtime.link.patch(3, { phase: "idle" }, [
+    { id: "queued-fast-user", kind: "user", source: "queued", text: "queued fast work" },
+    { id: "queued-fast-final", kind: "assistant", text: "fast queued answer", streaming: false },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "queued-fast" && update.status === "completed"),
+    "the queued fast final to settle without a busy phase");
+  assert.equal(updates.find(([id, update]) => id === "queued-fast" && update.status === "completed")[1].result,
+    "fast queued answer");
+  host.close();
+});
+
+test("an adjacent queued turn cannot lend its final answer to a no-final tool turn", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const requests = [];
+  const cx = fakeCx(runtime.clock);
+  const connection = {
+    status: "connected", connects: 1, error: null,
+    req: (op, data) => new Promise((resolve, reject) => requests.push({ op, data, resolve, reject })),
+    close() {}, resync() {},
+  };
+  const host = new runtime.DelegatedHost({ cx, connection, onUpdate: (update, runId) => updates.push([runId, update]) });
+  const first = host.send({ runId: "adjacent-a", text: "inspect first" });
+  await until(() => requests[0], "the first adjacent send");
+  requests[0].resolve({ disposition: "started" });
+  assert.deepEqual(await first, { disposition: "started" });
+  host.record({ t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+    { id: "adjacent-a-user", kind: "user", source: "composer", text: "inspect first" },
+    { id: "adjacent-a-progress", kind: "assistant", text: "Checking files", streaming: true },
+  ] });
+
+  const second = host.send({ runId: "adjacent-b", text: "inspect second", mode: "followUp" });
+  await until(() => requests[1], "the queued adjacent send");
+  requests[1].resolve({ disposition: "queued" });
+  assert.deepEqual(await second, { disposition: "queued" });
+
+  host.record({ t: "patch", seq: 2, state: { phase: "working" }, upsert: [
+    { id: "adjacent-a-tool", kind: "tool", title: "Read", status: "completed" },
+  ] });
+  host.record({ t: "patch", seq: 3, state: { phase: "idle" } });
+  // These records run before the 50 ms completion task for A gets a chance to
+  // drain, including B's own working-to-idle quick final.
+  host.record({ t: "patch", seq: 4, state: { phase: "working" }, upsert: [
+    { id: "adjacent-b-user", kind: "user", source: "queued", text: "inspect second" },
+    { id: "adjacent-b-final", kind: "assistant", text: "Second answer only", streaming: false },
+  ] });
+  host.record({ t: "patch", seq: 5, state: { phase: "idle" } });
+
+  await until(() => updates.some(([id, update]) => id === "adjacent-a" && update.status === "completed")
+    && updates.some(([id, update]) => id === "adjacent-b" && update.status === "completed"),
+  "both adjacent turns to settle");
+  const aResults = updates.filter(([id, update]) => id === "adjacent-a" && update.status === "completed").map(([, update]) => update);
+  const bResults = updates.filter(([id, update]) => id === "adjacent-b" && update.status === "completed").map(([, update]) => update);
+  assert.equal(aResults.length, 1, "A settles once");
+  assert.equal(aResults[0].noFinalReply, true);
+  assert.equal(aResults[0].result, null);
+  assert.equal(bResults.length, 1, "B settles once");
+  assert.equal(bResults[0].result, "Second answer only");
+  host.close();
+});
+
+test("consecutive Host-held queued siblings take one busy turn each even with identical prompts", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const first = host.send({ runId: "same-1", text: "same prompt" });
+  await until(() => request(runtime.link, "send", 0), "the first send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "same-u1", kind: "user", text: "same prompt", source: "composer", ts: 1 },
+      { id: "same-a1", kind: "assistant", text: "first answer", streaming: true, ts: 2 },
+    ] },
+  ]);
+  assert.deepEqual(await first, { disposition: "started" });
+
+  const second = host.send({ runId: "same-2", text: "same prompt", mode: "followUp" });
+  const third = host.send({ runId: "same-3", text: "same prompt", mode: "followUp" });
+  await until(() => request(runtime.link, "send", 1) && request(runtime.link, "send", 2), "both follow-up sends");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 1).id, ok: true, data: { disposition: "queued" } },
+    { t: "res", id: request(runtime.link, "send", 2).id, ok: true, data: { disposition: "queued" } },
+  ]);
+  assert.deepEqual(await second, { disposition: "queued" });
+  assert.deepEqual(await third, { disposition: "queued" });
+
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "same-a1", kind: "assistant", text: "first answer", streaming: false, ts: 3 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "same-1" && update.status === "completed"), "the first run to finish");
+  assert.equal(updates.some(([id, update]) => ["same-2", "same-3"].includes(id) && update.status), false,
+    "a queued sibling cannot borrow the first run's terminal evidence");
+
+  runtime.link.patch(3, { phase: "working" }, [
+    { id: "same-u2", kind: "user", text: "same prompt", source: "queued", ts: 4 },
+    { id: "same-a2", kind: "assistant", text: "second answer", streaming: true, ts: 5 },
+  ]);
+  runtime.link.patch(4, { phase: "idle" }, [
+    { id: "same-a2", kind: "assistant", text: "second answer", streaming: false, ts: 6 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "same-2" && update.status === "completed"), "the second run to finish");
+  assert.equal(updates.some(([id, update]) => id === "same-3" && update.status), false,
+    "the second run's output does not release or complete the third run");
+
+  runtime.link.patch(5, { phase: "working" }, [
+    { id: "same-u3", kind: "user", text: "same prompt", source: "queued", ts: 7 },
+    { id: "same-a3", kind: "assistant", text: "third answer", streaming: true, ts: 8 },
+  ]);
+  runtime.link.patch(6, { phase: "idle" }, [
+    { id: "same-a3", kind: "assistant", text: "third answer", streaming: false, ts: 9 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "same-3" && update.status === "completed"), "the third run to finish");
+
+  for (const [id, answer] of [["same-2", "second answer"], ["same-3", "third answer"]]) {
+    const statuses = updates.filter(([runId, update]) => runId === id && update.status);
+    assert.deepEqual(statuses.map(([, update]) => update.status), ["running", "completed"],
+      `${id} is accepted and settled once on its own Host turn`);
+    assert.match(String(statuses.at(-1)[1].result), new RegExp(answer));
+  }
   host.close();
 });
 
@@ -2094,4 +2277,126 @@ test("a host that says bye during the probe fails fast, without leaking a hostEx
   assert.deepEqual(runtime.started.map((argv) => argv[0]).filter((op) => op === "kill" || op === "run"),
     ["kill", "run"]);
   assert.ok(runtime.clock.value < 5000, "a bye fails the probe fast instead of waiting out the 5 s deadline");
+});
+
+for (const kind of ["delegated", "group"]) for (const scenario of CHAT_TURN_SCENARIOS) {
+  test(`${kind} consumes shared ${scenario.id} events through the real DelegatedHost`, async () => {
+    for (const ackOrder of scenario.ackOrders) {
+      const settled = [];
+      const runtime = loadRuntime({
+        config: config({ codex: "codex" }),
+        agents: [{ key: "codex", installed: true }],
+        linkRecords: [
+          { t: "welcome", v: 1 },
+          { t: "snapshot", seq: 0, state: { phase: "idle", capabilities: { steer: false } }, items: [] },
+        ],
+      });
+      const cx = fakeCx(runtime.clock);
+      const hostAdapter = kind === "delegated"
+        ? runtime.delegationAdapter({ cx, cwd: "/work/tree", parentTerminal: "t-main" })
+        : runtime.groupAdapter({ cx, cwd: "/work/tree", groupId: "g-event-parity" });
+      let controller;
+      let groupStore = null;
+      let recipientId;
+      const runId = `event-${kind}-${scenario.id}-${ackOrder}`;
+      let dispatch;
+      if (kind === "delegated") {
+        controller = new DelegationController({
+          installedProviders: hostAdapter.installedProviders,
+          startHost: hostAdapter.startHost,
+          onRecipientSettled: (event) => settled.push(event),
+          now: () => runtime.clock.value,
+        });
+        dispatch = controller.dispatch({ provider: "codex", text: `prompt ${scenario.id}`, runId });
+        const run = controller.runs.at(-1);
+        recipientId = `delegated:${run.sessionId}`;
+      } else {
+        const files = new Map();
+        const io = { readFile: async (path) => files.get(path) ?? null, write: async (path, text) => { files.set(path, text); } };
+        groupStore = new GroupStore({ dir: "/groups", groupId: "g-event-parity", io, now: () => runtime.clock.value });
+        await groupStore.load();
+        controller = new GroupController({
+          groupId: "g-event-parity",
+          cwd: "/work/tree",
+          store: groupStore,
+          startHost: hostAdapter,
+          now: () => runtime.clock.value,
+          onRecipientSettled: (event) => settled.push(event),
+        });
+        await controller.load();
+        const member = await controller.addMember("codex");
+        const target = memberTarget(member);
+        recipientId = `group:g-event-parity:${member.id}`;
+        dispatch = controller.dispatch({ target, text: `prompt ${scenario.id}`, runId });
+      }
+
+      await until(() => request(runtime.link, "send"), `${kind}/${scenario.id}: host send request`);
+      const sendRequest = request(runtime.link, "send");
+      const outgoingText = sendRequest.text;
+      if (ackOrder === "before") runtime.link.respond(sendRequest.id, { disposition: scenario.disposition ?? "started" });
+      if (ackOrder === "before" && scenario.disposition !== "pending") await dispatch;
+
+      let seq = 1;
+      for (const [step, event] of scenario.events.entries()) {
+        runtime.link.patch(seq++, event.state, scenarioUpserts(event, scenario.id, step, outgoingText));
+        if (event.state.dialog || event.state.dialogsPending) {
+          await until(() => {
+            const state = controller.recipientState(recipientId);
+            return state.waiting;
+          }, `${kind}/${scenario.id}: approval reaches the recipient`);
+          assert.equal(settled.length, 0, `${kind}/${scenario.id}: idle plus dialog does not settle`);
+        }
+      }
+      if (ackOrder === "after") runtime.link.respond(sendRequest.id, { disposition: scenario.disposition ?? "started" });
+      await dispatch;
+      await until(() => {
+        const status = kind === "delegated" ? controller.runs.at(-1)?.status : controller.state().turns.at(-1)?.status;
+        return status === scenario.expectedStatus;
+      }, `${kind}/${scenario.id}/${ackOrder}: expected ${scenario.expectedStatus}`);
+      await groupStore?.flush();
+      const run = kind === "delegated" ? controller.runs.at(-1) : null;
+      const turn = kind === "delegated" ? run : controller.state().turns.at(-1);
+      assert.equal(turn.status, scenario.expectedStatus, `${kind}/${scenario.id}: terminal state matches`);
+      if (scenario.expectedNoFinalReply) {
+        assert.equal(turn.noFinalReply, true, `${kind}/${scenario.id}: no body is represented explicitly`);
+        assert.equal(turn.result, null, `${kind}/${scenario.id}: a missing final body is not fabricated`);
+      }
+      assert.deepEqual(settled.map((event) => event.status), [scenario.expectedStatus],
+        `${kind}/${scenario.id}: terminal callback fires once even with duplicate idle`);
+      assert.equal(settled[0].recipientId, recipientId);
+      runtime.link.close();
+    }
+  });
+}
+test("a Peek turn does not complete while an idle host is still waiting on a dialog", async () => {
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const updates = [];
+  const cx = fakeCx(runtime.clock);
+  const connection = { status: "connected", connects: 1, error: null, req: async () => ({}), close() {}, resync() {} };
+  const host = new runtime.DelegatedHost({
+    cx,
+    connection,
+    onUpdate: (update, runId) => updates.push([update, runId]),
+  });
+
+  host.record({ t: "snapshot", seq: 0, state: { phase: "idle", editorText: null }, items: [] });
+  host.record({
+    t: "patch", seq: 1, state: { phase: "working" },
+    upsert: [{ id: "u-peek-approval", kind: "user", ts: 1, text: "Check this change", source: "composer" }],
+  });
+  const runId = updates.find(([update]) => update?.externalTurn === "start")?.[0]?.runId;
+  assert.ok(runId, "the Peek prompt starts an external turn");
+
+  host.record({
+    t: "patch", seq: 2, state: {
+      phase: "idle",
+      dialog: { id: "d-approval", title: "Allow command?", choices: [{ id: "allow", label: "Allow" }] },
+      dialogsPending: 1,
+    },
+    upsert: [{ id: "tool-approval", kind: "tool", title: "Waiting for approval", status: "pending" }],
+  });
+  await Promise.all(cx.tasks);
+
+  assert.equal(updates.some(([update, id]) => id === runId && update?.status === "completed"), false,
+    "an idle phase does not complete a turn while its approval dialog is still open");
 });

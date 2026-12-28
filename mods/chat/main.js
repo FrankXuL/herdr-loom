@@ -54,7 +54,8 @@ import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFoote
 import { openFile as openInExternalEditor } from "./files.js";
 import { isLoomLayout, openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
-import { SendQueueCoordinator, SEND_QUEUES_SHARED_KEY, delegatedRecipientId, groupRecipientId, planSendAdmission, primaryRecipientId, primaryRoundSettlement } from "./send-queue.js";
+import { SendQueueCoordinator, SEND_QUEUES_SHARED_KEY, delegatedRecipientId, groupRecipientId, planSendAdmission, primaryRecipientId } from "./send-queue.js";
+import * as turnEvents from "./turn-events.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
@@ -1260,6 +1261,7 @@ export default class HerdrChat extends View {
         this.editorScopePending = false;
       }
       if (rec.state) this.afterState(cx);
+      else if (rec.upsert?.length || rec.remove?.length) this.observePrimaryQueue(cx);
       if (rec.upsert?.some((it) => it.kind === "assistant" && it.blocks)) this.syncCode(cx);
       this.syncAgentScrolls();
     } else if (rec.t === "toast") {
@@ -1268,7 +1270,10 @@ export default class HerdrChat extends View {
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
       // Closed on purpose: another chat took the session over (not our own replaceHost).
-      if (rec.reason === "shutdown" && !this.replacing()) this.byeAt = Date.now();
+      if (rec.reason === "shutdown" && !this.replacing()) {
+        this.byeAt = Date.now();
+        this.observePrimaryQueue(cx, { hostStopped: true });
+      }
     }
   }
 
@@ -1357,12 +1362,13 @@ export default class HerdrChat extends View {
   }
 
   // Run an op from an event: errors go to the flash line.
-  fire(op, args, cx, then) {
+  fire(op, args, cx, then, onFailure) {
     cx.spawn(async (cx) => {
       try {
         const d = await this.req(op, args, cx);
         then?.(d, cx);
       } catch (e) {
+        onFailure?.(e, cx);
         this.flash(`${op}: ${message(e)}`, cx);
       }
       cx.notify();
@@ -1956,14 +1962,17 @@ export default class HerdrChat extends View {
   }
 
   abort(cx) {
-    if (!this.groupMode && !this.sub) {
-      this.observePrimaryQueue(cx);
-      const recipientId = this.primaryQueueRecipientId;
-      const active = this.sendQueue.active(recipientId);
+    let recipientId = null;
+    let stopRunId = null;
+    if (!this.groupMode) {
+      recipientId = this.sub ? this.peekRecipientId : this.primaryQueueRecipientId;
+      if (recipientId) this.observePrimaryQueue(cx);
+      const active = recipientId ? this.sendQueue.active(recipientId) : null;
+      stopRunId = active?.runId ?? null;
       if (active) {
-        this.sendQueue.requestStop(recipientId, active.runId);
+        this.sendQueue.requestStop(recipientId, stopRunId);
         this.primaryStopRequested = true;
-        if (this.primaryQueueAttempt?.runId === active.runId) this.primaryQueueAttempt.stopRequested = true;
+        if (this.primaryQueueAttempt?.runId === stopRunId) this.primaryQueueAttempt.stopRequested = true;
       }
     }
     this.fire("abort", {}, cx, (d, cx) => {
@@ -1974,6 +1983,14 @@ export default class HerdrChat extends View {
       }
       this.composer.focus();
       cx.notify();
+    }, (error) => {
+      if (!(error instanceof NotTaken) || !recipientId || !stopRunId
+        || this.sendQueue.active(recipientId)?.runId !== stopRunId) return;
+      this.sendQueue.clearStopRequest(recipientId, stopRunId);
+      if (this.primaryQueueAttempt?.runId === stopRunId) {
+        this.primaryQueueAttempt.stopRequested = false;
+        this.primaryStopRequested = false;
+      }
     });
   }
 
@@ -2421,11 +2438,7 @@ export default class HerdrChat extends View {
 
   queueRuntime(recipientId) {
     const unavailable = { busy: false, waiting: false, capabilities: { steer: false } };
-    const hostState = () => ({
-      busy: this.store.working(),
-      waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
-      capabilities: this.store.state.capabilities ?? {},
-    });
+    const hostState = () => ({ ...turnEvents.activity(this.store.state), capabilities: this.store.state.capabilities ?? {} });
     if (this.groupMode) return this.group?.recipientState?.(recipientId) ?? hostState();
     if (this.sub && this.peekRecipientId === recipientId) return hostState();
     if (recipientId === this.primaryQueueRecipientId) return hostState();
@@ -2510,46 +2523,65 @@ export default class HerdrChat extends View {
     if (status === "completed") this.drainRecipient(recipientId, cx);
   }
 
-  observePrimaryQueue(cx, { snapshot = false, scopeChanged = false } = {}) {
+  observePrimaryQueue(cx, { snapshot = false, scopeChanged = false, hostStopped = false } = {}) {
     if (this.groupMode) return;
     const recipientId = this.sub && this.peekRecipientId ? this.peekRecipientId : this.primaryQueueRecipientId;
     let attempt = this.primaryQueueAttempt;
-    const busy = this.store.working();
-    const waiting = Boolean(this.store.state.dialog || this.store.state.dialogsPending);
+    const { busy, waiting } = turnEvents.activity(this.store.state);
+    const phase = hostStopped ? "exited" : this.store.state.phase;
     if (!attempt && (!this.sub || busy || waiting) && (snapshot || scopeChanged || busy || waiting)
       && ["idle", "working", "compacting", "error", "exited"].includes(this.store.state.phase)) {
       const existing = this.sendQueue.active(recipientId);
-      let restoredStatus = this.store.state.phase === "error" ? "failed" : this.store.state.phase === "exited" ? "stopped" : null;
-      if (!restoredStatus && !busy && !waiting && existing?.accepted) {
-        let final = null;
-        for (let i = this.store.items.length - 1; i >= 0; i--) {
-          const item = this.store.items[i];
-          if (item.parent) continue;
-          if (item.kind === "user") break;
-          if (!final && item.kind === "assistant" && !item.streaming) final = item;
-        }
-        if (final?.stopReason === "aborted") restoredStatus = "stopped";
-        else if (final?.stopReason === "error") restoredStatus = "failed";
-      }
+      const recoveredDisposition = existing?.waitReason === "host-queue" ? "queued"
+        : existing?.waitReason === "confirmation" ? "pending" : null;
+      const recoveredQueued = recoveredDisposition === "queued";
+      const final = !busy && !waiting && existing?.accepted && !recoveredQueued
+        ? turnEvents.evidence(this.store.items).final : null;
+      const restoredEvent = turnEvents.decideTurn({
+        phase,
+        waiting,
+        busySeen: Boolean(existing?.observed || existing?.accepted && !recoveredQueued),
+        accepted: Boolean(existing?.observed || existing?.accepted && !recoveredQueued),
+        disposition: recoveredDisposition,
+        final,
+        error: this.store.state.phase === "error" ? this.store.state.error : null,
+        stopRequested: hostStopped || existing?.stopRequested === true,
+        queued: recoveredQueued,
+      });
       const restored = this.sendQueue.reconcile(recipientId, {
         busy, waiting,
-        status: restoredStatus,
+        status: restoredEvent.status,
+        stopRequested: hostStopped || existing?.stopRequested === true,
       });
       if (restored?.action === "settled") {
-        if (restored.status === "completed" && this.store.state.phase !== "error" && this.store.state.phase !== "exited") this.drainRecipient(recipientId, cx);
+        if (restored.status === "completed" && phase !== "error" && phase !== "exited") this.drainRecipient(recipientId, cx);
         return;
       }
       const active = restored?.active ?? this.sendQueue.active(recipientId);
       if (active && restored?.action === "running") {
-        const queued = this.sendQueue.list(recipientId).find((item) => item.id === active.itemId) ?? null;
+        const boundaryIndex = active.boundaryItemId
+          ? this.store.items.findIndex((item) => item.id === active.boundaryItemId) : -1;
+        const boundaryKnown = boundaryIndex >= 0;
+        const restoredBaseIds = boundaryKnown
+          ? new Set(this.store.items.slice(0, boundaryIndex + 1).map((item) => item.id))
+          : new Set(this.store.items.map((item) => item.id));
+        const restoredStreamingIds = Array.isArray(active.baseStreamingIds)
+          ? new Set(active.baseStreamingIds)
+          : new Set(this.store.items.filter((item) => item.kind === "assistant" && item.streaming).map((item) => item.id));
+        const queued = this.sendQueue.list(recipientId).find((item) => item.id === active.itemId)
+          ?? (active.prompt ? { text: active.prompt.text, rawText: active.prompt.rawText ?? active.prompt.text, images: active.prompt.images ?? 0 } : null);
         attempt = this.primaryQueueAttempt = {
-          runId: active.runId, item: queued, accepted: active.accepted === true || active.observed === true, busySeen: busy && active.accepted === true || active.observed === true,
+          runId: active.runId, item: queued,
+          accepted: active.observed === true || active.accepted === true && !recoveredQueued,
+          busySeen: Boolean(busy && active.accepted === true && !recoveredQueued || active.observed === true),
           stopRequested: active.stopRequested === true,
           ambient: active.observed === true, recovered: true,
-          baseItemIds: new Set(this.store.items.map((it) => it.id)),
-          baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
+          ackDisposition: recoveredDisposition ?? (active.accepted ? "started" : null),
+          boundaryItemId: active.boundaryItemId ?? null,
+          baseItemIds: restoredBaseIds,
+          baseStreamingIds: restoredStreamingIds,
         };
-      } else if (restored?.action === "none" && !this.sub && this.store.state.phase === "idle"
+      } else if (restored?.action === "none" && !this.sub && phase === "idle"
         && !this.sendQueue.active(recipientId)) {
         this.drainRecipient(recipientId, cx);
         return;
@@ -2568,41 +2600,56 @@ export default class HerdrChat extends View {
     const active = this.sendQueue.active(recipientId);
     if (!active || active.runId !== attempt.runId) return;
     const prevPhase = this.primaryObservedPhase;
-    this.primaryObservedPhase = this.store.state.phase;
-    const queuedEcho = attempt.steer && attempt.item && this.store.items.find((item) => !item.parent && item.kind === "user"
-      && item.source === "queued" && !attempt.baseItemIds.has(item.id) && item.text === (attempt.sentText ?? attempt.item.text));
-    if (queuedEcho && (this.store.working() || ["working", "compacting"].includes(prevPhase))) {
+    this.primaryObservedPhase = phase;
+    let eventEvidence = turnEvents.evidence(this.store.items, {
+      baseIds: attempt.baseItemIds,
+      baseStreamingIds: attempt.baseStreamingIds ?? [],
+      prompt: attempt.item ? { text: attempt.sentText ?? attempt.item.text, images: attempt.item.images ?? [] } : null,
+    });
+    const rawPromptText = attempt.item?.rawText;
+    if (!eventEvidence.prompt && typeof rawPromptText === "string" && rawPromptText !== (attempt.sentText ?? attempt.item?.text)) {
+      const rawEvidence = turnEvents.evidence(this.store.items, {
+        baseIds: attempt.baseItemIds,
+        prompt: { text: rawPromptText, images: attempt.item.images ?? [] },
+      });
+      eventEvidence = { ...eventEvidence, prompt: rawEvidence.prompt };
+    }
+    const freshPrompt = eventEvidence.prompt;
+    const final = eventEvidence.final;
+    const queuedEcho = attempt.steer && freshPrompt?.source === "queued";
+    if (queuedEcho && (busy || attempt.baseStreamingIds?.size > 0 || ["working", "compacting"].includes(prevPhase))) {
       attempt.queuedEchoObservedWhileBusy = true;
+      attempt.busySeen = true;
     }
     // A same-frame user echo can confirm this attempt later in this method; preserve its working evidence first.
     if (this.store.working() && (!attempt.ignoreAborted || (prevPhase === "idle" && this.store.working()))) {
       attempt.busySeen = true;
       if (attempt.ignoreAborted) attempt.ignoreAborted = false;
     }
-    if (attempt.steer && attempt.ackDisposition === "queued" && attempt.queuedEchoObservedWhileBusy) attempt.busySeen = true;
+    if (attempt.ackDisposition === "queued" && freshPrompt && busy) {
+      attempt.queuedEchoObservedWhileBusy = true;
+      attempt.busySeen = true;
+    }
 
-    const freshPrompt = attempt.item && this.store.items.find((item) => !item.parent && item.kind === "user" && !attempt.baseItemIds.has(item.id)
-      && ["composer", "queued"].includes(item.source));
     if (freshPrompt) attempt.promptItemId = freshPrompt.id;
-    const finalEvidence = this.store.items.some((item) => !item.parent && item.kind === "assistant" && !item.streaming
-      && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
-    if ((freshPrompt || finalEvidence) && !attempt.accepted) {
-      this.sendQueue.confirm(recipientId, attempt.runId, {
-        waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
-        reason: "approval",
-      });
-      attempt.accepted = true;
-    }
-    if (freshPrompt && attempt.item && !attempt.contextSaved) {
-      this.lastSentContext = {
-        text: attempt.item.rawText ?? attempt.item.text,
-        itemId: freshPrompt.id,
-        quotes: [...(attempt.item.quotes ?? [])],
-        images: [...(attempt.item.images ?? [])],
-        at: Date.now(),
-      };
-      attempt.contextSaved = true;
-    }
+    const queuedBeforeThisTurn = (attempt.ackDisposition === "queued"
+      && !(freshPrompt && (final || attempt.queuedEchoObservedWhileBusy && phase === "idle")))
+      || attempt.steer && !attempt.ackDisposition;
+    const event = turnEvents.decideTurn({
+      phase,
+      waiting,
+      busySeen: attempt.busySeen,
+      accepted: attempt.accepted,
+      disposition: attempt.ackDisposition,
+      hasPrompt: Boolean(freshPrompt),
+      providerOutput: eventEvidence.providerOutput,
+      final,
+      errorNotice: eventEvidence.errorNotice,
+      error: this.store.state.phase === "error" ? this.store.state.error : null,
+      stopRequested: attempt.stopRequested || this.primaryStopRequested || hostStopped,
+      ignoreAborted: attempt.ignoreAborted === true,
+      queued: queuedBeforeThisTurn,
+    });
     const editorText = this.store.state.editorText;
     const itemText = attempt.sentText ?? attempt.item?.text;
     const promptReturned = attempt.promptItemId && !this.store.items.some((item) => item.id === attempt.promptItemId);
@@ -2624,13 +2671,57 @@ export default class HerdrChat extends View {
         return;
       }
     }
-    if (attempt.ackDisposition === "pending" && promptReturned && this.store.state.phase === "idle" && !waiting && !finalEvidence
+    if (event.status === "failed") {
+      if (!event.accepted) {
+        this.sendQueue.fail(recipientId, attempt.runId, {
+          status: "notTaken",
+          reason: message(this.store.state.error ?? eventEvidence.errorNotice?.text) || "The host rejected the prompt",
+          item: attempt.item,
+        });
+      } else {
+        this.sendQueue.settle({ recipientId, runId: attempt.runId, status: "failed" });
+      }
+      if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
+      this.primaryStopRequested = false;
+      return;
+    }
+    if ((freshPrompt || event.accepted) && !attempt.queueConfirmed) {
+      this.sendQueue.confirm(recipientId, attempt.runId, {
+        waiting,
+        reason: waiting ? "approval" : null,
+      });
+      attempt.queueConfirmed = true;
+    }
+    if (event.accepted) attempt.accepted = true;
+    if (freshPrompt && attempt.item && !attempt.recovered && !attempt.contextSaved) {
+      this.lastSentContext = {
+        text: attempt.item.rawText ?? attempt.item.text,
+        itemId: freshPrompt.id,
+        quotes: [...(attempt.item.quotes ?? [])],
+        images: [...(attempt.item.images ?? [])],
+        at: Date.now(),
+      };
+      attempt.contextSaved = true;
+    }
+    if (attempt.ackDisposition === "pending" && promptReturned && phase === "idle" && !waiting && !final
       && !attempt.stopRequested && !this.primaryStopRequested && active.phase !== "uncertain") {
       // The host can revoke an optimistic row after returning pending; keep the full payload under the existing
       // explicit Retry / Mark sent controls until a later editorText or error notice proves it was rejected.
       if (this.sendQueue.fail(recipientId, attempt.runId, {
         status: "uncertain", uncertain: true, reason: "The host removed the prompt without a final result", item: attempt.item, allowAccepted: true,
       })) attempt.accepted = false;
+      return;
+    }
+    if (!attempt.accepted && event.status === "stopped" && final?.stopReason === "aborted") {
+      this.sendQueue.settle({ recipientId, runId: attempt.runId, status: "stopped" });
+      if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
+      this.primaryStopRequested = false;
+      return;
+    }
+    if (!attempt.accepted && event.status === "stopped" && (attempt.stopRequested || this.primaryStopRequested || hostStopped)) {
+      this.sendQueue.reconcile(recipientId, { busy: false, waiting: false, stopRequested: true });
+      if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
+      this.primaryStopRequested = false;
       return;
     }
     if (!attempt.accepted) {
@@ -2641,16 +2732,8 @@ export default class HerdrChat extends View {
       }
       return;
     }
-    const status = primaryRoundSettlement({ phase: this.store.state.phase, busySeen: attempt.busySeen, waiting,
-      stopRequested: attempt.stopRequested || this.primaryStopRequested, ignoreAborted: attempt.ignoreAborted === true,
-      error: this.store.state.phase === "error" ? this.store.state.error : null,
-      baseItemIds: attempt.baseItemIds, baseStreamingIds: attempt.baseStreamingIds ?? [], items: this.store.items.filter((item) => !item.parent) });
+    const status = event.status;
     if (!status) return;
-    // A bare idle edge is not enough when the host may still return this prompt to the Composer.
-    const acceptedNoFinalEvidence = finalEvidence || !attempt.item || attempt.recovered
-      || attempt.ackDisposition === "started"
-      || ["pending", "queued"].includes(attempt.ackDisposition) && freshPrompt;
-    if (status === "completed" && !acceptedNoFinalEvidence) return;
     if (!this.sendQueue.settle({ recipientId, runId: attempt.runId, status })) return;
     if (this.primaryQueueAttempt?.runId === attempt.runId) this.primaryQueueAttempt = null;
     this.primaryStopRequested = false;
@@ -2678,6 +2761,7 @@ export default class HerdrChat extends View {
         ignoreAborted: steer, previousAttempt: this.primaryQueueAttempt,
         baseItemIds: new Set(this.store.items.map((it) => it.id)),
         baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
+        boundaryItemId: [...this.store.items].reverse().find((it) => !it.parent)?.id ?? null,
       };
       this.primaryObservedPhase = this.store.state.phase;
       this.primaryQueueAttempt = attempt;
@@ -2689,20 +2773,22 @@ export default class HerdrChat extends View {
         attempt.sentText = sentText;
         try {
           const data = await this.req("send", { text: sentText, ...(item.images?.length ? { images: item.images.map((image) => image.path) } : {}), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
-          const disposition = data?.disposition ?? "started";
-          if (!this.sendQueue.accept(recipientId, runId, { disposition })) return;
-          attempt.ackDisposition = disposition;
-          attempt.accepted ||= disposition !== "pending";
+          const acknowledgement = turnEvents.acknowledgement(data?.disposition, steer ? "auto" : "followUp", { accepted: attempt.accepted });
+          if (!this.sendQueue.accept(recipientId, runId, {
+            disposition: acknowledgement.disposition,
+            ...(acknowledgement.disposition === "queued" ? {
+              boundaryItemId: attempt.boundaryItemId,
+              baseStreamingIds: [...attempt.baseStreamingIds],
+              prompt: { text: item.text, rawText: item.rawText ?? item.text, images: item.images?.length ?? 0 },
+            } : {}),
+          })) return;
+          attempt.ackDisposition = acknowledgement.disposition;
+          attempt.accepted ||= acknowledgement.disposition === "started";
           const currentActive = this.sendQueue.active(this.primaryQueueRecipientId);
           const stillCurrent = route === "primary"
             ? currentActive?.runId === runId
             : attachedPeek;
-          if (disposition === "handled") {
-            if (this.sendQueue.settle({ recipientId, runId, status: "completed" })) {
-              if (this.primaryQueueAttempt?.runId === runId) this.primaryQueueAttempt = null;
-              if (stillCurrent) this.drainRecipient(route === "primary" ? this.primaryQueueRecipientId : recipientId, cx);
-            }
-          } else if (stillCurrent) this.observePrimaryQueue(cx);
+          if (stillCurrent) this.observePrimaryQueue(cx);
           this.debug.mark();
           cx.notify();
         } catch (error) {
@@ -2712,8 +2798,10 @@ export default class HerdrChat extends View {
             ? currentActive?.runId === runId
             : !attachedPeek || this.peekRecipientId === recipientId && this.sendQueue.active(recipientId)?.runId === runId;
           const promptReturned = stillCurrent && attempt.promptItemId && !this.store.items.some((item) => item.id === attempt.promptItemId);
-          const finalEvidence = stillCurrent && this.store.items.some((item) => !item.parent && item.kind === "assistant" && !item.streaming
-            && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
+          const finalEvidence = stillCurrent && turnEvents.evidence(this.store.items, {
+            baseIds: attempt.baseItemIds,
+            baseStreamingIds: attempt.baseStreamingIds ?? [],
+          }).final;
           if (!this.sendQueue.fail(recipientId, runId, {
             status: notTaken ? "notTaken" : "failed",
             uncertain: !notTaken,
@@ -2740,27 +2828,23 @@ export default class HerdrChat extends View {
         let result;
         if (route === "delegated") {
           if (!this.delegation) {
-            if (!attachedPeek) throw new Error("That Delegated Session is no longer attached");
-            result = await this.req("send", { text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
+            throw new Error("That Delegated Session is no longer attached");
           } else {
-          result = await this.delegation.dispatch({
-            target: item.target, text: item.text, images: item.images.map((image) => image.path),
-            mode: steer ? "auto" : "followUp", runId, anchorItemId: this.latestPrimaryItemId(),
-          });
+            result = await this.delegation.dispatch({
+              target: item.target, text: item.text, images: item.images.map((image) => image.path),
+              mode: steer ? "auto" : "followUp", runId, anchorItemId: this.latestPrimaryItemId(),
+            });
           }
         } else {
-          if (!this.group) {
-            if (!attachedPeek) throw new Error("That Group Member is no longer attached");
-            result = await this.req("send", { text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
-          } else {
+          if (!this.group) throw new Error("That Group Member is no longer attached");
           result = await this.group.dispatch({
             target: item.target, memberId: item.target?.memberId ?? item.target?.sessionId ?? null,
             text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp", runId,
           });
-          }
         }
-        const disposition = result?.status === "starting" || result?.disposition === "queued" ? "queued" : result?.disposition === "pending" ? "pending" : "started";
-        this.sendQueue.accept(recipientId, runId, { disposition });
+        const disposition = result?.status === "starting" || result?.disposition === "queued" ? "queued" : result?.disposition;
+        const acknowledgement = turnEvents.acknowledgement(disposition);
+        this.sendQueue.accept(recipientId, runId, { disposition: acknowledgement.disposition });
       } catch (error) {
         this.sendQueue.fail(recipientId, runId, { status: "notTaken", reason: message(error) });
         this.flash(`Queue paused · ${message(error)}`, cx);

@@ -10,6 +10,7 @@ import {
 } from "../mods/chat/send-queue.js";
 import { composeOutgoingMessage } from "../mods/chat/delegation.js";
 import { planMemberSend } from "../mods/chat/group-controller.js";
+import * as turnEvents from "../mods/chat/turn-events.js";
 
 const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
 
@@ -41,10 +42,10 @@ function mainMethods(openOverlay) {
   const names = ["composerQueueState", "queueRuntime", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "send", "sendDelegation", "sendMember", "peekDelegation", "peekMember"];
   const methods = names.map((name) => methodBody(`  ${name}(`)).join(",\n");
   return new Function(
-    "delegatedRecipientId", "groupRecipientId", "primaryRecipientId", "planSendAdmission", "planMemberSend", "composeOutgoingMessage", "openOverlay", "MOD", "NotTaken", "message",
+    "delegatedRecipientId", "groupRecipientId", "primaryRecipientId", "planSendAdmission", "planMemberSend", "composeOutgoingMessage", "openOverlay", "MOD", "NotTaken", "message", "turnEvents",
     `return { ${methods} };`,
   )(delegatedRecipientId, groupRecipientId, primaryRecipientId, planSendAdmission, planMemberSend, composeOutgoingMessage, openOverlay, "chat",
-  class NotTaken extends Error {}, (error) => String(error?.message ?? error));
+  class NotTaken extends Error {}, (error) => String(error?.message ?? error), turnEvents);
 }
 
 function queueFixture() {

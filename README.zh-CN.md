@@ -62,7 +62,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 ![OmniSearch 搜索弹窗](docs/images/omnisearch.png)
 
 - **点路径直达编辑器：** 在 Chat 或终端里点击文件路径，直接在旁边标签页的内置编辑器跳到对应行号；顶栏带分支与 worktree 切换器。
-- **在文件侧栏预览：** 点击文件树中的文件或 Chat 普通链接即可预览。Markdown 默认渲染。带行号的文件链接会直接打开可编辑源文件并跳到对应行。若 `PATH` 中能找到 `herdr-web-browser` 命令，HTML 会以完整页面打开；否则只有点击外部浏览器按钮时，才会调用系统默认浏览器。
+- **文件预览与链接：** 原生 Chat 回复中的普通 HTTP(S) 地址可点击。点击文件树中的文件或 Chat 普通链接即可预览。Markdown 默认以渲染视图打开。点击 **View Source**，即可在同一标签中编辑源码，并沿用内置编辑器的草稿、保存和冲突处理。支持的 Mermaid 图表在本地渲染。不支持的语法或渲染失败时保留源码。`herdr-web-browser` 可用时 HTML 会以完整页面打开。不可用时显示源码，并提供手动打开系统默认浏览器的按钮。带行号的文件链接会打开可编辑源文件并跳到对应行。
 
 ![工作台文件侧栏与文档预览](docs/images/workbench-files.png)
 
@@ -158,7 +158,7 @@ Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd>
 
 ## 致谢与协议
 
-Loom 原创与适配代码基于 MIT 协议开源，见 [`LICENSE`](LICENSE)；上游随包组件保留原始 MIT 声明，见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+Loom 原创与适配代码基于 MIT 协议开源，见 [`LICENSE`](LICENSE)。随包上游组件的许可证与声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 - [herdr-ide](https://github.com/shanto462/herdr-ide)（MIT）— 编辑器、Diff/历史页、选择器、符号大纲与文件图标
 - [herdr-chat](https://github.com/ChmaraX/herdr-chat)（MIT）— `chat`、`new-chat`、`chat-menu` 与 `runtime/herdr-chat` 基础架构

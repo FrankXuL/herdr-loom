@@ -19,6 +19,7 @@ Herdr Loom installs under the `herdr-loom` layout ID (`layouts/herdr-loom.json` 
 - **Delegate without leaving a Primary Chat:** Start a message with `@agent` (for example `@codex write tests for this parser`) to launch a background **Delegation Run** inside a Chat-scoped **Delegated Session** while the **Primary Agent** keeps ownership. Pass outputs explicitly via **Quote Chips**, approve tool calls inline, inspect live runs in Peek, promote any **Delegated Session** into its own **Primary Chat** tab, or toggle bounded opt-in autonomous delegation.
 - **Collaborate in a peer Group Chat:** Open a **Group Chat** with no **Primary Agent**, add peer **Group Members** (`provider #N`), and address **Member Turns** via `@member` over the shared conversation body, with Peek and promotion to independent **Primary Chat** tabs.
 - **Project-scoped search and history:** Press `⌘P` (files & recent files), `⌘⇧F` (content grep), or `⌃⇧F` (live search) in one popup that switches modes without closing; press `⌘⇧H` to browse, preview, and resume sessions across supported providers.
+- **File previews and links:** Plain HTTP(S) URLs in native Chat replies are clickable. Markdown opens in its rendered view by default. Click **View Source** to edit in the same tab, using the editor's draft, save, and conflict handling. Supported Mermaid diagrams render locally. Unsupported syntax or render failures leave the source visible. HTML falls back to visible source plus an explicit system-browser button when Herdr Browser is unavailable.
 - **Context and quota visibility:** Read live context fill beside every active Chat or TUI session, and open provider quota cards upward from the bottom-left `usage-meter`.
 
 ## Built from
@@ -39,7 +40,7 @@ Reinstalling is idempotent and preserves user-customized keybindings.
 - Registers under the `herdr-loom` layout ID (`layouts/herdr-loom.json` / `layout:herdr-loom`). Upgrades leave any existing `quartz` layout and its shortcuts available; run the command above once to switch an older active layout.
 - Shared `ide-*` mods (from `herdr-ide`, MIT) are added only when missing so existing local copies are never replaced.
 - Herdr popups size to their content, so OmniSearch uses a fixed list height; Herdr's own dialogs, menus, and terminal selection keep native styling.
-- Bundled upstream mods retain their MIT notices in `THIRD_PARTY_NOTICES.md`.
+- Licenses and notices for bundled upstream components are listed in `THIRD_PARTY_NOTICES.md`.
 
 ## Done when
 

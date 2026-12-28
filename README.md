@@ -62,7 +62,7 @@ When an Antigravity Chat runs an **Orchestrator** model, Loom adds a footer Plan
 ![OmniSearch popup over the workbench](docs/images/omnisearch.png)
 
 - **Click paths straight into the editor:** File paths inside Chat and terminals open at the right line in the built-in editor tab beside your conversation, with Git diffs plus branch and worktree pickers in the top bar.
-- **Preview files in the Files panel:** Click files in the tree or ordinary Chat links to preview them. Markdown renders by default. File links with line numbers open editable source at that line. HTML opens as a full page when the `herdr-web-browser` command is available on `PATH`; otherwise, a button opens the system default browser only after you click it.
+- **Preview files and follow links:** Plain HTTP(S) URLs in native Chat replies are clickable. Click files in the tree or ordinary Chat links to preview them. Markdown opens in its rendered view by default. Click **View Source** to edit it in the same tab, using the editor's draft, save, and conflict handling. Supported Mermaid diagrams render locally. Unsupported syntax or render failures leave the source visible. HTML opens as a full page when `herdr-web-browser` is available on `PATH`. Otherwise, the source stays visible with a button to open the system default browser when clicked. File links with line numbers open editable source at that line.
 
 ![Workbench Files panel and rendered README preview](docs/images/workbench-files.png)
 
@@ -158,7 +158,7 @@ Shared editor mods (installed only when missing): `ide-editor`, `ide-changes`, `
 
 ## Credits and license
 
-Loom-authored code is MIT; see [`LICENSE`](LICENSE). Bundled upstream components retain their MIT notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Loom-authored code is MIT; see [`LICENSE`](LICENSE). Licenses and notices for bundled upstream components are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 - [herdr-ide](https://github.com/shanto462/herdr-ide) (MIT) — editor, diff/history pages, pickers, outline, and file icons
 - [herdr-chat](https://github.com/ChmaraX/herdr-chat) (MIT) — `chat`, `new-chat`, `chat-menu`, and `runtime/herdr-chat` base

@@ -21,6 +21,7 @@ Reference notes for agents modifying `mods/chat/`, host launch wiring, or runtim
 - **Environment inheritance**: All five built-in providers (`PiAdapter`, `ClaudeAdapter`, `CodexAdapter`, `AgyAdapter`, and `AcpAdapter`) inherit `process.env` from `herdr-chat-host`.
 - **Primary vs delegated host boundary**: `Connection.ensureHost()` launches top-level primary hosts; `delegationAdapter.startHost()` launches Delegated Session hosts. Inject primary-only environment variables exclusively through `Connection`'s `hostEnv` option.
 - **Leading slash & skill parsing**: In `runtime/herdr-chat/host/main.js`, `parseBuiltin` and `skillLead` inspect index `0` of outgoing `text`. Keep client-injected blocks (Quote Chips, one-shot directive envelopes) after the user's body text.
+- The approved Chat interaction design for timeline retention, one shared FIFO per recipient across composer and Peek entry points, `wb-file-preview` Markdown/media behavior, input cache rate, and context detail is in [Unified Chat interaction design](../chat-unified-ux-design.md). Its acceptance criteria complement [ADR-0005](../adr/0005-peer-group-chat-and-unified-multi-agent-timeline.md).
 
 ## Navigating Large Files
 

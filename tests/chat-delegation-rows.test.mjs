@@ -13,7 +13,7 @@ const tool = (id, ts, extra = {}) => ({ id, kind: "tool", ts, title: id, status:
 
 // ---- row shapes: every Delegation Run is its own paired turn -----------------
 
-test("Delegation Runs sort by time, split work groups, and pair prompt with reply", () => {
+test("Delegation Runs stay paired while one process group covers the whole primary turn", () => {
   const owner = tool("owner", 19, { detail: { type: "agent" } });
   const child = tool("child", 21, { parent: "owner" });
   const rows = buildRows([
@@ -33,15 +33,11 @@ test("Delegation Runs sort by time, split work groups, and pair prompt with repl
     ["group", "g-t1"],
     ["delegation-prompt", "d1"],
     ["delegation-reply", "reply-d1"],
-    ["group", "g-t2"],
     ["delegation-prompt", "d2"],
     ["delegation-reply", "reply-d2"],
-    ["group", "g-t4"],
-    ["activity", "activity"],
   ]);
-  assert.deepEqual(rows.find((row) => row.id === "g-t1").items.map((item) => item.id), ["t1", "owner"]);
-  assert.deepEqual(rows.find((row) => row.id === "g-t2").items.map((item) => item.id), ["t2", "t3"],
-    "the primary item at the same millisecond stays before a Delegation Run and can finish its work group");
+  assert.deepEqual(rows.find((row) => row.id === "g-t1").items.map((item) => item.id), ["t1", "owner", "t2", "t3", "t4", "answer"],
+    "successful agent and tool events stay in one chronological process group across Delegation Runs");
   assert.equal(rows.children.get("owner")[0], child, "nested run output remains attached to its agent card");
 });
 
@@ -124,7 +120,7 @@ test("parallel Delegation Runs settle in place instead of moving to the bottom",
   ]);
   assert.deepEqual(after.map((row) => row.id), before.map((row) => row.id),
     "a run that settles in place never jumps to the bottom of the timeline");
-  assert.deepEqual(before.map((row) => row.id), ["u1", "r1", "reply-r1", "r2", "reply-r2", "a1", "activity"]);
+  assert.deepEqual(before.map((row) => row.id), ["u1", "r1", "reply-r1", "r2", "reply-r2", "g-a1"]);
 });
 
 test("runs anchored to one item keep dispatch order, whatever their clocks said", () => {
@@ -198,7 +194,8 @@ test("running execution shows only its newest assistant progress, while failure 
   ], state("working"));
   const active = running.find((row) => row.executionGroup);
   assert.deepEqual(active.items.map((item) => item.id), ["old", "tool", "latest"]);
-  assert.deepEqual(groupCards(active, false, running.children).map((item) => item.id), ["tool", "latest"]);
+  assert.deepEqual(groupCards(active, false, running.children).map((item) => item.id), [],
+    "the folded active row shows its progress summary without full tool or assistant cards");
 
   const failed = buildRows([
     { id: "u", kind: "user", ts: 1, text: "do work" },
@@ -253,7 +250,8 @@ test("pre-tool thinking and assistant progress retain their source order, and pl
     { id: "thinking-2", kind: "thinking", ts: 4, text: "Reviewing" },
     { id: "assistant-2", kind: "assistant", ts: 5, text: "Second answer part." },
   ], state());
-  assert.deepEqual(plain.map((row) => row.id), ["u", "thinking-1", "assistant-1", "thinking-2", "assistant-2"]);
+  assert.deepEqual(plain.map((row) => row.id), ["u", "g-thinking-1", "assistant-2"]);
+  assert.deepEqual(plain.find((row) => row.executionGroup).items.map((item) => item.id), ["thinking-1", "assistant-1", "thinking-2"]);
 });
 
 test("an invisible empty assistant update cannot replace the last usable progress segment", () => {
@@ -278,7 +276,7 @@ test("empty aborted and error markers keep the last readable text visible with t
   ], state());
   const abortedWork = aborted.find((row) => row.executionGroup);
   assert.equal(abortedWork.executionState, "Stopped");
-  assert.deepEqual(groupCards(abortedWork, false, aborted.children).map((item) => item.id), ["progress", "abort-marker"]);
+  assert.deepEqual(groupCards(abortedWork, false, aborted.children).map((item) => item.id), ["progress"]);
 
   const failed = buildRows([
     { id: "u", kind: "user", ts: 1, text: "inspect" },
@@ -730,7 +728,7 @@ test("a turn's work group, prose and footer hang under its first row instead of 
     { id: "a2", kind: "assistant", ts: 6, text: "second" },
   ], state());
   assert.deepEqual(next.map((row) => [row.id, row.turnHead ?? null]), [
-    ["u1", null], ["t1", true], ["a1", false], ["u2", null], ["t3", true], ["a2", false],
+    ["u1", null], ["g-t1", true], ["a1", false], ["u2", null], ["g-t3", true], ["a2", false],
   ], "each new person's turn opens a fresh head");
 });
 
@@ -744,7 +742,7 @@ test("a Delegation Run pair ends the Primary Agent's run of rows: what follows i
     { id: "r1", ts: 4, sessionId: "s-1", provider: "codex", label: "codex #1", text: "check", status: "running" },
   ]);
   assert.deepEqual(rows.map((row) => [row.id, row.turnHead ?? null]), [
-    ["u1", null], ["t1", true], ["a1", false],
+    ["u1", null], ["g-t1", true], ["a1", false],
     ["r1", null], ["reply-r1", null],
     ["a2", true],
   ], "a Primary Agent reply after a Delegation Run names itself again");
@@ -851,10 +849,11 @@ test("a turn that opens with a tool still names the Primary Agent when Delegatio
 test("an agent card and a custom item keep the turn head of the row that opens the turn", () => {
   const agent = { id: "ag1", kind: "tool", ts: 2, title: "review the diff", status: "running", detail: { type: "agent", agentType: "codex" } };
   const rows = buildRows([{ id: "u1", kind: "user", ts: 1, text: "go" }, agent], state("working"));
-  const phase = rows.find((row) => row.agentPhase);
-  assert.equal(phase.turnHead, true, "an agent phase row opens its turn");
+  const phase = rows.find((row) => row.executionGroup);
+  assert.equal(phase.turnHead, true, "an agent tool opens the single execution group for its turn");
+  assert.ok(phase.items.some((item) => item.id === "ag1"), "the agent tool remains available in expanded history");
   assert.ok(allNodes(render(phase, context({ provider: "codex", providerLabel: "Codex" })))
-    .find((node) => node._id === `turn-head-${phase.id}`), "the agent card keeps its identity head");
+    .find((node) => node._id === `turn-head-${phase.id}`), "the execution group keeps its identity head");
 
   const customEl = render({ id: "c1", kind: "item", item: { id: "c1", kind: "custom", ts: 3, text: "hi", customType: "note" }, turnHead: true }, context());
   assert.ok(allNodes(customEl).find((node) => node._id === "turn-head-c1"), "a custom item gets the same head");

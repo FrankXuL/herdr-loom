@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { buildRows, defaultOpen } from "../mods/chat/rows.js";
+import { space } from "../mods/chat/space.js";
+import { allNodes, allText, loadCards } from "./helpers/chat-cards-fixture.mjs";
+
+const cards = loadCards({ duration: (ms) => `${ms / 1000}s` }, ["row"]);
+const theme = {
+  border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee",
+  working: "#0a0", ansi1: "#f00", ansi2: "#0a0", blocked: "#aa0", accent: "#00f", background: "#fafafa",
+  raised: "#f4f4f4", solid: "#111", solid_foreground: "#fff", input: "#ccc",
+};
+
+const context = (overrides = {}) => ({
+  t: theme, mono: "mono", expanded: new Set(), full: new Map(), children: new Map(), colW: 620, now: 5_000,
+  hover: null, groupOpen: () => false, groupAnim: () => null, groupMeasured() {}, toggle() {},
+  groupWell: () => null, groupWellMeasured() {}, groupWheel() {}, modelName: String, ...overrides,
+});
+
+const tool = (id, status = "done") => ({
+  id, kind: "tool", ts: 1000, name: id, title: `tool ${id}`, status, detail: { type: "bash", command: `command ${id}` },
+});
+
+function executionRow({ id = "g-progress", items, state = "In progress", progressItems = [], progressItem = null } = {}) {
+  return { id, kind: "group", items, executionGroup: true, executionState: state, progressItems, progressItem };
+}
+
+test("43 live process events fold to one current plain-text preview and expand in event order", () => {
+  const events = Array.from({ length: 43 }, (_, i) => tool(`step-${i + 1}`, "running"));
+  const latest = { id: "progress-43", kind: "assistant", text: "Progress 43: still indexing", streaming: true };
+  const row = executionRow({ items: [...events, latest], progressItems: [latest], progressItem: latest });
+
+  const folded = cards.row(row, context());
+  const foldedText = allText(folded);
+  assert.match(foldedText, /In progress/);
+  assert.match(foldedText, /Progress 43: still indexing/);
+  assert.match(foldedText, /4s/, "the folded execution reports elapsed time from its timestamps");
+  assert.doesNotMatch(foldedText, /command step-1|Progress 1:/);
+  assert.equal(allNodes(folded).filter((node) => /^tool-step-/.test(node.idValue ?? "")).length, 0,
+    "folded execution does not mount process cards");
+  const preview = allNodes(folded).find((node) => node.idValue === "grp-progress-g-progress");
+  assert.equal(preview._props.max_h?.[0], 36, "preview is capped at two 18 px lines");
+  assert.ok("overflow_hidden" in preview._props);
+
+  let toggled = null;
+  const clickable = cards.row(row, context({ toggle: (id) => { toggled = id; } }));
+  const head = allNodes(clickable).find((node) => node.idValue === "grp-g-progress");
+  head.click({}, { stop_propagation() {} });
+  assert.equal(toggled, "g-progress", "the real folded group header invokes its expand action");
+  const pageTexts = Array.from({ length: 4 }, (_, page) => allText(cards.row(row, context({
+    groupOpen: () => true, groupPage: () => page,
+  }))));
+  assert.match(pageTexts[0], /command step-1/);
+  assert.match(pageTexts[3], /Progress 43: still indexing/);
+  assert.ok(pageTexts.every((text) => /of 44/.test(text)), "pagination exposes all 43 process events and latest progress");
+  assert.ok(pageTexts.join(" ").indexOf("command step-1") < pageTexts.join(" ").indexOf("command step-43"),
+    "pages retain the underlying chronological event order");
+});
+
+test("progress-only runs have a clear folded title, and a failure keeps the last readable output and status", () => {
+  const progress = { id: "live-text", kind: "assistant", text: "Working through the request", streaming: true };
+  const pureProgress = executionRow({ id: "g-pure", items: [progress], progressItems: [progress], progressItem: progress });
+  const foldedProgress = allText(cards.row(pureProgress, context()));
+  assert.match(foldedProgress, /Execution details · 1 update/);
+  assert.match(foldedProgress, /In progress/);
+  assert.match(foldedProgress, /Working through the request/);
+
+  const failedTool = { ...tool("failed-step", "error"), title: "permission denied", error: "permission denied", detail: { type: "generic" } };
+  const previous = { id: "previous", kind: "assistant", text: "Last usable output", streaming: true };
+  const failure = executionRow({
+    id: "g-failed", items: [failedTool, previous], state: "Failed", progressItems: [previous, failedTool], progressItem: previous,
+  });
+  const failedFolded = allText(cards.row(failure, context()));
+  assert.match(failedFolded, /Failed/);
+  assert.match(failedFolded, /Last usable output/);
+  assert.match(failedFolded, /permission denied/, "terminal error detail stays reachable even when the last assistant text is retained");
+  const failedExpanded = allText(cards.row(failure, context({ groupOpen: () => true })));
+  assert.match(failedExpanded, /permission denied/, "opening the process detail keeps the failure reachable");
+});
+
+test("the folded preview treats Markdown syntax as inert text", () => {
+  const progress = { id: "raw-progress", kind: "assistant", text: "[open](https://example.test)\n# raw heading", streaming: true };
+  const rendered = cards.row(executionRow({
+    id: "g-raw", items: [progress], state: "In progress", progressItem: progress,
+  }), context());
+  const preview = allNodes(rendered).find((node) => node.idValue === "grp-progress-g-raw");
+  assert.equal(preview.childNodes[0], "[open](https://example.test) # raw heading");
+  assert.ok(preview.childNodes.every((child) => typeof child === "string"),
+    "the live preview has only inert text children and no link/action element");
+});
+
+test("completed execution hides process output while the final answer stays separately renderable", () => {
+  const process = tool("completed-step", "done");
+  const complete = executionRow({ id: "g-complete", items: [process], state: "Completed" });
+  const final = { id: "final-answer", kind: "item", item: { id: "final-answer", kind: "assistant", text: "The final answer stays whole." } };
+  const foldedGroup = allText(cards.row(complete, context()));
+  assert.match(foldedGroup, /Completed/);
+  assert.doesNotMatch(foldedGroup, /command completed-step/);
+  assert.match(allText(cards.row(final, context())), /The final answer stays whole\./);
+});
+
+test("real 43-update projection renders one folded row, keeps the final answer, and pages every event in order", () => {
+  const updates = Array.from({ length: 43 }, (_, i) => ({
+    id: `progress-${i + 1}`, kind: "assistant", phase: "commentary", text: `Progress marker ${i + 1}`,
+  }));
+  const process = (id, type = "bash") => ({
+    id, kind: "tool", name: id, title: id, status: "completed", detail: { type, command: `command ${id}` },
+  });
+  const items = [
+    { id: "user", kind: "user", text: "run" },
+    updates[0], process("tool-before"), updates[1],
+    { id: "notice", kind: "notice", source: "runtime", level: "warning", text: "Background notice" },
+    ...updates.slice(2, 18), process("agent", "agent"),
+    { ...process("agent-child"), parent: "agent" },
+    { id: "question", kind: "custom", customType: "async-question", text: "Choose an option" },
+    ...updates.slice(18), process("tool-after"),
+  ];
+  const final = { id: "final-answer", kind: "assistant", phase: "final_answer", text: "Final answer, kept complete.", stopReason: "stop" };
+  const renderRows = (rows, overrides = {}) => space(rows).map((r) => cards.row(r, context({
+    children: rows.children, groupOpen: () => false, groupPage: () => 0,
+    ...overrides,
+  })));
+
+  const runningRows = buildRows(items, { phase: "working", dialog: null });
+  const [runningGroup] = runningRows.filter((r) => r.executionGroup);
+  assert.ok(runningGroup, "the live stream creates one execution row from the actual projection");
+  assert.equal(runningGroup.progressItem.id, "progress-43");
+  const runningText = allText(renderRows(runningRows));
+  assert.match(runningText, /Progress marker 43/);
+  assert.doesNotMatch(runningText, /Progress marker 1\b/);
+  assert.doesNotMatch(runningText, /command tool-before|command tool-after/);
+  assert.match(runningText, /Background notice/);
+  assert.match(runningText, /Choose an option/);
+
+  const settledRows = buildRows([...items, final], { phase: "idle", dialog: null });
+  const [settledGroup] = settledRows.filter((r) => r.executionGroup);
+  assert.equal(settledGroup.executionState, "Completed");
+  const settledText = allText(renderRows(settledRows));
+  assert.match(settledText, /Execution details · 2 tools · 1 agent · 43 updates/);
+  assert.doesNotMatch(settledText, /command tool-before|command tool-after|Progress marker/);
+  assert.equal(settledText.split("Final answer, kept complete.").length - 1, 1,
+    "the full terminal reply remains visible exactly once after the folded process row");
+
+  const pageTexts = Array.from({ length: Math.ceil(settledGroup.items.length / 12) }, (_, page) => allText(renderRows(settledRows, {
+    groupOpen: (id) => id === settledGroup.id,
+    groupPage: (id) => id === settledGroup.id ? page : 0,
+  })));
+  const expanded = pageTexts.join(" ");
+  assert.match(pageTexts[0], /Progress marker 1/);
+  assert.ok(pageTexts.some((text) => /Progress marker 43/.test(text)));
+  assert.ok(pageTexts.some((text) => /command agent-child/.test(text)), "expanded agent tools remain nested under the agent card");
+  assert.ok(expanded.indexOf("Progress marker 1") < expanded.indexOf("Progress marker 43"),
+    "expanded pages recover the complete event sequence in timestamp order");
+  assert.equal(expanded.split("Final answer, kept complete.").length - 1, pageTexts.length,
+    "the independent final answer is rendered once per page, while it remains a single timeline row");
+});
+
+test("unmarked 43-update toolUse streams fold in flight and split the successful stop-reason tail", () => {
+  const progress = Array.from({ length: 43 }, (_, i) => ({
+    id: `raw-progress-${i + 1}`, kind: "assistant", text: `Raw progress ${i + 1}`, stopReason: "toolUse",
+  }));
+  const ordinaryTool = (id) => ({ id, kind: "tool", title: id, status: "done", detail: { type: "generic" } });
+  const agent = {
+    id: "running-agent", kind: "tool", title: "Inspect files", status: "running", detail: { type: "agent", description: "Inspect files" },
+  };
+  const items = [
+    { id: "raw-user", kind: "user", text: "Inspect and answer" }, ordinaryTool("read-before"),
+    ...progress.slice(0, 15), agent, ...progress.slice(15, 30), ordinaryTool("read-after"), ...progress.slice(30),
+  ];
+  const inFlight = buildRows(items, { phase: "working", dialog: null });
+  const [liveGroup] = inFlight.filter((r) => r.executionGroup);
+  assert.ok(liveGroup);
+  assert.equal(liveGroup.executionState, "In progress");
+  assert.equal(liveGroup.progressItem.id, "raw-progress-43");
+  const liveText = allText(space(inFlight).map((r) => cards.row(r, context({ children: inFlight.children }))));
+  const visibleMarkers = [...liveText.matchAll(/Raw progress (\d+)/g)].map((match) => Number(match[1]));
+  assert.deepEqual(visibleMarkers, [43], "unmarked live output contributes only its latest visible progress");
+
+  const final = { id: "raw-final", kind: "assistant", text: "Unmarked final answer remains complete.", stopReason: "stop" };
+  const completed = buildRows([...items, final], { phase: "idle", dialog: null });
+  const [completedGroup] = completed.filter((r) => r.executionGroup);
+  assert.equal(completedGroup.executionState, "Completed", "a tool-backed stop reason identifies the successful final tail");
+  assert.equal(completedGroup.progressItem, null, "successful completion does not retain the old progress as process output");
+  const completedText = allText(space(completed).map((r) => cards.row(r, context({ children: completed.children }))));
+  assert.doesNotMatch(completedText, /Raw progress \d+/);
+  assert.equal(completedText.split("Unmarked final answer remains complete.").length - 1, 1);
+
+  const pageTexts = Array.from({ length: Math.ceil(completedGroup.items.length / 12) }, (_, page) => {
+    const spaced = space(completed);
+    return allText(spaced.map((r) => cards.row(r, context({
+      children: completed.children,
+      groupOpen: (id) => id === completedGroup.id,
+      groupPage: (id) => id === completedGroup.id ? page : 0,
+    }))));
+  });
+  const restored = pageTexts.join(" ");
+  assert.match(pageTexts[0], /Raw progress 1/);
+  assert.ok(pageTexts.some((text) => /Raw progress 43/.test(text)));
+  assert.ok(restored.indexOf("Raw progress 1") < restored.indexOf("Raw progress 43"),
+    "manual expansion restores unmarked progress in source order");
+  assert.ok(pageTexts.some((text) => /Inspect files/.test(text)), "agent card is available in the expanded process history");
+  assert.equal(restored.split("Unmarked final answer remains complete.").length - 1, pageTexts.length);
+});
+
+test("an unmarked stopped turn keeps its last readable answer and stopped state", () => {
+  const rows = buildRows([
+    { id: "user-stop", kind: "user", text: "stop safely" },
+    { id: "tool-stop", kind: "tool", status: "completed", detail: { type: "bash", command: "inspect" } },
+    { id: "partial-stop", kind: "assistant", text: "Last usable text before stopping." },
+    { id: "aborted", kind: "assistant", text: "", stopReason: "aborted" },
+  ], { phase: "stopped", dialog: null });
+  const [group] = rows.filter((r) => r.executionGroup);
+  assert.ok(group, "tool use supplies a real process group when phase metadata is absent");
+  assert.equal(group.executionState, "Stopped");
+  const rendered = allText(space(rows).map((r) => cards.row(r, context({ children: rows.children }))));
+  assert.match(rendered, /Stopped/);
+  assert.match(rendered, /Last usable text before stopping\./);
+  assert.doesNotMatch(rendered, /inspect/);
+});
+
+test("a failed turn keeps its last readable answer and the error row", () => {
+  const rows = buildRows([
+    { id: "user-fail", kind: "user", text: "inspect" },
+    { id: "tool-fail", kind: "tool", title: "permission denied", status: "error", detail: { type: "generic" } },
+    { id: "partial-fail", kind: "assistant", phase: "commentary", text: "Last usable text before failure." },
+  ], { phase: "error", dialog: null });
+  const [group] = rows.filter((r) => r.executionGroup);
+  assert.equal(group.executionState, "Failed");
+  const rendered = allText(space(rows).map((r) => cards.row(r, context({ children: rows.children }))));
+  assert.match(rendered, /Failed/);
+  assert.match(rendered, /Last usable text before failure\./);
+  assert.match(rendered, /permission denied/);
+});
+
+test("an inline approval stays visible inside a folded running execution row", () => {
+  const approvalTool = {
+    id: "approval-tool", kind: "tool", title: "Approval target", status: "pending", detail: { type: "generic" },
+  };
+  const rows = buildRows([
+    { id: "user-approval", kind: "user", text: "do the work" },
+    { id: "progress-approval", kind: "assistant", phase: "commentary", text: "Waiting for approval" },
+    approvalTool,
+  ], { phase: "working", dialog: { id: "approval" } });
+  const [group] = rows.filter((r) => r.executionGroup);
+  assert.equal(group.hasApproval, true);
+  assert.equal(defaultOpen(group), false, "approval does not auto-expand the complete process history");
+  const rendered = allText(space(rows).map((r) => cards.row(r, context({ children: rows.children, groupOpen: () => undefined }))));
+  assert.match(rendered, /Waiting for approval/);
+  assert.match(rendered, /Approval target/, "the current approval tool remains reachable while history stays folded");
+});

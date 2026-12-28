@@ -941,6 +941,105 @@ test("a completed Delegation Run returns every assistant segment after the final
   host.close();
 });
 
+test("assistant progress is excluded from handoff and a marked final answer keeps its full tail", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending = host.send({ runId: "run-phase-boundary", text: "inspect and answer" });
+  await until(() => request(runtime.link, "send", 0), "the phase-boundary send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "user-phase-boundary", kind: "user", source: "composer", text: "inspect and answer" },
+      { id: "commentary-phase", kind: "assistant", phase: "commentary", text: "I will inspect the repository.", streaming: false },
+      { id: "tool-phase-boundary", kind: "tool", title: "Read files", status: "completed" },
+      { id: "tool-use-phase", kind: "assistant", stopReason: "toolUse", text: "Searching now.", streaming: false },
+    ] },
+  ]);
+  await sending;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "answer-phase-1", kind: "assistant", phase: "final_answer", text: "The complete answer.", blocks: [{ type: "markdown", text: "The complete answer." }], streaming: false },
+    { id: "answer-phase-2", kind: "assistant", text: "A second complete paragraph.", blocks: [{ type: "markdown", text: "A second complete paragraph." }], streaming: false },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-phase-boundary" && update.status === "completed"), "the marked final answer to settle");
+  const completed = updates.find(([id, update]) => id === "run-phase-boundary" && update.status === "completed")[1];
+  assert.equal(completed.result, "The complete answer.\n\nA second complete paragraph.");
+  assert.deepEqual(completed.blocks, [
+    { type: "markdown", text: "The complete answer." },
+    { type: "markdown", text: "A second complete paragraph." },
+  ], "every rich final segment keeps its blocks");
+  assert.equal(completed.result.includes("I will inspect"), false);
+  assert.equal(completed.result.includes("Searching now"), false);
+  host.close();
+});
+
+test("a progress-only turn settles with no handoff result and keeps the last assistant text as partial", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending = host.send({ runId: "run-progress-only", text: "inspect" });
+  await until(() => request(runtime.link, "send", 0), "the progress-only send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "idle" }, upsert: [
+      { id: "user-progress-only", kind: "user", source: "composer", text: "inspect" },
+      { id: "commentary-only", kind: "assistant", phase: "commentary", text: "I found a likely cause.", streaming: true },
+    ] },
+  ]);
+  await sending;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.some(([id, update]) => id === "run-progress-only" && update.status === "completed"), false,
+    "a live progress fragment cannot settle the turn while the host is idle");
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "tool-use-only", kind: "assistant", stopReason: "toolUse", text: "Checking one more file.", streaming: false },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-progress-only" && update.status === "completed"), "the progress-only turn to settle");
+  const completed = updates.find(([id, update]) => id === "run-progress-only" && update.status === "completed")[1];
+  assert.equal(completed.result, null, "progress must not become the result handed back to the Primary Chat");
+  assert.equal(completed.noFinalReply, true);
+  assert.equal(completed.partial, "Checking one more file.", "partial keeps the latest assistant text");
+  host.close();
+});
+
+test("settled commentary before a tool boundary cannot finish a turn as its answer", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending = host.send({ runId: "run-commentary-tool", text: "inspect" });
+  await until(() => request(runtime.link, "send", 0), "the commentary/tool-boundary send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "user-commentary-tool", kind: "user", source: "composer", text: "inspect" },
+      { id: "commentary-before-tool", kind: "assistant", phase: "commentary", text: "I found a likely cause.", streaming: false },
+    ] },
+  ]);
+  await sending;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.some(([id, update]) => id === "run-commentary-tool" && update.status === "completed"), false,
+    "settled commentary during a working phase is not a final result");
+
+  runtime.link.patch(2, { phase: "working" }, [
+    { id: "tool-after-commentary", kind: "tool", title: "Read", status: "running" },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.some(([id, update]) => id === "run-commentary-tool" && update.status === "completed"), false,
+    "the tool boundary clears the earlier commentary as candidate answer content");
+
+  runtime.link.patch(3, { phase: "idle" }, [
+    { id: "tool-after-commentary", kind: "tool", title: "Read", status: "completed" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-commentary-tool" && update.status === "completed"), "the no-answer turn to settle after its tool");
+  const completed = updates.find(([id, update]) => id === "run-commentary-tool" && update.status === "completed")[1];
+  assert.equal(completed.result, null, "commentary before the last tool is not quoted as the result");
+  assert.equal(completed.noFinalReply, true);
+  assert.equal(completed.partial, "I found a likely cause.", "the latest text remains available as partial progress");
+  host.close();
+});
+
 test("a Peek completion keeps the whole answer after the last tool and omits earlier progress", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
@@ -1441,6 +1540,7 @@ test("the live streaming answer travels as a throttled streamText update, separa
   host.record({ t: "patch", seq: 1, state: { phase: "working" }, upsert: [
     { id: "user-stream", kind: "user", text: "Stream the answer", source: "composer", ts: 1 },
     { id: "a-stream", kind: "assistant", text: "Hel", streaming: true, ts: 2 },
+    { id: "nested-stream", parent: "a-stream", kind: "assistant", text: "nested agent detail", streaming: true, ts: 3 },
   ] });
   assert.deepEqual(streams().map(([runId, update]) => [runId, update.streamText]), [["run-stream", "Hel"]],
     "the first streaming frame is published at once for the run it belongs to");

@@ -28,9 +28,12 @@ function storeHarness() {
 function chatHarness() {
   const chatClass = block(chatSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump")
     .replace("export default", "") + "\n}";
+  const findHelpers = block(chatSource, "function hasFindItem(", "\nfunction projectItemRows(");
+  const projectHelpers = block(chatSource, "function projectItemRows(", "\nfunction findRowTop(");
   const findRowTopSource = block(chatSource, "function findRowTop(", "\n// A Delegation Run's prompt");
-  return new Function("View", "typedText", "readableRunText", "parseQuotedMessage", "QUOTE_HEADER", `${findRowTopSource}\n${chatClass}\nreturn HerdrChat;`)(
+  return new Function("View", "typedText", "readableRunText", "parseQuotedMessage", "QUOTE_HEADER", "GROUP_PAGE_SIZE", `${findHelpers}\n${projectHelpers}\n${findRowTopSource}\n${chatClass}\nreturn Object.assign(HerdrChat, { projectFindRows });`)(
     class View {}, (item) => item?.text ?? "", (text) => String(text ?? ""), (text) => ({ quotes: [], instruction: text }), "--- Quote · ",
+    12,
   );
 }
 
@@ -379,6 +382,8 @@ test("opening a tool context source expands its folded g group and jumps to that
   assert.equal(workGroup.id, "g-tool-read");
   chat.chatRows = () => buildRows(items, state);
   chat.groups = new Map();
+  chat.groupPages = new Map();
+  chat.groupScrolls = new Map();
   chat.groupAnims = new Map();
   chat.timeline = { top: 500, sticky: true, viewH: 200, h: () => 80 };
   chat.debug = { mark() {} };
@@ -392,6 +397,42 @@ test("opening a tool context source expands its folded g group and jumps to that
   assert.equal(chat.groups.get("g-tool-read"), true, "the folded source group opens before navigation");
   assert.equal(chat.jumpFlash.rowId, "g-tool-read", "the source is anchored to its visible parent group");
   assert.equal(chat.timeline.top, 32, "navigation moves the timeline to the group's top after the prior user row");
+});
+
+test("context-source and find navigation select the page containing the target card", () => {
+  const Chat = chatHarness();
+  const items = [{ id: "user-1", kind: "user", text: "inspect" }];
+  for (let i = 0; i < 43; i++) items.push({ id: `tool-${i}`, kind: "tool", status: "done", title: `Tool ${i}` });
+  items.push({ id: "nested-tool", kind: "tool", parent: "tool-17", status: "done", title: "Nested source" });
+  items.push({ id: "assistant-live", kind: "assistant", text: "Still working", streaming: true });
+  const state = { phase: "working" };
+  const chat = Object.create(Chat.prototype);
+  chat.store = { items, state };
+  chat.rows = buildRows(items, state);
+  const group = chat.rows.find((row) => row.kind === "group");
+  assert.equal(group.items.length, 44);
+  chat.chatRows = () => buildRows(items, state);
+  chat.groups = new Map();
+  chat.groupPages = new Map();
+  chat.groupScrolls = new Map();
+  chat.groupAnims = new Map();
+  chat.jumpToTurn = () => "jumped";
+  chat.expanded = new Set();
+  chat.chatFind = {};
+
+  for (const [target, page] of [["tool-0", 0], ["tool-17", 1], ["tool-42", 3], ["nested-tool", 1]]) {
+    chat.openContextSource({ kind: "row", rowId: target }, {});
+    assert.equal(chat.groupPages.get(group.id) ?? 3, page, `context source ${target} lands on page ${page + 1}`);
+  }
+
+  for (const [target, page] of [["tool-0", 0], ["tool-17", 1], ["tool-42", 3], ["nested-tool", 1]]) {
+    const match = { itemId: target, rowId: group.id, expandKeys: [group.id, ...(target === "nested-tool" ? ["kids:tool-17", target] : [])] };
+    chat.activateChatFind(match, chat.rows);
+    assert.equal(chat.groupPages.get(group.id) ?? 3, page, `⌘F hit ${target} selects page ${page + 1}`);
+    assert.equal(chat.chatFind.pending, target);
+    assert.ok(Chat.projectFindRows(chat.rows, chat.rows.children, match).some((row) => row.id === target),
+      `⌘F hit ${target} has a real projected timeline row`);
+  }
 });
 test("context records retain exact cache counters and report scope without inventing missing counts", () => {
   assert.deepEqual(contextRecord({}, {}, 10, {

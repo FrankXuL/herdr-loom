@@ -53,8 +53,6 @@ export function visible(it) {
   return true;
 }
 
-const WORK = new Set(["tool", "thinking"]);
-
 // Items a subagent's run produced (`parent`, protocol v3), by parent id, in
 // order. They're drawn inside the parent's agent card, never as rows.
 export function childrenOf(items) {
@@ -67,8 +65,7 @@ export function childrenOf(items) {
 // stays folded except for its active approval; the header and latest progress
 // still surface its state. Ordinary work groups open when a step failed.
 export function defaultOpen(r) {
-  if (r.agentPhase) return true;
-  if (r.executionGroup) return Boolean(r.hasApproval);
+  if (r.executionGroup) return false;
   return r.items.some((x) => x.status === "error" || x.status === "declined");
 }
 
@@ -83,16 +80,32 @@ export function liveSteps(it, children) {
   return below.length ? below : atWork(it) ? [it] : [];
 }
 
-// The cards a work group shows: all of them while open; closed, the ones at work.
-// A closed group can cap those live rows at the newest `limit` without hiding
-// history: opening it pages through the complete group.
+// Execution history stays entirely folded except for its active approval or
+// terminal output. Ordinary work groups retain their live-card behavior.
 export function groupCards(r, open, children, limit = Infinity) {
   if (open) return r.items;
   if (r.executionGroup) {
-    const wanted = new Set(r.items.filter((x) => x.kind !== "assistant" && liveSteps(x, children).length).map((x) => x.id));
-    for (const item of r.progressItems ?? (r.progressItem ? [r.progressItem] : [])) wanted.add(item.id);
-    const shown = r.items.filter((x) => wanted.has(x.id));
-    return Number.isFinite(limit) ? shown.slice(-limit) : shown;
+    if (r.hasApproval) {
+      let approval = null;
+      for (let i = r.items.length - 1; i >= 0; i--) {
+        if (r.items[i].kind !== "assistant" && liveSteps(r.items[i], children).length) {
+          approval = r.items[i];
+          break;
+        }
+      }
+      return approval ? [approval] : [];
+    }
+    if (r.executionState === "In progress" || r.executionState === "Completed") return [];
+    let error = null;
+    for (let i = r.items.length - 1; i >= 0; i--) {
+      const item = r.items[i];
+      if (item.error || (item.kind === "tool" && (item.status === "error" || item.status === "declined"))) {
+        error = item;
+        break;
+      }
+    }
+    const wanted = new Set([error, r.progressItem].filter(Boolean));
+    return r.items.filter((item) => wanted.has(item));
   }
   if (!Number.isFinite(limit) || r.items.length <= limit) return r.items.filter((x) => liveSteps(x, children).length);
   const shown = [];
@@ -204,6 +217,104 @@ function orderedEvents(items, allRuns) {
   return merged;
 }
 
+const PROGRESS_PHASES = new Set(["commentary"]);
+const COMPLETE_REASONS = new Set(["stop", "end_turn", "settled"]);
+
+function isProgress(item) {
+  return item?.kind === "assistant" && (PROGRESS_PHASES.has(item.phase) || item.stopReason === "toolUse");
+}
+
+function isProcess(item) {
+  return item.kind === "tool" || item.kind === "thinking";
+}
+
+function executionProjection(items, state) {
+  const byItem = new Map();
+  const turns = [];
+  let current = [];
+  for (const item of items) {
+    if (item.parent) continue;
+    if (item.kind === "user") {
+      if (current.length) turns.push({ items: current, latest: false });
+      current = [];
+    } else current.push(item);
+  }
+  if (current.length) turns.push({ items: current, latest: true });
+
+  const working = state.phase === "working" || state.phase === "compacting";
+  for (const turn of turns) {
+    const source = turn.items.filter((item) => !(item.kind === "thinking" && !item.streaming && !item.text?.trim() && item.durationMs == null));
+    const active = turn.latest && working;
+    const processAt = source.reduce((last, item, i) => isProcess(item) ? i : last, -1);
+    const hasProcess = processAt >= 0;
+    const assistantItems = source.filter((item) => item.kind === "assistant" && visible(item));
+    const lastAssistant = assistantItems.at(-1) ?? null;
+    const stopped = turn.latest && state.phase === "stopped";
+    const failed = turn.latest && state.phase === "error";
+    const tailFailed = Boolean(lastAssistant
+      && (lastAssistant.error || ["error", "aborted", "length"].includes(lastAssistant.stopReason)));
+    const finalPhaseAt = source.findIndex((item) => item.kind === "assistant" && item.phase === "final_answer");
+    const markedFinal = finalPhaseAt >= 0;
+    const finalStart = processAt + 1;
+    const afterProcess = source.slice(finalStart).filter((item) => item.kind === "assistant" && visible(item));
+    const tailLast = afterProcess.at(-1) ?? null;
+    let progressAt = -1;
+    for (let i = 0; i < afterProcess.length; i++) if (isProgress(afterProcess[i])) progressAt = i;
+    const tailExplicitlyProgress = isProgress(tailLast);
+    const messageComplete = tailLast && COMPLETE_REASONS.has(tailLast.stopReason);
+    const terminal = !turn.latest || !working;
+    const hasProgress = afterProcess.some(isProgress);
+    const explicitTail = markedFinal ? source.slice(finalPhaseAt).filter((item) => item.kind === "assistant" && visible(item)) : [];
+    const explicitTailLast = explicitTail.at(-1) ?? null;
+    const explicitTailHasProgress = explicitTail.some(isProgress);
+    const explicitFinalReady = explicitTailLast && !explicitTailLast.streaming && !explicitTailLast.error
+      && !explicitTailHasProgress && !["error", "aborted", "length", "toolUse"].includes(explicitTailLast.stopReason);
+    const inferredFinalReady = tailLast && !tailLast.streaming && !tailLast.error
+      && !["error", "aborted", "length", "toolUse"].includes(tailLast.stopReason)
+      && !tailExplicitlyProgress && (messageComplete || (terminal && (hasProcess || hasProgress)));
+    const hasFinalAnswer = Boolean(!failed && !stopped && (markedFinal ? explicitFinalReady : inferredFinalReady));
+    const finalTail = markedFinal ? explicitTail : afterProcess.slice(progressAt + 1);
+    const finalItems = hasFinalAnswer
+      ? finalTail.filter((item) => item.kind === "assistant" && !isProgress(item) && !item.error)
+      : [];
+    const finalSet = new Set(finalItems);
+    const groupItems = source.filter((item) => {
+      if (finalSet.has(item) || !visible(item)) return false;
+      return isProcess(item) || item.kind === "assistant";
+    });
+    const explicitProgress = groupItems.some(isProgress);
+    const precedingFinalProgress = markedFinal && finalPhaseAt > 0;
+    const activeAssistantProgress = active && groupItems.some((item) => item.kind === "assistant");
+    const terminalInterruptedOutput = terminal && (stopped || failed || tailFailed);
+    if (!groupItems.length || (!hasProcess && !explicitProgress && !precedingFinalProgress
+      && !activeAssistantProgress && !(terminalInterruptedOutput && groupItems.some((item) => item.kind === "assistant")))) continue;
+
+    let recentAssistant = null, errorItem = null;
+    for (const item of groupItems) {
+      if (item.kind === "assistant" && item.text?.trim()) recentAssistant = item;
+      if (item.error || (item.kind === "tool" && (item.status === "error" || item.status === "declined"))) errorItem = item;
+    }
+    const stoppedOutput = lastAssistant && ["aborted", "length"].includes(lastAssistant.stopReason);
+    const progressItem = hasFinalAnswer ? null : recentAssistant ?? errorItem ?? null;
+    const workFailed = groupItems.some((item) => item.kind === "tool" && (item.status === "error" || item.status === "declined"));
+    const workStopped = groupItems.some((item) => item.kind === "tool" && item.status === "stopped");
+    const executionState = hasFinalAnswer ? "Completed"
+      : stopped || stoppedOutput ? "Stopped"
+        : failed || tailFailed ? "Failed"
+          : active ? "In progress"
+            : workStopped ? "Stopped"
+              : workFailed ? "Failed" : "No final reply";
+    const row = {
+      id: `g-${groupItems[0].id}`, kind: "group", items: groupItems, executionGroup: true,
+      executionState, progressItem,
+      hasApproval: Boolean(turn.latest && state.dialog)
+        && groupItems.some((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending")),
+    };
+    for (let i = 0; i < groupItems.length; i++) byItem.set(groupItems[i], { row, start: i === 0 });
+  }
+  return byItem;
+}
+
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation-prompt"|"delegation-reply"|"footer"|"activity", ...},
 // with `rows.children` (childrenOf) for the agent cards and `rows.hasDelegations`
 // for the Primary Agent's speaker header. Delegation Runs are inserted by
@@ -212,52 +323,18 @@ export function buildRows(items, state, runs = []) {
   const rows = [];
   rows.children = childrenOf(items);
   const hasDelegations = runs.length > 0;
+  const projectedItems = executionProjection(items, state);
   rows.hasDelegations = hasDelegations;
   const latest = latestRuns(runs);
-  let pending = [];
-  let agentPhase = null;
   const notified = new Set();
   let run = null;
   const events = runs.length ? orderedEvents(items, runs) : items;
-  let lastUserItemId = null;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    const item = event.kind === "item" ? event.item : event.kind === "run" ? null : event;
-    if (item?.kind === "user" && !item.parent) {
-      lastUserItemId = item.id;
-      break;
-    }
-  }
-  let currentTurnIsLatest = !lastUserItemId;
   const pushPrimary = (row) => {
     rows.push(row);
     if (run) {
       run.lastRow = row;
       run.lastRowIndex = rows.length - 1;
     }
-  };
-  const flushPending = () => {
-    let thoughts = [];
-    const flushThoughts = () => {
-      if (!thoughts.length) return;
-      if (thoughts.length === 1) pushPrimary({ id: thoughts[0].id, kind: "item", item: thoughts[0] });
-      else pushPrimary({ id: `g-${thoughts[0].id}`, kind: "group", items: thoughts });
-      thoughts = [];
-    };
-    for (const item of pending) {
-      if (item.kind === "thinking") thoughts.push(item);
-      else {
-        flushThoughts();
-        pushPrimary({ id: item.id, kind: "item", item });
-      }
-    }
-    flushThoughts();
-    pending = [];
-  };
-  const flushAgentPhase = () => {
-    if (!agentPhase?.length) return;
-    pushPrimary({ id: `ap-${agentPhase[0].id}`, kind: "group", items: agentPhase, agentPhase: true });
-    agentPhase = null;
   };
   // Runs: from one user message to the next. The footer stays with the last
   // primary row even when a delegation card follows it in timestamp order.
@@ -277,52 +354,9 @@ export function buildRows(items, state, runs = []) {
       });
     }
   };
-  let execution = null;
-  const flushExecution = (terminal = false) => {
-    if (!execution) {
-      flushPending();
-      return;
-    }
-    const tail = execution.tail;
-    const last = tail.at(-1);
-    const tailFailed = Boolean(last && (last.error || ["error", "aborted", "length"].includes(last.stopReason)));
-    const failedTurn = currentTurnIsLatest && (state.phase === "error" || state.phase === "stopped");
-    const hasFinalAnswer = terminal && last && !tailFailed && !last.streaming && !failedTurn;
-    const workFailed = execution.items.some((item) => item.kind === "tool" && (item.status === "error" || item.status === "declined"));
-    const workStopped = execution.items.some((item) => item.kind === "tool" && item.status === "stopped");
-    const stateLabel = hasFinalAnswer ? "Completed" : tailFailed
-      ? last.stopReason === "aborted" ? "Stopped" : last.stopReason === "length" ? "Stopped at the length limit" : "Failed"
-      : (currentTurnIsLatest && state.phase === "error") || workFailed ? "Failed"
-        : (currentTurnIsLatest && state.phase === "stopped") || workStopped || last?.stopReason === "aborted" ? "Stopped"
-          : terminal ? "No final reply" : "In progress";
-    const groupItems = hasFinalAnswer ? execution.items.slice(0, -tail.length) : execution.items;
-    if (groupItems.length === 1 && groupItems[0].kind === "tool" && hasFinalAnswer && !workFailed) {
-      pushPrimary({ id: groupItems[0].id, kind: "item", item: groupItems[0] });
-      for (const assistant of tail) pushPrimary({ id: assistant.id, kind: "item", item: assistant });
-      execution = null;
-      return;
-    }
-    pushPrimary({
-      id: `g-${groupItems[0].id}`, kind: "group", items: groupItems, executionGroup: true,
-      executionState: stateLabel,
-      progressItems: hasFinalAnswer ? [] : tailFailed
-        ? [...new Set([
-          [...groupItems].reverse().find((x) => x.kind === "assistant" && x.text?.trim()) ?? null,
-          last,
-        ].filter(Boolean))]
-        : [tail.at(-1) ?? [...groupItems].reverse().find((x) => x.kind === "assistant")].filter(Boolean),
-      progressItem: hasFinalAnswer ? null : tailFailed ? last : tail.at(-1) ?? [...groupItems].reverse().find((x) => x.kind === "assistant") ?? null,
-      hasApproval: Boolean(state.dialog) && execution.items.some((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending")),
-    });
-    if (hasFinalAnswer) for (const assistant of tail) pushPrimary({ id: assistant.id, kind: "item", item: assistant });
-    execution = null;
-  };
   const working = state.phase === "working" || state.phase === "compacting";
   for (const event of events) {
     if (hasDelegations && event.kind === "run") {
-      flushPending();
-      flushAgentPhase();
-      flushExecution(true);
       // Two turns per run: the prompt that dispatched it and the reply it
       // streamed back, anchored side by side at the dispatch position. The
       // approval belongs to the run the host is serving (`run.dialog`).
@@ -338,23 +372,15 @@ export function buildRows(items, state, runs = []) {
     const it = runs.length ? event.item : event;
     if (it.parent) continue; // nested under its agent card
     if (it.kind === "user") {
-      flushPending();
-      flushAgentPhase();
-      flushExecution(true);
       endRun(true);
       run = { assistants: [], lastRow: null, lastRowIndex: -1 };
-      currentTurnIsLatest = !lastUserItemId || it.id === lastUserItemId;
     }
-    const agent = it.kind === "tool" && it.detail?.type === "agent";
-    const liveAgent = agent && working && (it.status === "running" || it.status === "pending");
-    const settledAgent = agent && (it.status === "error" || it.status === "declined");
-    if (liveAgent || settledAgent) {
-      flushExecution(true);
-      flushPending();
-      (agentPhase ??= []).push(it);
+    if (it.kind === "assistant") (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
+    const projected = projectedItems.get(it);
+    if (projected) {
+      if (projected.start) pushPrimary(projected.row);
       continue;
     }
-    flushAgentPhase();
     // An extension's notify that repeats an earlier one word for word (a startup
     // warning again after a resume): the first one says it.
     if (it.kind === "notice" && it.source === "notify") {
@@ -363,43 +389,21 @@ export function buildRows(items, state, runs = []) {
       notified.add(key);
     }
     if (it.kind === "assistant") {
-      (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
-      if (visible(it)) {
-        if (execution) {
-          execution.items.push(it);
-          execution.tail.push(it);
-        } else pending.push(it);
-      }
+      if (visible(it)) pushPrimary({ id: it.id, kind: "item", item: it });
       continue;
     }
     // An empty thinking placeholder never breaks the work group or leaves a blank line.
     if (it.kind === "thinking" && !it.streaming && !it.text?.trim() && it.durationMs == null) continue;
     if (!visible(it)) continue;
-    if (WORK.has(it.kind)) {
-      if (execution) {
-        execution.items.push(it);
-        execution.tail = [];
-        continue;
-      }
-      if (it.kind === "tool") {
-        execution = { items: [...pending, it], tail: [] };
-        pending = [];
-        continue;
-      }
-      pending.push(it);
-      continue;
-    }
-    flushExecution(true);
-    flushPending();
     // Once a Delegation Run exists the Primary Agent names itself: `markTurnHeads`
     // marks each turn's opening row with `speaker`; cards.js draws its header.
     pushPrimary({ id: it.id, kind: "item", item: it });
   }
-  flushExecution(!working);
-  flushPending();
-  flushAgentPhase();
   endRun(!working);
-  if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
+  const hasLiveProgress = rows.some((row) => row.executionGroup && row.executionState === "In progress" && row.progressItem);
+  if ((working || state.dialog) && (state.phase === "compacting" || state.dialog || !hasLiveProgress)) {
+    rows.push({ id: "activity", kind: "activity" });
+  }
   return markTurnHeads(rows, hasDelegations);
 }
 

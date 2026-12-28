@@ -14,7 +14,7 @@ const tool = (id, ts, status = "done", extra = {}) => ({
   ...extra,
 });
 
-test("active, failed, and cancelled agent cards sit outside folded work while completed agents stay folded", () => {
+test("running, failed, and completed agent records share the folded execution row and remain reviewable", () => {
   const items = [
     { id: "user", kind: "user", ts: 1, text: "Review" },
     { id: "before", kind: "tool", ts: 2, status: "done", title: "Read" },
@@ -32,33 +32,34 @@ test("active, failed, and cancelled agent cards sit outside folded work while co
   ]);
 
   assert.deepEqual(rows.map(({ id, kind }) => [id, kind]), [
-    ["user", "item"],
-    ["g-before", "group"],
-    ["ap-active", "group"],
-    ["dispatch", "delegation-prompt"],
-    ["reply-dispatch", "delegation-reply"],
-    ["g-after", "group"],
-    ["activity", "activity"],
+    ["user", "item"], ["g-before", "group"], ["dispatch", "delegation-prompt"], ["reply-dispatch", "delegation-reply"],
   ]);
-  assert.deepEqual(rows.find((row) => row.id === "g-before").items.map(({ id }) => id), ["before"],
-    "the pre-agent tool remains in its chronological execution record");
-  const phase = rows.find((row) => row.id === "ap-active");
-  assert.equal(phase.agentPhase, true, "active and failed agent cards form a dedicated visible phase");
-  assert.deepEqual(phase.items.map(({ id }) => id), ["active", "cancelled"]);
+  const execution = rows.find((row) => row.executionGroup);
+  assert.deepEqual(execution.items.map(({ id }) => id), ["before", "active", "cancelled", "after", "completed", "answer"],
+    "tool and agent records share one execution row in chronological order");
+  assert.equal(execution.executionState, "In progress");
+  assert.equal(defaultOpen(execution), false, "active and failed agents do not expand the complete run by default");
+  assert.deepEqual(groupCards(execution, false, rows.children), [], "folded running work has one progress summary, not full cards");
   assert.equal(rows.children.get("active")[0].id, "step", "nested host events stay attached to the agent card");
-  const completedWork = rows.find((row) => row.id === "g-after");
-  assert.deepEqual(completedWork.items.map(({ id }) => id), ["after", "completed", "answer"],
-    "the completed agent and its final in-flight progress stay in the ordinary folded work group");
-  assert.deepEqual(groupCards(completedWork, false, rows.children).map(({ id }) => id), ["answer"],
-    "the latest progress remains visible while the earlier successful agent stays folded");
+  assert.deepEqual(groupCards(execution, true, rows.children).map(({ id }) => id),
+    ["before", "active", "cancelled", "after", "completed", "answer"], "opening the group restores every process and progress item");
+  let toggled = null;
+  const folded = cards.row(execution, agentRenderContext({ children: rows.children, toggle: (id) => { toggled = id; } }));
+  const foldHead = allNodes(folded).find((node) => node.idValue === `grp-${execution.id}`);
+  foldHead.click({}, { stop_propagation() {} });
+  assert.equal(toggled, execution.id, "clicking the folded execution header opens the historical process row");
+  const expanded = cards.row(execution, agentRenderContext({
+    open: true, children: rows.children, expanded: new Set(["kids:active"]),
+  }));
+  assert.match(allText(expanded), /Search parser callers/, "opened execution preserves the active agent's child detail");
   assert.equal(rows.flatMap((row) => row.kind === "group" ? row.items : row.kind === "item" ? [row.item] : [])
     .filter((item) => item.id === "answer").length, 1, "the answer is rendered once inside its execution group");
   const match = findMatches("search parser", items, rows).find((hit) => hit.itemId === "step");
-  assert.equal(match.rowId, "ap-active", "chat.find keeps the nested match anchored to the visible phase row");
-  assert.deepEqual(match.expandKeys, ["ap-active", "kids:active"]);
+  assert.equal(match.rowId, "g-before", "chat.find keeps the nested match anchored to the visible execution row");
+  assert.deepEqual(match.expandKeys, ["g-before", "kids:active"], "finding an agent child opens its execution and agent cards");
 });
 
-test("twenty-five active agents share one visible phase row alongside timestamped delegations", () => {
+test("twenty-five active agents share one folded execution row alongside timestamped delegations", () => {
   const agents = Array.from({ length: 25 }, (_, i) => tool(`agent-${i + 1}`, 10 + i, "running"));
   const rows = buildRows([
     { id: "user", kind: "user", ts: 1, text: "Parallel review" },
@@ -69,14 +70,18 @@ test("twenty-five active agents share one visible phase row alongside timestampe
   ]);
 
   assert.deepEqual(rows.map(({ id, kind }) => [id, kind]), [
-    ["user", "item"], ["ap-agent-1", "group"], ["delegate-1", "delegation-prompt"], ["reply-delegate-1", "delegation-reply"],
-    ["answer", "item"], ["activity", "activity"],
+    ["user", "item"], ["g-agent-1", "group"], ["delegate-1", "delegation-prompt"], ["reply-delegate-1", "delegation-reply"],
   ]);
-  assert.equal(rows[1].agentPhase, true);
-  assert.deepEqual(rows[1].items.map(({ id }) => id), agents.map(({ id }) => id));
+  const execution = rows[1];
+  assert.equal(execution.executionGroup, true);
+  assert.equal(execution.executionState, "In progress");
+  assert.deepEqual(execution.items.map(({ id }) => id), [...agents.map(({ id }) => id), "answer"]);
+  assert.deepEqual(groupCards(execution, false, rows.children), [], "25 live agents do not expand or duplicate progress cards");
+  assert.ok(rows.indexOf(execution) < rows.findIndex((row) => row.kind === "delegation-prompt"),
+    "the primary process row stays at its first dispatch position before the Delegation Run");
 });
 
-test("interleaved child user messages do not split the parent agent phase or settle its turn", () => {
+test("interleaved child user messages do not split the parent agent execution row or settle its turn", () => {
   const agents = Array.from({ length: 25 }, (_, i) => tool(`agent-${i + 1}`, 10 + i, "running"));
   const rows = buildRows([
     { id: "user", kind: "user", ts: 1, text: "Parallel review" },
@@ -86,12 +91,13 @@ test("interleaved child user messages do not split the parent agent phase or set
     ...agents.slice(12),
   ], state("working"));
 
-  const phases = rows.filter((row) => row.kind === "group" && row.agentPhase);
-  assert.equal(phases.length, 1, "the child thread's user message does not split the 25-agent phase");
-  assert.deepEqual(phases[0].items.map(({ id }) => id), agents.map(({ id }) => id));
+  const executions = rows.filter((row) => row.executionGroup);
+  assert.equal(executions.length, 1, "the child thread's user message does not split the 25-agent execution row");
+  assert.deepEqual(executions[0].items.map(({ id }) => id), ["assistant-progress", ...agents.map(({ id }) => id)]);
+  assert.equal(rows.children.get("agent-1")[0].id, "agent-message", "child user records remain nested on their agent parent");
   assert.equal(rows.some((row) => row.kind === "footer"), false, "a child message does not settle the parent turn early");
   assert.deepEqual(rows.map(({ id, kind }) => [id, kind]), [
-    ["user", "item"], ["assistant-progress", "item"], ["ap-agent-1", "group"], ["activity", "activity"],
+    ["user", "item"], ["g-assistant-progress", "group"],
   ]);
 });
 
@@ -107,6 +113,21 @@ const cards = loadCards({
   textDiff: () => fakeElement(),
   SPACE: { slot: 20, slotGap: 4, card: 6, lineH: 22 },
 }, ["row", "delegationReply"]);
+
+function agentRenderContext({ open = false, children = new Map(), expanded = new Set(), toggle = () => {} } = {}) {
+  const t = {
+    border: "#ddd", surface: "#fff", foreground: "#111", muted: "#777", dim: "#999", hover: "#eee",
+    working: "#0a0", ansi1: "#f00", ansi2: "#0a0", blocked: "#aa0", accent: "#00f", background: "#fff",
+    solid: "#111", solid_foreground: "#fff", input: "#ccc",
+  };
+  return {
+    t, mono: "mono", expanded, full: new Map(), children, now: 20_000, colW: 620,
+    provider: "codex", providerLabel: "Codex", groupOpen: () => open, groupAnim: () => null,
+    groupMeasured() {}, groupWell: () => null, groupWellMeasured() {}, groupWheel() {}, toggle,
+    agentStepsWell: () => null, agentStepsMeasured() {}, agentStepsWheel() {},
+    toolBodyWell: () => null, toolBodyMeasured() {}, toolBodyWheel() {}, modelName: String,
+  };
+}
 
 test("the live agent phase and an expanded active agent keep long lists scrollable", () => {
   const phaseWellState = { top: 120, contentH: 600, follow: true, active: true };

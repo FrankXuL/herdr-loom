@@ -47,7 +47,7 @@ import { GroupController, groupMemberOwner, memberOrphanReason, planMemberSend, 
 import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMatches, stepMatch } from "./find.js";
-import { lineOf, planProgress, row, samePlan } from "./cards.js";
+import { GROUP_PAGE_SIZE, lineOf, planProgress, row, samePlan } from "./cards.js";
 import { buildRows, cardLive, defaultOpen, groupCards, visibleItem } from "./rows.js";
 import { space } from "./space.js";
 import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFooter, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
@@ -164,6 +164,11 @@ const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCa
 function hasFindItem(root, itemId, children) {
   if (root.id === itemId) return true;
   return (children.get(root.id) ?? []).some((child) => hasFindItem(child, itemId, children));
+}
+
+function groupPageForItem(group, itemId, children) {
+  const index = group.items.findIndex((item) => hasFindItem(item, itemId, children));
+  return index < 0 ? null : Math.floor(index / GROUP_PAGE_SIZE);
 }
 
 function projectItemRows(item, children, openAgents, depth = 0) {
@@ -3811,7 +3816,14 @@ export default class HerdrChat extends View {
       well.contentH = null;
       well.follow = false;
     }
-    cx.notify();
+    cx?.notify?.();
+  }
+
+  revealGroupItem(group, itemId, children) {
+    const page = groupPageForItem(group, itemId, children);
+    if (page == null) return;
+    const pageCount = Math.ceil(group.items.length / GROUP_PAGE_SIZE);
+    this.setGroupPage(group.id, page, pageCount, null);
   }
 
   setHover(id, on, cx) {
@@ -3857,14 +3869,16 @@ export default class HerdrChat extends View {
     if (source?.kind === "file" && typeof source.path === "string") return this.openFile(source.path, null, cx);
     if (typeof source?.rowId !== "string") return;
     const rows = this.rows ?? this.chatRows();
+    const children = rows.children ?? this.children ?? new Map();
     const parent = rows.find((row) => row.kind === "group" && row.id.startsWith("g-")
-      && row.items.some((item) => item.id === source.rowId));
+      && row.items.some((item) => hasFindItem(item, source.rowId, children)));
     if (parent) {
       // A tool inside a folded work group is not a top-level timeline row. Open
       // its existing parent first, then jump to that parent so the source is in
       // view and the group card is highlighted.
       this.groups.set(parent.id, true);
       this.groupAnims.delete(parent.id);
+      this.revealGroupItem(parent, source.rowId, children);
       this.rows = this.chatRows();
       return this.jumpToTurn(parent.id, cx);
     }
@@ -4617,6 +4631,8 @@ export default class HerdrChat extends View {
       if (rows.some((row) => row.kind === "group" && row.id === key)) {
         this.groups.set(key, true);
         this.groupAnims.delete(key);
+        const group = rows.find((row) => row.kind === "group" && row.id === key);
+        if (group) this.revealGroupItem(group, match.itemId, rows.children ?? this.children ?? new Map());
       } else if (key.startsWith("reply-folded:")) this.expanded.delete(key);
       else this.expanded.add(key);
     }

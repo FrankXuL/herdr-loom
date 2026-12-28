@@ -26,7 +26,7 @@ import { ASYNC_QUESTIONS, parseAsyncQuestions } from "./async-questions-data.js"
 const MAX_LINES = 400;
 const EXPANDED_GROUP_MAX_H = 260;
 const TOOL_BODY_MAX_H = 320;
-const GROUP_PAGE_SIZE = 12;
+export const GROUP_PAGE_SIZE = 12;
 
 const secsSince = (ts, c) => Math.max(0, Math.floor((c.now - ts) / 1000));
 const singleLine = (value) => String(value ?? "").replace(/[\r\n\u2028\u2029]+/g, " ");
@@ -740,6 +740,34 @@ function groupPageControls(r, page, c) {
     .when(page.page < page.pageCount - 1, (e) => e.child(button("newer", "Newer", page.page + 1)));
 }
 
+// Folded live executions keep one plain-text glimpse of the newest readable
+// output. Streamed text can contain arbitrary Markdown, so it stays inert here;
+// the process cards remain the place to inspect the complete output.
+function executionPreview(r) {
+  const latest = r.progressItem;
+  if (!latest || latest.kind !== "assistant") return "";
+  const text = typeof latest?.text === "string" ? latest.text : latest?.error;
+  return typeof text === "string" ? singleLine(text.trim()).slice(0, 280) : "";
+}
+
+function executionLabel(r, now) {
+  let tools = 0, agents = 0, updates = 0, start = Infinity, end = -Infinity;
+  for (const it of r.items) {
+    if (it.kind === "tool") {
+      if (it.detail?.type === "agent") agents++;
+      else tools++;
+    } else if (it.kind === "assistant" && typeof it.text === "string" && it.text.trim()) updates++;
+    if (Number.isFinite(it.ts)) {
+      start = Math.min(start, it.ts);
+      end = Math.max(end, it.ts + (Number.isFinite(it.durationMs) ? it.durationMs : 0));
+    }
+  }
+  const elapsed = start === Infinity ? null : (r.executionState === "In progress" ? now : end) - start;
+  return ["Execution details", tools ? plural(tools, "tool") : null, agents ? plural(agents, "agent") : null,
+    updates ? plural(updates, "update") : null, elapsed >= 1000 ? duration(elapsed) : null]
+    .filter(Boolean).join(" · ");
+}
+
 // A work group: a semantic phase tile and a summary row; open, its cards hang
 // off a hairline rail, only a few px apart. The running group shows its live
 // card; a finished one is closed unless it failed.
@@ -747,24 +775,30 @@ function group(r, c) {
   if (r.agentPhase) return agentPhase(r, c);
   const t = c.t;
   const s = groupSummary(r.items);
+  const summary = r.executionGroup ? executionLabel(r, c.now) : s.text;
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const hovered = Boolean(c.groupHovered?.(r.id));
   const anim = c.groupAnim(r.id);
+  const executionRunning = r.executionGroup && r.executionState === "In progress";
+  const running = r.executionGroup ? executionRunning : s.running;
   const members = groupCards(r, open, c.children, open ? Infinity : GROUP_PAGE_SIZE);
   const page = open || anim?.target === "close" ? groupPage(r, c) : null;
   const head = h_flex().id(`grp-${r.id}`).h(30).px(4).gap(7).items_center().rounded(8).cursor_pointer()
     .text_size(12.5).text_color(t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
     .on_hover((on, cx) => c.setGroupHover?.(r.id, on, cx))
     .on_click((_e, cx) => c.toggle(r.id, cx))
-    .child(phaseTile(`phase-tile-${r.id}`, s.dominant, c, { open, hovered, running: s.running, toggle: true }))
-    .child(breathe(div().flex_none().max_w_full().truncate().child(s.text), s.running))
+    .child(phaseTile(`phase-tile-${r.id}`, s.dominant, c, { open, hovered, running, toggle: true }))
+    .child(breathe(div().flex_1().min_w(0).truncate().child(summary), running))
     .when(r.executionGroup && r.executionState, (e) => e.child(div().flex_none().text_size(11).text_color(r.executionState === "Failed" ? t.ansi1 : t.dim).child(r.executionState)))
-    .when(s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
-    .when(s.failed || s.declined, (e) => e.child(statusIcon(s.failed ? "error" : "declined", t, 12)));
+    .when(!r.executionGroup && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
+    .when(r.executionGroup ? r.executionState === "Failed" : s.failed || s.declined,
+      (e) => e.child(statusIcon(r.executionGroup ? "error" : s.failed ? "error" : "declined", t, 12)));
   // Opening and closing animate the cards' height (main.js `groupAnim`):
   // an explicit height that changes once, with a native transition.
   const expandedMembers = page?.items ?? r.items;
   const shownMembers = anim?.target === "close" ? expandedMembers : open && page ? expandedMembers : members;
+  const preview = r.executionGroup && r.executionState === "In progress" && !open && anim?.target !== "close"
+    ? executionPreview(r) : "";
   let inner = null;
   let pageControls = null;
   if (shownMembers.length) {
@@ -788,7 +822,10 @@ function group(r, c) {
         .on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx));
     }
   }
-  let body = inner ? railBody(div().pt(2).child(inner), c) : null;
+  const previewEl = preview ? div().id(`grp-progress-${r.id}`).min_w(0).max_w_full().text_size(12.5)
+    .line_height("18px").text_color(t.muted).max_h(36).overflow_hidden().child(preview) : null;
+  const bodyContent = [previewEl, inner].filter(Boolean);
+  let body = bodyContent.length ? railBody(div().pt(2).children(bodyContent), c) : null;
   if (body && anim) {
     const h = anim.step === 0 ? (anim.target === "open" ? 0 : anim.h ?? 0) : anim.target === "open" ? anim.h ?? 0 : 0;
     body = div().id(`grp-body-${r.id}`).overflow_hidden().h(h).opacity(anim.target === "close" && anim.step === 1 ? 0 : 1)

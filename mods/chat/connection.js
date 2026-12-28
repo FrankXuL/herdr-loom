@@ -165,12 +165,17 @@ export class DelegatedHost {
     return fresh.slice(boundary + 1).filter((item) => item.kind === "assistant");
   }
 
+  #isAnswerProgress(item) {
+    return item.phase === "commentary" || item.stopReason === "toolUse";
+  }
+
   // A turn may finish in several top-level assistant records. Keep the entire
   // trailing answer after its last user/tool boundary; never include an earlier
   // progress segment that preceded a tool.
   #finalAnswer(baseIds, savedItems = [], { includeStreaming = false } = {}) {
     const items = savedItems.length ? savedItems : this.#answerItems(baseIds);
-    const settled = includeStreaming ? items : items.filter((item) => !item.streaming);
+    const settled = (includeStreaming ? items : items.filter((item) => !item.streaming))
+      .filter((item) => !this.#isAnswerProgress(item));
     if (!settled.length) return null;
     const readable = settled.filter((item) => String(item.text ?? "").trim()
       || (Array.isArray(item.blocks) && item.blocks.length));
@@ -220,8 +225,8 @@ export class DelegatedHost {
     }
   }
 
-  // Any settled assistant item after the boundary, including an error row: the
-  // wire-level evidence that a turn ended even when no busy frame was seen.
+  // Any settled assistant item after the boundary, including a progress or
+  // error row: wire-level evidence that a turn ended without a busy frame.
   #hasFinal(baseIds, savedItems = []) {
     return (savedItems.length ? savedItems : this.#answerItems(baseIds)).some((item) => !item.streaming);
   }
@@ -658,7 +663,7 @@ export class DelegatedHost {
 
   // The streaming assistant body of that turn, never an earlier turn's answer.
   #streamBody(target) {
-    const assistant = [...this.store.items].reverse().find((item) => item.kind === "assistant"
+    const assistant = [...this.store.items].reverse().find((item) => !item.parent && item.kind === "assistant"
       && item.streaming && !target.baseIds?.has(item.id));
     const text = assistant?.text;
     return typeof text === "string" && text ? text : null;

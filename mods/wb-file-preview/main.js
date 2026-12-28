@@ -1,155 +1,185 @@
-import { View, div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
-import { props, shared, setShared, readTextFile, theme, checking, notify } from "herdr";
-import { findHeading, resolveLink } from "./links.js";
-import { htmlPreview, openHtmlPreview } from "./html.js";
+import IdeEditor from "./base/main.js";
+import { div } from "gpui-kit";
+import { props, checking, panes, focused, theme } from "herdr";
+import { openHtmlPreview, openInDefaultBrowser } from "./html.js";
+import { prepareMarkdown, markdownBody } from "./mermaid.js";
 
-const OPEN = "ide.open";
-const FILETABS = "ide.filetabs";
-const DIRTY = "ide.dirty";
 const isMarkdown = (path) => /\.(md|markdown)$/i.test(path ?? "");
 const isHtml = (path) => /\.html?$/i.test(path ?? "");
-const stamp = () => `${Date.now()}-${Math.random()}`;
+const hasMermaid = (text) => /(?:^|\n)\s*(?:`{3,}|~{3,})\s*mermaid\b/i.test(text);
 
-export default class FilePreview extends View {
+export default class FilePreview extends IdeEditor {
   init(_props, cx) {
     const p = props() ?? {};
-    this.uid = p.uid ?? "";
-    this.path = p.path ?? "";
-    this.name = this.path.split("/").pop() || "Preview";
-    this.space = p.space ?? null;
-    this.on = p.on ?? null;
-    this.root = p.root ?? null;
-    this.rel = p.rel ?? null;
-    this.text = "";
-    this.loading = false;
-    this.error = null;
-    this.renderVersion = 0;
-    this.sectionAt = 0;
-    this.htmlState = { browserResult: null };
-    if (checking() || !this.path) return;
-    cx.spawn(async (eventCx) => {
-      if (isHtml(this.path)) await this.openBrowserPreview(eventCx);
-      else await this.load(eventCx);
-    });
-  }
+    this.restoreKey = p.restoreKey ?? null;
+    this.paneId = p.pane ?? null;
+    this.initialMarkdownMode = p.view === "source" ? "source" : "preview";
+    this.initialMarkdownModePending = true;
+    this.markdownPrepared = null;
+    this.markdownPreparedSource = null;
+    this.markdownPrepareState = "idle";
+    this.markdownPrepareAt = 0;
+    this.markdownPreviewStamp = null;
+    this.defaultBrowserResult = null;
 
-  sourceEntry() {
-    return Object.entries(shared(FILETABS) ?? {}).find(([uid, e]) => uid !== this.uid && e.space === this.space
-      && e.kind === "file" && (e.view ?? "source") === "source" && e.path === this.path && (e.on ?? null) === this.on) ?? null;
-  }
+    super.init(_props, cx);
 
-  sourceDirty() {
-    const source = this.sourceEntry();
-    return Boolean(source && (shared(DIRTY) ?? {})[source[0]]);
-  }
-
-  async load(cx) {
-    if (this.loading) return;
-    this.loading = true;
-    this.error = null;
-    try {
-      const text = await readTextFile(this.path, { on: this.on });
-      if (text === null) this.error = "Herdr could not read this file. It may be missing, too large, or not text.";
-      else if (text !== this.text) {
-        this.text = text;
-        this.sectionAt = 0;
-        this.renderVersion++;
-      }
-    } catch (error) {
-      this.error = String(error?.message ?? error);
-    } finally {
-      this.loading = false;
-      cx?.notify();
+    if (isHtml(this.b.path) && this.b.on === null && p.view !== "source" && !p.line && !this.restoreKey && !checking()) {
+      const path = this.b.path;
+      cx.spawn(async (eventCx) => {
+        await openHtmlPreview(path, null);
+        eventCx?.notify();
+      });
     }
   }
 
-  async openBrowserPreview(cx) {
-    try {
-      this.htmlState.browserResult = await openHtmlPreview(this.path, this.on);
-    } catch (error) {
-      this.htmlState.browserResult = { ok: false, message: String(error?.message ?? error) };
-    }
-    cx?.notify();
-  }
-
-  openSource() {
-    const own = (shared(FILETABS) ?? {})[this.uid];
-    setShared(OPEN, {
-      space: this.space,
-      kind: "file",
-      path: this.path,
-      on: this.on,
-      root: this.root,
-      rel: this.rel,
-      view: "source",
-      closeAfterOpenTab: own?.tab ?? null,
-      at: stamp(),
-    });
-  }
-
-  backToTop(cx) {
-    if (!this.sectionAt) return;
-    this.sectionAt = 0;
-    this.renderVersion++;
-    cx?.notify();
-  }
-
-  followLink(url, cx) {
-    const link = resolveLink(url, this.path, this.root);
-    if (link.kind === "web") cx.open_url(link.url);
-    else if (link.kind === "anchor") {
-      const at = findHeading(this.text, link.slug);
-      if (at === null) notify({ title: "Section not found", body: `#${link.slug}`, level: "warning" });
-      else { this.sectionAt = at; this.renderVersion++; cx.notify(); }
-    } else if (link.kind === "file") {
-      setShared(OPEN, {
-        space: this.space, kind: "file", path: link.path, on: this.on, root: this.root,
-        preview: true, at: stamp(),
-      });
-    } else notify({ title: "Can't open this link", body: url, level: "warning" });
-  }
-
-  button(id, label, primary, action, t) {
-    return div().id(id).h(25).px(9).flex().items_center().justify_center().rounded(5)
-      .border_1().border_color(primary ? t.accent : t.border).bg(primary ? t.accent : t.background)
-      .text_color(primary ? t.background : t.foreground).text_size(11.5).font_semibold().cursor_pointer()
-      .hover((e) => e.bg(primary ? t.accent : t.hover)).on_click((_e, cx) => action(cx)).child(label);
-  }
-
-  render() {
-    const t = theme(), dirty = this.sourceDirty();
-    const toolbar = h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
-      .child(div().min_w(0).flex_1().truncate().text_size(12).text_color(t.dim).child(this.path))
-      .when(this.sectionAt > 0, (el) => el.child(this.button("file-preview-top", "Back to top", false, (cx) => this.backToTop(cx), t)))
-      .when(isMarkdown(this.path), (el) => el.child(this.button("file-preview-refresh", "Refresh", false, (cx) => cx.spawn(async (eventCx) => this.load(eventCx)), t)))
-      .when(isHtml(this.path) && !this.on, (el) => el.child(this.button("file-preview-browser-refresh", "Refresh in Herdr Browser", false,
-        (cx) => cx.spawn(async (eventCx) => this.openBrowserPreview(eventCx)), t)))
-      .child(this.button("file-preview-source", "View Source", true, () => this.openSource(), t));
-
-    let body;
-    if (isHtml(this.path)) {
-      body = htmlPreview(this.path, this.on, {
-        dirty,
-        browserResult: this.htmlState.browserResult,
-        onChange: (result, cx) => { this.htmlState.browserResult = result; cx?.notify(); },
-      });
-    } else if (this.error) {
-      body = v_flex().flex_1().items_center().justify_center().gap(8).px(20).text_color(t.dim)
-        .child(div().text_color(t.foreground).child(`Could not read ${this.name}`))
-        .child(div().max_w(620).text_size(12).child(this.error));
-    } else if (this.loading) {
-      body = div().flex_1().flex().items_center().justify_center().text_color(t.dim).child("Loading preview…");
-    } else if (isMarkdown(this.path)) {
-      body = v_flex().id(`file-md-${this.uid}-${this.renderVersion}`).flex_1().min_h(0).overflow_y_scrollbar().px(32).py(20)
-        .when(dirty, (el) => el.child(div().mb(14).px(12).py(8).rounded(6).bg(t.raised).text_size(12).text_color(t.dim)
-          .child("The source tab has unsaved edits. This preview shows the saved file; your edits remain in the source tab.")))
-        .child(TextView.markdown(`file-md-content-${this.uid}-${this.renderVersion}`, this.text.slice(this.sectionAt)).on_link_click((url, eventCx) => this.followLink(url, eventCx)));
+  show(b, text, saved = null) {
+    const keepPreview = b.markdown && b.mdPreview;
+    super.show(b, text, saved);
+    if (!b.markdown || !b.code) return;
+    if (this.initialMarkdownModePending) {
+      b.mdPreview = this.initialMarkdownMode === "preview";
+      this.initialMarkdownModePending = false;
     } else {
-      body = div().flex_1().flex().items_center().justify_center().text_color(t.dim).child("Preview is available for Markdown and HTML files.");
+      b.mdPreview = keepPreview;
+    }
+    this.markdownPreparedSource = null;
+    this.markdownPrepared = null;
+    this.markdownPrepareState = "idle";
+    this.markdownPreviewStamp = null;
+    this.markdownPrepareAt++;
+  }
+
+  tick(cx) {
+    super.tick(cx);
+    const b = this.b;
+    if (b.markdown && b.mdPreview && b.code) this.prepareMarkdownPreview(cx);
+  }
+
+  command(command, cx) {
+    const b = this.b;
+    if (command === "preview" && b.markdown) {
+      const wasPreview = b.mdPreview;
+      super.command(command, cx);
+      b.sectionAt = 0;
+      if (wasPreview && !b.mdPreview) b.code?.focus();
+      else if (!wasPreview && b.mdPreview) this.prepareMarkdownPreview(cx, true);
+      return;
+    }
+    super.command(command, cx);
+  }
+
+  openFind(replace, cx) {
+    const wasPreview = this.b.mdPreview;
+    super.openFind(replace, cx);
+    if (wasPreview && !this.b.mdPreview) this.markdownPrepareAt++;
+  }
+
+  prepareMarkdownPreview(cx, force = false) {
+    const b = this.b;
+    if (!b.code || !b.mdPreview) return;
+    const sectionAt = b.sectionAt ?? 0;
+    const stamp = { code: b.code, view: b.view, sectionAt };
+    if (!force && this.markdownPreviewStamp?.code === stamp.code && this.markdownPreviewStamp?.view === stamp.view
+      && this.markdownPreviewStamp?.sectionAt === stamp.sectionAt) return;
+    this.markdownPreviewStamp = stamp;
+    const text = b.code.value().slice(sectionAt);
+    if (!hasMermaid(text)) {
+      if (this.markdownPreparedSource !== null) {
+        this.markdownPrepareAt++;
+        this.markdownPreparedSource = null;
+        this.markdownPrepared = null;
+        this.markdownPrepareState = "idle";
+      }
+      return;
+    }
+    if (text === this.markdownPreparedSource) {
+      if (this.markdownPrepareState === "pending" || this.markdownPrepareState === "ready") return;
+      if (!force && this.markdownPrepareState === "failed") return;
     }
 
-    return v_flex().id(`wb-file-preview-${this.uid}`).size_full().min_h(0).bg(t.background).text_color(t.foreground)
-      .child(toolbar).child(body);
+    const generation = ++this.markdownPrepareAt;
+    this.markdownPreparedSource = text;
+    this.markdownPrepared = null;
+    this.markdownPrepareState = "pending";
+    cx.spawn(async (eventCx) => {
+      let prepared = null;
+      let failed = false;
+      try { prepared = await prepareMarkdown(text, this.uid); } catch { failed = true; }
+      const current = this.b;
+      if (generation !== this.markdownPrepareAt) return;
+      if (!current.mdPreview || !current.code || current.code.value().slice(current.sectionAt ?? 0) !== text) {
+        this.markdownPrepareState = "idle";
+        return;
+      }
+      this.markdownPrepared = prepared;
+      this.markdownPrepareState = failed ? "failed" : "ready";
+      eventCx?.notify();
+    });
+  }
+
+  isTarget() {
+    if (!this.shown()) return false;
+    const tab = this.me()?.tab;
+    const mine = panes().filter((pane) => pane.tab === tab && ["ide-editor", "wb-file-preview"].includes(pane.mod));
+    if (this.paneId && !mine.some((pane) => pane.pane === this.paneId)) return false;
+    if (mine.length <= 1) return true;
+    const active = panes().find((pane) => pane.pane === focused()?.pane);
+    return active?.mod === "wb-file-preview" && active.tab === tab && (!this.paneId || active.pane === this.paneId);
+  }
+
+  button(id, text, primary, action, t) {
+    if (id === "ed-md" && text === "Edit") text = "View Source";
+    if (id === "ed-md") {
+      return super.button(id, text, primary, (cx) => {
+        const wasPreview = this.b.mdPreview;
+        action(cx);
+        if (wasPreview && !this.b.mdPreview) this.b.code?.focus();
+        else if (this.b.mdPreview) this.prepareMarkdownPreview(cx, true);
+      }, t);
+    }
+    if (id === "file-preview-open-default") {
+      const tip = this.b.dirty
+        ? "Opens the saved HTML file. Save first to include your edits."
+        : "Open this file in your default browser.";
+      return super.button(id, text, primary, action, t).tooltip(tip);
+    }
+    return super.button(id, text, primary, action, t);
+  }
+
+  breadcrumb(b, t) {
+    let toolbar = super.breadcrumb(b, t);
+    if (isMarkdown(b.path) && b.sectionAt > 0) {
+      toolbar = toolbar.child(this.button("file-preview-top", "Back to top", false, (cx) => {
+        b.sectionAt = 0;
+        b.view++;
+        this.prepareMarkdownPreview(cx);
+        cx.notify();
+      }, t));
+    }
+    if (isHtml(b.path) && b.on === null) {
+      toolbar = toolbar.child(this.button("file-preview-open-default", "Open in Default Browser", false, (cx) => {
+        cx.spawn(async (eventCx) => {
+          this.defaultBrowserResult = await openInDefaultBrowser(b.path, b.on);
+          eventCx?.notify();
+        });
+      }, t));
+      if (this.defaultBrowserResult?.ok === false) {
+        toolbar = toolbar.child(div().id("file-preview-default-status").text_size(11).text_color(t.dim).child("Could not open default browser"));
+      }
+    }
+    return toolbar;
+  }
+
+  body(b, t) {
+    if (!b.markdown || !b.mdPreview || !b.code) return super.body(b, t);
+    const text = b.code.value().slice(b.sectionAt ?? 0);
+    return div().id(`file-md-${this.uid}-${b.view}`).flex_1().min_h(0).overflow_y_scrollbar().px(32).py(20)
+      .child(markdownBody({
+        id: `file-md-content-${this.uid}-${b.view}`,
+        text,
+        onLinkClick: (url, eventCx) => this.followLink(b, url, eventCx),
+        prepared: this.markdownPreparedSource === text ? this.markdownPrepared : null,
+      }));
   }
 }

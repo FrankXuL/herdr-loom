@@ -2,112 +2,435 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { findHeading, resolveLink } from "../mods/wb-file-preview/links.js";
+import { allNodes, allText, fakeElement } from "./helpers/chat-cards-fixture.mjs";
 
-async function loadView({ props, shared, setShared, readTextFile, openHtmlPreview, notify } = {}) {
-  const source = await readFile(new URL("../mods/wb-file-preview/main.js", import.meta.url), "utf8");
-  const code = source.replace(/^import .*;\s*$/gm, "").replace("export default class FilePreview", "class FilePreview");
-  return new Function(
-    "View", "div", "h_flex", "v_flex", "TextView", "props", "shared", "setShared",
-    "readTextFile", "theme", "checking", "notify", "findHeading", "resolveLink",
-    "htmlPreview", "openHtmlPreview",
-    `${code}\nreturn FilePreview;`,
-  )(
-    class View {}, () => {}, () => {}, () => {}, {}, props ?? (() => ({})), shared ?? (() => null),
-    setShared ?? (() => {}), readTextFile ?? (async () => ""), () => ({}), () => false,
-    notify ?? (() => {}), findHeading, resolveLink, () => ({}), openHtmlPreview ?? (async () => ({ ok: true })),
-  );
+const repo = new URL("../", import.meta.url);
+const theme = {
+  accent: "#2476d2", background: "#fff", foreground: "#111", border: "#ddd", muted: "#666", dim: "#888",
+  raised: "#f4f4f4", chrome: "#fafafa", solid: "#2476d2", solid_foreground: "#fff", selected: "#def",
+  hover: "#eee", blocked: "#b33", input: "#ccc", canvas: "#fff", warning: "#a50",
+  ansi1: "#a11", ansi2: "#2a2", ansi3: "#33a", ansi4: "#a3a", ansi5: "#aa3", ansi6: "#3aa",
+};
+
+function makeInput() {
+  let value = "";
+  const listeners = new Map();
+  return {
+    focused: false,
+    on(event, callback) { listeners.set(event, callback); return this; },
+    value() { return value; },
+    set_value(next) { value = String(next); listeners.get("change")?.(null, cx); return this; },
+    focus() { this.focused = true; },
+  };
 }
 
-test("View Source opens the same path in source mode and identifies only its rendered tab", async () => {
-  const values = new Map([[
-    "ide.filetabs",
-    { preview: { tab: "preview-tab", space: "space-1", view: "rendered", path: "/repo/docs/readme.md", on: null } },
-  ]]);
-  const FilePreview = await loadView({ shared: (key) => values.get(key), setShared: (key, value) => values.set(key, value) });
-  const preview = Object.assign(new FilePreview(), {
-    uid: "preview", path: "/repo/docs/readme.md", space: "space-1", on: null, root: "/repo", rel: "docs/readme.md",
-  });
+function makeEditorState(options, created) {
+  let value = String(options.value ?? "");
+  let selection = { start: 0, end: 0 };
+  const listeners = new Map();
+  const state = {
+    options,
+    released: false,
+    history: [],
+    reads: 0,
+    on(event, callback) { listeners.set(event, callback); return this; },
+    value() { this.reads++; return value; },
+    set_value(next) {
+      this.history.push(value);
+      value = String(next);
+      listeners.get("change")?.(null, cx);
+    },
+    selected_range() { return { ...selection }; },
+    set_selected_range(next) { selection = { ...next }; },
+    replace(next) {
+      const start = selection.start;
+      value = value.slice(0, start) + String(next) + value.slice(selection.end);
+      selection = { start, end: start + String(next).length };
+      listeners.get("change")?.(null, cx);
+    },
+    focus() { this.focused = true; },
+    release() { this.released = true; },
+  };
+  created.push(state);
+  return state;
+}
 
-  preview.openSource();
+const links = await readFile(new URL("../mods/ide-editor/links.js", import.meta.url), "utf8");
+const { resolveLink, findHeading } = new Function(`${links.replace(/^export /gm, "")}\nreturn { resolveLink, findHeading };`)();
 
-  const request = values.get("ide.open");
-  assert.deepEqual({ ...request, at: undefined }, {
-    space: "space-1", kind: "file", path: "/repo/docs/readme.md", on: null, root: "/repo",
-    rel: "docs/readme.md", view: "source", closeAfterOpenTab: "preview-tab", at: undefined,
+let cx;
+async function loadView({ props = {}, values = new Map(), checking = true, readTextFile = async () => "", writeTextFile = async () => {}, exec = async () => ({ code: 0, stdout: "", stderr: "" }), openHtmlPreview = async () => ({ ok: true }), openInDefaultBrowser = async () => ({ ok: true }), prepareMarkdown = async (source, key) => ({ source, key }), markdownBody = ({ id, text, prepared }) => fakeElement().id(id).child(prepared?.source ?? text), paneList = () => [], focusedPane = () => null, currentSpace = () => ({ id: "space-1", tabs: [] }) } = {}) {
+  const created = [];
+  const tasks = [];
+  cx = {
+    notify() {},
+    stop_propagation() {},
+    open_url() {},
+    spawn(task) { tasks.push(task); return task; },
+    timer: { every() {}, after() {} },
+  };
+  const Buffer = { new: (options) => makeEditorState(options, created) };
+  const InputState = { new: makeInput };
+  const baseSource = await readFile(new URL("../mods/ide-editor/main.js", import.meta.url), "utf8");
+  const baseCode = baseSource.replace(/^import .*;\s*$/gm, "").replace("export default class IdeEditor", "class IdeEditor");
+  const IdeEditor = new Function(
+    "View", "div", "svg", "image", "v_flex", "h_flex", "Editor", "EditorState", "TextView", "Scrollbar", "v_virtual_list", "InputState", "Input", "fs",
+    "props", "shared", "setShared", "exec", "notify", "openOverlay", "agents", "appHome", "readTextFile", "writeTextFile", "nextCommand", "theme", "settings", "checking", "run", "spaces", "panes", "focused",
+    "FS", "CMD", "FILETABS", "DIRTY", "GOTO", "CURSOR", "REVEAL", "activeSpace", "project", "relTo", "openInEditor", "closeTab", "paper", "resolveLink", "findHeading", "symbols", "fromCtags",
+    `${baseCode}\nreturn IdeEditor;`,
+  )(
+    class View {}, fakeElement, fakeElement, fakeElement, fakeElement, fakeElement,
+    { new: (state) => fakeElement().id("editor").child(state.value()) }, Buffer, { markdown: (id, value) => fakeElement().id(id).child(value) },
+    { vertical: () => fakeElement() }, () => fakeElement(), InputState, fakeElement, { unlink: async () => {} },
+    () => props, (key) => values.get(key), (key, value) => values.set(key, value), exec, () => {}, () => {}, () => [], () => "/tmp/herdr",
+    readTextFile, writeTextFile, async () => new Promise(() => {}), () => theme, () => ({ font_family: "mono", ui_font: "sans" }), () => checking,
+    () => {}, () => [], paneList, focusedPane,
+    "ide.fs", "ide.editor.cmd", "ide.filetabs", "ide.dirty", "ide.goto", "ide.cursor", "ide.reveal", currentSpace,
+    () => ({ path: props.root ?? "/repo" }), (root, path) => path.slice((root ?? "/repo").length + 1), (what) => values.set("ide.open", what), () => {}, () => "#fff", resolveLink, findHeading, {}, () => [],
+  );
+  const source = await readFile(new URL("../mods/wb-file-preview/main.js", import.meta.url), "utf8");
+  const code = source.replace(/^import .*;\s*$/gm, "").replace("export default class FilePreview", "class FilePreview");
+  const FilePreview = new Function(
+    "IdeEditor", "div", "props", "checking", "panes", "focused", "theme",
+    "openHtmlPreview", "openInDefaultBrowser", "prepareMarkdown", "markdownBody",
+    `${code}\nreturn FilePreview;`,
+  )(
+    IdeEditor, fakeElement, () => props, () => checking, paneList, focusedPane, () => theme,
+    openHtmlPreview, openInDefaultBrowser, prepareMarkdown, markdownBody,
+  );
+  return { FilePreview, IdeEditor, created, tasks, values, cx };
+}
+
+const init = (view, context) => view.init(null, context);
+const allNodeWithId = (tree, id) => allNodes(tree).find((node) => node._id === id);
+
+test("Markdown starts rendered and Preview/Source keep one EditorState and its undo history", async () => {
+  const rendered = [];
+  const { FilePreview, IdeEditor, created, cx } = await loadView({
+    props: { uid: "md-1", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+    markdownBody: (args) => { rendered.push(args); return fakeElement().id(args.id).child(args.text); },
   });
-  assert.match(request.at, /^\d+-/);
+  const view = new FilePreview();
+  init(view, cx);
+  assert.ok(view instanceof IdeEditor);
+  view.show(view.b, "# Heading\n\nOriginal");
+  view.b.state = "ready";
+  const state = view.b.code;
+
+  assert.equal(view.b.mdPreview, true);
+  view.body(view.b, theme);
+  assert.equal(rendered.at(-1).text, "# Heading\n\nOriginal");
+
+  const sourceButton = allNodeWithId(view.breadcrumb(view.b, theme), "ed-md");
+  assert.match(allText(sourceButton), /View Source/);
+  sourceButton.onClick(null, cx);
+  assert.equal(view.b.mdPreview, false);
+  assert.equal(state.focused, true, "View Source returns focus to the same editor state");
+
+  state.set_value("# Heading\n\nEdited but not saved");
+  assert.equal(view.b.dirty, true);
+  assert.match(allText(view.body(view.b, theme)), /Edited but not saved/);
+  view.command("preview", cx);
+  view.body(view.b, theme);
+
+  assert.equal(view.b.code, state);
+  assert.equal(created.length, 1, "switching modes never constructs another EditorState");
+  assert.deepEqual(state.history, ["# Heading\n\nOriginal"], "the existing undo history remains attached to the same state");
+  assert.equal(rendered.at(-1).text, "# Heading\n\nEdited but not saved");
+  assert.equal(view.b.dirty, true);
 });
 
-test("Markdown file reads that return null become a readable error instead of a TextView body", async () => {
-  const FilePreview = await loadView({ readTextFile: async () => null });
-  const preview = Object.assign(new FilePreview(), {
-    path: "/repo/missing.md", on: null, text: "previous body", loading: false, renderVersion: 4,
+test("source preference and line jumps switch the same Markdown buffer to editable source", async () => {
+  const { FilePreview, created, cx } = await loadView({
+    props: { uid: "md-source", path: "/repo/readme.md", root: "/repo", rel: "readme.md", view: "source", line: 2, column: 3 },
   });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Heading\nSecond line\nThird");
+  view.b.state = "ready";
+  const state = view.b.code;
+  assert.equal(view.b.mdPreview, false);
 
-  await preview.load({ notify() {} });
+  view.tick(cx);
 
-  assert.equal(preview.text, "previous body");
-  assert.equal(preview.renderVersion, 4);
-  assert.match(preview.error, /could not read this file/i);
+  assert.equal(view.b.mdPreview, false);
+  assert.equal(view.b.line, null);
+  assert.deepEqual(state.selected_range(), { start: "# Heading\nSe".length, end: "# Heading\nSe".length });
+  view.command("preview", cx);
+  assert.equal(view.b.mdPreview, true);
+  assert.equal(view.b.code, state);
+  assert.equal(created.length, 1);
 });
 
-test("the preview identifies a dirty source tab for its saved-version notice", async () => {
-  const values = new Map([
-    ["ide.filetabs", {
-      preview: { tab: "preview-tab", space: "space-1", kind: "file", view: "rendered", path: "/repo/readme.md", on: null },
-      source: { tab: "source-tab", space: "space-1", kind: "file", view: "source", path: "/repo/readme.md", on: null },
-    }],
-    ["ide.dirty", { source: true }],
-  ]);
-  const FilePreview = await loadView({ shared: (key) => values.get(key) });
-  const preview = Object.assign(new FilePreview(), {
-    uid: "preview", path: "/repo/readme.md", space: "space-1", on: null,
-  });
-
-  assert.equal(preview.sourceDirty(), true);
-  preview.path = "/repo/other.md";
-  assert.equal(preview.sourceDirty(), false);
-});
-
-test("Markdown links open web and relative targets and move same-page headings into view", async () => {
+test("an incoming GOTO switches a rendered Markdown tab to source and keeps its column", async () => {
   const values = new Map();
-  const calls = [];
-  const FilePreview = await loadView({ setShared: (key, value) => values.set(key, value), notify: (value) => calls.push(value) });
-  const preview = Object.assign(new FilePreview(), {
-    uid: "preview", space: "space-1", path: "/repo/docs/readme.md", on: null, root: "/repo",
-    text: "# Intro\n\n## Install\n\nRun it.", sectionAt: 0, renderVersion: 2,
+  const { FilePreview, created, cx } = await loadView({
+    props: { uid: "md-goto", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+    values,
   });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Heading\nSecond line\nThird");
+  view.b.state = "ready";
+  const state = view.b.code;
+  assert.equal(view.b.mdPreview, true);
+  values.set("ide.goto", { uid: "md-goto", line: 2, column: 3, at: "goto-1" });
+
+  view.tick(cx);
+
+  assert.equal(view.b.mdPreview, false);
+  assert.equal(view.b.line, null);
+  assert.deepEqual(state.selected_range(), { start: "# Heading\nSe".length, end: "# Heading\nSe".length });
+  assert.equal(view.b.code, state);
+  assert.equal(created.length, 1);
+});
+
+test("Find and Replace open source in place and edits appear in the next preview", async () => {
+  const { FilePreview, created, cx } = await loadView({
+    props: { uid: "md-find", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Heading\nneedle needle");
+  view.b.state = "ready";
+  const state = view.b.code;
+
+  view.command("find_replace", cx);
+  assert.equal(view.b.mdPreview, false);
+  assert.equal(view.find.open, true);
+  assert.equal(view.find.replaceOpen, true);
+  view.find.input.set_value("needle");
+  view.find.replace.set_value("changed");
+  view.replaceAll(cx);
+  assert.equal(state.value(), "# Heading\nchanged changed");
+  view.command("preview", cx);
+  assert.match(allText(view.body(view.b, theme)), /# Heading\nchanged changed/);
+  assert.equal(view.b.code, state);
+  assert.equal(created.length, 1);
+});
+
+test("saved drafts, dirty state, save errors, and revert remain on the inherited editor buffer", async () => {
+  const { FilePreview, created, cx, tasks } = await loadView({
+    props: { uid: "md-draft", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+    writeTextFile: async () => { throw new Error("disk changed"); },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "disk text", { value: "recovered draft", disk: "old disk" });
+  view.b.state = "ready";
+  const state = view.b.code;
+  assert.equal(state.value(), "recovered draft");
+  assert.equal(view.b.dirty, true);
+  assert.equal(view.b.changed, true);
+
+  view.command("save", cx);
+  const saveTask = tasks.at(-1);
+  await saveTask(cx);
+  assert.equal(view.b.code, state);
+  assert.equal(view.b.dirty, true);
+  assert.match(view.b.saveError, /disk changed/);
+  view.command("revert", cx);
+  assert.equal(view.b.dirty, false);
+  assert.equal(state.value(), "old disk");
+  assert.equal(created.length, 1);
+});
+
+test("HTML stays editable source and its toolbar keeps an explicit default-browser action", async () => {
+  const defaultCalls = [];
+  const writes = [];
+  const { FilePreview, created, cx, tasks } = await loadView({
+    props: { uid: "html-1", path: "/repo/index.html", root: "/repo", rel: "index.html" },
+    openInDefaultBrowser: async (...args) => { defaultCalls.push(args); return { ok: true }; },
+    writeTextFile: async (...args) => { writes.push(args); },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "<main>draft</main>");
+  view.b.state = "ready";
+  const state = view.b.code;
+  state.set_value("<main>unsaved edit</main>");
+  const toolbar = view.breadcrumb(view.b, theme);
+  const button = allNodeWithId(toolbar, "file-preview-open-default");
+
+  assert.ok(button, "local HTML always has a default-browser toolbar action");
+  assert.match(allText(view.body(view.b, theme)), /<main>unsaved edit<\/main>/);
+  assert.match(button._props.tooltip?.[0] ?? "", /saved HTML file.*Save first/);
+  assert.equal(view.b.code, state);
+  assert.equal(defaultCalls.length, 0, "building the toolbar never launches the default browser");
+  button.onClick(null, cx);
+  await tasks.at(-1)(cx);
+  assert.deepEqual(defaultCalls, [["/repo/index.html", null]]);
+  assert.deepEqual(writes, [], "opening the saved page never writes the editor buffer");
+  assert.equal(view.b.dirty, true);
+  assert.equal(created.length, 1);
+});
+
+test("local HTML tries Herdr Browser once on open; remote HTML never runs a local browser", async () => {
+  const attempts = [];
+  const { FilePreview, tasks, cx } = await loadView({
+    props: { uid: "html-auto", path: "/repo/index.html", root: "/repo" },
+    checking: false,
+    openHtmlPreview: async (...args) => { attempts.push(args); return { ok: false, message: "unavailable" }; },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  const auto = tasks.at(-1);
+  await auto(cx);
+  assert.deepEqual(attempts, [["/repo/index.html", null]]);
+  view.tick(cx);
+  assert.equal(attempts.length, 1);
+
+  const remoteCalls = [];
+  const remote = await loadView({
+    props: { uid: "html-remote", path: "/remote/index.html", on: "devbox" },
+    checking: false,
+    openHtmlPreview: async (...args) => { remoteCalls.push(args); return { ok: false }; },
+  });
+  init(new remote.FilePreview(), remote.cx);
+  assert.deepEqual(remoteCalls, []);
+});
+
+test("line, source preference, and restore key suppress automatic HTML browser launch", async () => {
+  for (const extra of [{ line: 4 }, { view: "source" }, { restoreKey: "restore-1" }]) {
+    const attempts = [];
+    const setup = await loadView({
+      props: { uid: `html-${Object.keys(extra)[0]}`, path: "/repo/index.html", root: "/repo", ...extra },
+      checking: false,
+      openHtmlPreview: async (...args) => { attempts.push(args); return { ok: true }; },
+    });
+    const view = new setup.FilePreview();
+    init(view, setup.cx);
+    assert.deepEqual(attempts, []);
+    assert.equal(setup.tasks.length, 1, "only the inherited command listener is scheduled");
+  }
+});
+
+test("the preview pane is the editor command target and publishes dirty cursor state", async () => {
+  const values = new Map([["ide.filetabs", { target: { tab: "tab-1", space: "space-1" } }]]);
+  let focused = "preview-pane";
+  const paneList = () => [
+    { pane: "preview-pane", mod: "wb-file-preview", tab: "tab-1" },
+    { pane: "editor-pane", mod: "ide-editor", tab: "tab-1" },
+  ];
+  const setup = await loadView({
+    props: { uid: "target", pane: "preview-pane", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+    values,
+    paneList,
+    focusedPane: () => ({ pane: focused }),
+    currentSpace: () => ({ id: "space-1", tabs: [{ id: "tab-1", active: true }] }),
+  });
+  const view = new setup.FilePreview();
+  init(view, setup.cx);
+  view.show(view.b, "# Heading");
+  view.b.state = "ready";
+  assert.equal(view.isTarget(), true);
+  view.b.code.set_value("# Changed");
+  view.tick(setup.cx);
+  assert.equal(values.get("ide.dirty").target, true);
+  assert.deepEqual(values.get("ide.cursor"), { uid: "target", line: 1, column: 1 });
+
+  focused = "editor-pane";
+  assert.equal(view.isTarget(), false);
+});
+
+test("preview preparation runs outside render and uses current Markdown text", async () => {
+  const prepared = [];
+  const requests = [];
+  const { FilePreview, cx, tasks } = await loadView({
+    props: { uid: "md-mermaid", path: "/repo/diagram.md", root: "/repo", rel: "diagram.md" },
+    prepareMarkdown: async (source, key) => { requests.push({ source, key }); return { source, key }; },
+    markdownBody: (args) => { prepared.push(args); return fakeElement().id(args.id).child(args.prepared?.source ?? args.text); },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# diagram\n\n```mermaid\ngraph TD\n A-->B\n```");
+  view.b.state = "ready";
+  view.body(view.b, theme);
+  assert.deepEqual(requests, [], "rendering does not launch asynchronous diagram work");
+
+  view.tick(cx);
+  view.tick(cx);
+  await Promise.all(tasks.slice(-1).map((task) => task(cx)));
+  view.body(view.b, theme);
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].key, "md-mermaid");
+  assert.equal(prepared.at(-1).text, view.b.code.value());
+  assert.equal(prepared.at(-1).prepared.key, "md-mermaid");
+  const taskCount = tasks.length;
+  view.command("preview", cx);
+  view.command("preview", cx);
+  view.body(view.b, theme);
+  assert.equal(tasks.length, taskCount, "a completed model is reused when returning to the same source");
+  assert.equal(requests.length, 1);
+});
+
+test("stale Mermaid preparation cannot replace the model for edited source", async () => {
+  const requests = [];
+  const resolvers = [];
+  const { FilePreview, tasks, cx } = await loadView({
+    props: { uid: "md-stale", path: "/repo/diagram.md", root: "/repo", rel: "diagram.md" },
+    prepareMarkdown: (source, key) => {
+      requests.push({ source, key });
+      return new Promise((resolve) => resolvers.push(resolve));
+    },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "```mermaid\ngraph TD\n A-->B\n```");
+  view.b.state = "ready";
+  view.tick(cx);
+  const oldTask = tasks.at(-1)(cx);
+
+  view.command("preview", cx);
+  view.b.code.set_value("```mermaid\ngraph TD\n A-->C\n```");
+  view.command("preview", cx);
+  const currentTask = tasks.at(-1)(cx);
+  assert.equal(requests.length, 2);
+
+  resolvers[1]({ marker: "current" });
+  await currentTask;
+  resolvers[0]({ marker: "stale" });
+  await oldTask;
+
+  assert.deepEqual(view.markdownPrepared, { marker: "current" });
+  assert.equal(view.markdownPreparedSource, "```mermaid\ngraph TD\n A-->C\n```");
+});
+
+test("ordinary Markdown avoids rescanning its buffer on every editor tick", async () => {
+  const requests = [];
+  const { FilePreview, cx } = await loadView({
+    props: { uid: "md-plain", path: "/repo/readme.md", root: "/repo", rel: "readme.md" },
+    prepareMarkdown: async (...args) => { requests.push(args); return null; },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Plain Markdown\n\nNo diagram fence here.");
+  view.b.state = "ready";
+  view.tick(cx);
+  const readsAfterFirstCheck = view.b.code.reads;
+  for (let i = 0; i < 10; i++) view.tick(cx);
+
+  assert.equal(view.b.code.reads, readsAfterFirstCheck);
+  assert.deepEqual(requests, []);
+});
+
+test("Markdown headings and relative links continue through the inherited link handler", async () => {
+  const values = new Map();
+  const { FilePreview, cx } = await loadView({
+    props: { uid: "md-links", path: "/repo/docs/readme.md", root: "/repo", rel: "docs/readme.md" }, values,
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Intro\n\n## Install\n\nRun it.");
+  view.b.state = "ready";
   const openedUrls = [];
 
-  preview.followLink("https://example.com/docs", { open_url: (url) => openedUrls.push(url) });
-  preview.followLink("#install", { open_url() {}, notify() {} });
-  preview.followLink("../guide.md", { open_url() {}, notify() {} });
+  view.followLink(view.b, "https://example.com/docs", { open_url: (url) => openedUrls.push(url) });
+  view.followLink(view.b, "#install", cx);
+  view.followLink(view.b, "../guide.md", cx);
 
   assert.deepEqual(openedUrls, ["https://example.com/docs"]);
-  assert.equal(preview.sectionAt, "# Intro\n\n".length);
-  assert.equal(preview.renderVersion, 3);
+  assert.equal(view.b.sectionAt, "# Intro\n\n".length);
   assert.equal(values.get("ide.open").path, "/repo/guide.md");
-  assert.equal(values.get("ide.open").preview, true);
-
-  preview.backToTop({ notify() {} });
-  assert.equal(preview.sectionAt, 0);
-  assert.equal(preview.renderVersion, 4);
-});
-
-test("opening remote HTML does not read it on the local machine", async () => {
-  const reads = [], opened = [];
-  const FilePreview = await loadView({
-    props: () => ({ uid: "html-view", path: "/remote/page.html", space: "space-1", on: "devbox" }),
-    readTextFile: async (...args) => { reads.push(args); return "<p>remote</p>"; },
-    openHtmlPreview: async (...args) => { opened.push(args); return { ok: false, message: "remote unsupported" }; },
-  });
-  const preview = new FilePreview();
-  const tasks = [];
-  preview.init(null, { spawn: (task) => tasks.push(task) });
-  await tasks[0]({ notify() {} });
-
-  assert.deepEqual(reads, []);
-  assert.deepEqual(opened, [["/remote/page.html", "devbox"]]);
-  assert.equal(preview.htmlState.browserResult.message, "remote unsupported");
 });

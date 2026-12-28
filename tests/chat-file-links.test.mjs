@@ -77,16 +77,25 @@ test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", a
   const wbSource = await readTextFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
   const comment = wbSource.indexOf("// Opens what ide.open asks for");
   const methodStart = wbSource.indexOf("  files(cx) {", comment);
-  const methodEnd = wbSource.indexOf("\n  // What the shown tab's file is", methodStart);
+  const methodEnd = wbSource.indexOf("\n  findInActiveFile() {", methodStart);
   assert.ok(comment >= 0 && methodStart > comment && methodEnd > methodStart);
+  const helpersStart = wbSource.indexOf("function filePathKey(");
+  const helpersEnd = wbSource.indexOf("const WARN_AT", helpersStart);
+  assert.ok(helpersStart >= 0 && helpersEnd > helpersStart);
+  const { filePathKey, sameFilePath } = new Function(
+    `${wbSource.slice(helpersStart, helpersEnd)}\nreturn { filePathKey, sameFilePath };`,
+  )();
   const makeFiles = new Function(
     "shared", "spaces", "setShared", "activeSpace", "run", "SHORTCUTS",
-    "FILETABS", "DIRTY", "OPEN", "GOTO", "pageLabel", "notify",
+    "FILETABS", "DIRTY", "OPEN", "GOTO", "CURSOR", "editorCommand",
+    "filePathKey", "sameFilePath", "pageLabel", "notify",
     `return ({ ${wbSource.slice(methodStart, methodEnd)} }).files;`,
   );
   const files = makeFiles(
     shared, () => [space], setShared, () => space, run, [],
-    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto", () => "changes", () => {},
+    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto", "ide.cursor",
+    () => {}, filePathKey, sameFilePath,
+    () => "changes", () => {},
   );
   const cx = { spawn: (fn) => openedTabs.push(fn), notify: () => {} };
   const ownerCalls = [];
@@ -103,6 +112,7 @@ test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", a
   const instance = {
     lastOpen: null,
     opening: false,
+    pendingFind: new Map(),
     syncActive() {},
     async doIt(name, args) { openedTabs.push([name, args]); tabNumber++; return { tab: `editor-${tabNumber}` }; },
   };

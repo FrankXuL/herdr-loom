@@ -194,7 +194,8 @@ async function assertInstalledState(
   assert.deepEqual(keys["layout:herdr-loom"], expectedLoom);
   assert.deepEqual(keys.global, initialKeys.global);
   assert.deepEqual(keys["layout:other"], initialKeys["layout:other"]);
-  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:herdr-loom", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat"]);
+  assert.deepEqual(keys["mod:wb-file-preview"], { "cmd-f": "wb-tabs.find_in_file" });
+  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:herdr-loom", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat", "mod:wb-file-preview"]);
   await assertConfigLinks(fixture);
 }
 

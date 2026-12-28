@@ -155,6 +155,7 @@ test("Herdr Loom binds Omni Search without changing other shortcuts", async () =
   assert.equal(keys["layout:herdr-loom"]["cmd-shift-f"], "wb-titlebar.search-content");
   assert.deepEqual(Object.fromEntries(Object.entries(keys).filter(([key]) => key.startsWith("mod:"))), {
     "mod:ide-editor": { "cmd-f": "ide-editor.find" },
+    "mod:wb-file-preview": { "cmd-f": "wb-tabs.find_in_file" },
     "mod:chat": { "cmd-f": "chat.find" },
     "mod:new-chat": {
       "cmd-enter": "new-chat.split-right",

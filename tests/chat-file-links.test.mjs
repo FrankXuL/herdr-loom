@@ -63,7 +63,7 @@ test("Chat file cards use the existing ide.open event shape and originating spac
   assert.equal(quartzOpenRequest("relative.ts", 1, null, { space: { id: "space-2" }, cwd: null }), null);
 });
 
-test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", async () => {
+test("Chat Markdown click reaches the actual wb-tabs file tab consumer", async () => {
   const values = new Map();
   const space = { id: "space-2", machine: "devbox", folder: "/workspace/project", active: false, tabs: [] };
   const commands = [], openedTabs = [];
@@ -77,7 +77,7 @@ test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", a
   const wbSource = await readTextFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
   const comment = wbSource.indexOf("// Opens what ide.open asks for");
   const methodStart = wbSource.indexOf("  files(cx) {", comment);
-  const methodEnd = wbSource.indexOf("\n  findInActiveFile() {", methodStart);
+  const methodEnd = wbSource.indexOf("\n  editorCommandForActiveFile(command) {", methodStart);
   assert.ok(comment >= 0 && methodStart > comment && methodEnd > methodStart);
   const helpersStart = wbSource.indexOf("function filePathKey(");
   const helpersEnd = wbSource.indexOf("const WARN_AT", helpersStart);
@@ -85,16 +85,17 @@ test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", a
   const { filePathKey, sameFilePath } = new Function(
     `${wbSource.slice(helpersStart, helpersEnd)}\nreturn { filePathKey, sameFilePath };`,
   )();
+  const isInlinePreviewFile = (path) => /\.(md|markdown|html?)$/i.test(path ?? "");
   const makeFiles = new Function(
     "shared", "spaces", "setShared", "activeSpace", "run", "SHORTCUTS",
-    "FILETABS", "DIRTY", "OPEN", "GOTO", "CURSOR", "editorCommand",
-    "filePathKey", "sameFilePath", "pageLabel", "notify",
+    "FILETABS", "DIRTY", "OPEN", "GOTO", "editorCommand",
+    "filePathKey", "sameFilePath", "isInlinePreviewFile", "pageLabel", "notify",
     `return ({ ${wbSource.slice(methodStart, methodEnd)} }).files;`,
   );
   const files = makeFiles(
     shared, () => [space], setShared, () => space, run, [],
-    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto", "ide.cursor",
-    () => {}, filePathKey, sameFilePath,
+    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto",
+    () => {}, filePathKey, sameFilePath, isInlinePreviewFile,
     () => "changes", () => {},
   );
   const cx = { spawn: (fn) => openedTabs.push(fn), notify: () => {} };
@@ -112,7 +113,6 @@ test("Chat Markdown click reaches the actual wb-tabs ide-editor tab consumer", a
   const instance = {
     lastOpen: null,
     opening: false,
-    pendingFind: new Map(),
     syncActive() {},
     async doIt(name, args) { openedTabs.push([name, args]); tabNumber++; return { tab: `editor-${tabNumber}` }; },
   };

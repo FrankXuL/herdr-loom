@@ -19,7 +19,8 @@
     "cmd-f": "ide-editor.find"
   },
   "mod:wb-file-preview": {
-    "cmd-f": "wb-tabs.find_in_file"
+    "cmd-f": "wb-tabs.find_in_file",
+    "cmd-s": "wb-tabs.save_file"
   },
   "mod:chat": {
     "cmd-f": "chat.find"

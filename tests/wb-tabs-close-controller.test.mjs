@@ -314,6 +314,30 @@ test("8. closePane closes only the pane in a split tab, and replaces last single
   assert.equal(isHomeTab(h.state.spaces[0].tabs[0].id, h.state.panes), true);
 });
 
+test("a dirty wb-file-preview split pane prompts before it closes", async () => {
+  const h = makeHarness({
+    spaces: [{ id: "s1", active: true, tabs: [{ id: "t1", active: true }] }],
+    panes: [
+      { pane: "p-terminal", tab: "t1", focused: false },
+      { pane: "p-preview", tab: "t1", mod: "wb-file-preview", focused: true },
+    ],
+    shared: {
+      "ide.filetabs": { previewUid: { tab: "t1", space: "s1", kind: "file", path: "/repo/guide.md" } },
+      "ide.dirty": { previewUid: true },
+    },
+  });
+
+  const result = await h.controller.closePane("p-preview");
+  assert.deepEqual(result, { action: "prompt-dirty", uid: "previewUid", tabId: "t1", pane: "p-preview" });
+  assert.deepEqual(h.calls.openOverlay[0], {
+    mod: "wb-tab-menu",
+    kind: "dialog",
+    width: 400,
+    props: { mode: "close", uid: "previewUid", tab: "t1", pane: "p-preview", space: "s1", name: "guide.md" },
+  });
+  assert.equal(h.calls.run.length, 0);
+});
+
 test("9. dirty file tab prompts wb-tab-menu, handles save/revert completion, and preserves tab if save fails", async () => {
   const h = makeHarness({
     spaces: [{ id: "s1", active: true, tabs: [{ id: "t1", active: true }] }],

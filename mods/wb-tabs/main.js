@@ -6,7 +6,6 @@ import { blockedCount } from "./blocked.js";
 import { GROUP_ICON, groupTabPanes, isGroupTab, groupTabStatus, groupTabTitle, liveGroups, noteGroups } from "./groups.js";
 import { project, activeSpace, relTo, languageName, fileTint, editorCommand, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
 import { createCloseController, isHomeTab } from "./close-controller.js";
-import { fileTabLabel } from "./file-label.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -25,6 +24,10 @@ function filePathKey(path, on) {
 function sameFilePath(a, b, on) {
   if (a === b || on != null) return a === b;
   return filePathKey(a, on) === filePathKey(b, on);
+}
+
+function isInlinePreviewFile(path) {
+  return typeof path === "string" && /\.(md|markdown|html?)$/i.test(path);
 }
 
 const WARN_AT = 10; // percent left
@@ -53,14 +56,13 @@ const pageIcon = (ref) => `mods/ide-explorer/icons/${ref.startsWith("compare:") 
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
-    this.pendingFind = new Map();
     this.opened = shared("trio.open")?.at;
     // From a timer, not render: work started while drawing never runs.
     cx.timer.every(400, (cx) => this.takeRequest(cx));
     this.usage = {};
     this.loadUsage(cx);
     cx.timer.every(60000, (cx) => this.loadUsage(cx));
-    // File sources and rendered previews open as Herdr tabs next to terminals and agents.
+    // File editors open as Herdr tabs next to terminals and agents.
     this.lastOpen = shared(OPEN)?.at;
     this.hoverTab = null;
     cx.timer.every(150, (cx) => this.files(cx));
@@ -88,6 +90,7 @@ export default class Tabs extends View {
           const c = await nextCommand();
           if (c === "new_space") this.newSpace(cx);
           else if (c === "find_in_file") this.findInActiveFile();
+          else if (c === "save_file") this.saveInActiveFile();
           else if (c === "close_tab") cx.spawn(async (cx) => { await this.closer.closeActiveTab(); cx.notify(); });
           else if (c === "close_pane") cx.spawn(async (cx) => { await this.closer.closePane(null); cx.notify(); });
           else if (c === "close_request") cx.spawn(async (cx) => { await this.closer.tick(); cx.notify(); });
@@ -261,9 +264,9 @@ export default class Tabs extends View {
       action: { name: "layout.select", args: { stack: "sidebar", child: "view-git" } } });
   }
 
-  // Opens what ide.open asks for. `view` selects rendered or source content; `preview`
-  // still means a temporary tab, so a rendered preview can be either temporary or pinned.
-  // A temporary open replaces the previous clean temporary tab in place.
+  // Opens what ide.open asks for. Inline files share one editor tab; view only seeds
+  // the new editor's initial state. Temporary file opens replace the previous clean
+  // temporary file tab in place.
   files(cx) {
     const reg = shared(FILETABS) ?? {}, dirty = shared(DIRTY) ?? {}, all = spaces();
     // Forget tabs that were closed; pin previews that got edited.
@@ -277,18 +280,6 @@ export default class Tabs extends View {
       if (next) setShared(FILETABS, next);
     }
     this.syncActive();
-    const selectedSpace = activeSpace(), selectedTab = selectedSpace?.tabs.find((tab) => tab.active)?.id;
-    for (const [uid, command] of this.pendingFind) {
-      const entry = (shared(FILETABS) ?? {})[uid];
-      if (!entry || !spaces().some((s) => s.id === entry.space && s.tabs.some((tab) => tab.id === entry.tab))) {
-        this.pendingFind.delete(uid);
-      } else if (selectedSpace?.id !== entry.space || selectedTab && selectedTab !== entry.tab) {
-        this.pendingFind.delete(uid);
-      } else if (shared(CURSOR)?.uid === uid) {
-        this.pendingFind.delete(uid);
-        editorCommand(command, uid);
-      }
-    }
     const launch = shared("ide.launch");
     if (launch && launch.at !== this.launchAt) { this.launchAt = launch.at; const sc = SHORTCUTS.find((x) => x.name === launch.name); if (sc) this.goTo(sc.name, sc.command, cx); }
     const sp = activeSpace();
@@ -301,50 +292,40 @@ export default class Tabs extends View {
     if (!space || !req.path) return;
     const kind = req.kind ?? "file", ref = kind === "diff" || kind === "changes" ? req.ref ?? "" : "", on = req.on ?? null;
     const path = filePathKey(req.path, on);
-    const view = kind === "file" && !req.line && req.view !== "source" && /\.(md|markdown|html?)$/i.test(path)
-      ? "rendered" : "source";
-    const hit = Object.entries(reg).find(([, e]) => e.space === space.id && space.tabs.some((t) => t.id === e.tab) && e.kind === kind && (e.view ?? "source") === view && sameFilePath(e.path, path, on) && (e.ref ?? "") === ref && (e.on ?? null) === on);
-    const sendAfterOpenCommand = (uid, opening = false) => {
-      if (!req.afterOpenCommand) return;
-      if (req.afterOpenCommand === "goto_line") { run("wb-titlebar.search-line"); return; }
-      const send = () => editorCommand(req.afterOpenCommand, uid);
-      if (opening && ["find", "find_replace"].includes(req.afterOpenCommand)) {
-        this.pendingFind.set(uid, req.afterOpenCommand);
-      }
-      else send();
-    };
-    const closed = new Set();
-    const closeTemporaryTab = (targetTab, openedTab, sameRenderedFile = false) => {
-      if (!targetTab || targetTab === openedTab || closed.has(targetTab)) return;
+    const inline = kind === "file" && isInlinePreviewFile(path);
+    const view = inline ? (req.view === "source" || req.line ? "source" : "rendered") : "source";
+    const hit = Object.entries(reg).find(([, e]) => e.space === space.id && space.tabs.some((t) => t.id === e.tab) && e.kind === kind && sameFilePath(e.path, path, on) && (e.ref ?? "") === ref && (e.on ?? null) === on);
+    const closeTemporaryTab = (targetTab, openedTab) => {
+      if (!targetTab || targetTab === openedTab) return;
       const currentReg = shared(FILETABS) ?? {}, currentDirty = shared(DIRTY) ?? {};
       const found = Object.entries(currentReg).find(([, e]) => e.tab === targetTab && e.space === space.id);
       const currentSpace = spaces().find((s) => s.id === space.id);
       if (!found || !found[1].preview || currentDirty[found[0]] || !currentSpace?.tabs.some((t) => t.id === targetTab)) return;
-      if (sameRenderedFile && (found[1].view !== "rendered" || !sameFilePath(found[1].path, path, on) || (found[1].on ?? null) !== on)) return;
-      closed.add(targetTab);
       run("tab.close", { id: targetTab, confirmed: true });
     };
-    const closeRequestedPreview = (openedTab) => closeTemporaryTab(req.closeAfterOpenTab, openedTab, true);
     if (!space.active) run("space.select", { id: space.id });
     if (hit) {
       const [uid, e] = hit;
       if (!req.preview && e.preview) setShared(FILETABS, { ...reg, [uid]: { ...e, preview: false } });
       run("tab.select", { id: e.tab });
       if (req.line) setShared(GOTO, { uid, line: req.line, column: req.column ?? 1, at: `${Date.now()}-${Math.random()}` });
-      sendAfterOpenCommand(uid);
-      closeRequestedPreview(e.tab);
       return;
     }
     const prev = req.preview ? Object.entries(reg).find(([u, e]) => e.space === space.id && e.preview && !dirty[u] && space.tabs.some((t) => t.id === e.tab)) : null;
     const uid = `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const name = path.split("/").pop();
     const label = kind === "changes" ? pageLabel(ref) : kind !== "diff" ? name : ref.startsWith("commit:") ? `${name} @${ref.slice(7, 14)}` : ref.startsWith("base:") ? `${name} ↔ ${ref.slice(5)}` : ref.startsWith("turn:") ? `${name} (agent turn)` : `${name} (diff)`;
-    const entry = { space: space.id, kind, view, path, on, rel: req.rel ?? null, root: req.root ?? null, ref, preview: Boolean(req.preview) };
+    const entry = { space: space.id, kind, path, on, rel: req.rel ?? null, root: req.root ?? null, ref, preview: Boolean(req.preview) };
     this.opening = true;
     cx.spawn(async (cx) => {
       try {
-        const mod = kind === "changes" ? "ide-changes" : view === "rendered" ? "wb-file-preview" : "ide-editor";
-        const made = await this.doIt("tab.new", { name: label, space: space.id, mod, props: { uid, ...entry, line: req.line ?? null, column: req.column ?? null } });
+        const mod = kind === "changes" ? "ide-changes" : inline ? "wb-file-preview" : "ide-editor";
+        const made = await this.doIt("tab.new", {
+          name: label,
+          space: space.id,
+          mod,
+          props: { uid, ...entry, line: req.line ?? null, column: req.column ?? null, ...(inline ? { view } : {}) },
+        });
         if (!made?.tab) throw new Error("Herdr did not return the opened tab");
         setShared(FILETABS, { ...(shared(FILETABS) ?? {}), [uid]: { ...entry, tab: made.tab } });
         // Files always go after every other tab, so cmd-1..4 keep meaning the accounts.
@@ -352,36 +333,26 @@ export default class Tabs extends View {
         const index = prev ? tabsNow.findIndex((t) => t.id === prev[1].tab) : -1;
         run("tab.move", { id: made.tab, index: index >= 0 ? index + 1 : tabsNow.length });
         run("tab.select", { id: made.tab });
-        sendAfterOpenCommand(uid, true);
         if (prev) closeTemporaryTab(prev[1].tab, made.tab);
-        closeRequestedPreview(made.tab);
       } catch (e) { notify({ title: `Could not open ${name}`, body: String(e.message ?? e), level: "error" }); }
       finally { this.opening = false; cx.notify(); }
     });
   }
 
-  findInActiveFile() {
+  editorCommandForActiveFile(command) {
     const space = activeSpace();
     const tab = space?.tabs.find((item) => item.active);
     const hit = Object.entries(shared(FILETABS) ?? {}).find(([, entry]) => entry.space === space?.id && entry.tab === tab?.id);
     if (!hit || hit[1].kind !== "file") return;
-    const [uid, entry] = hit;
-    if ((entry.view ?? "source") !== "rendered") {
-      editorCommand("find", uid);
-      return;
-    }
-    setShared(OPEN, {
-      space: entry.space,
-      kind: "file",
-      path: entry.path,
-      on: entry.on,
-      root: entry.root,
-      rel: entry.rel,
-      view: "source",
-      closeAfterOpenTab: entry.tab,
-      afterOpenCommand: "find",
-      at: `${Date.now()}-${Math.random()}`,
-    });
+    editorCommand(command, hit[0]);
+  }
+
+  findInActiveFile() {
+    this.editorCommandForActiveFile("find");
+  }
+
+  saveInActiveFile() {
+    this.editorCommandForActiveFile("save");
   }
 
   // What the shown tab's file is, for the title bar, status bar and Explorer.
@@ -391,7 +362,7 @@ export default class Tabs extends View {
     const tab = space.tabs.find((t) => t.active);
     const reg = shared(FILETABS) ?? {}, dirty = shared(DIRTY) ?? {};
     const hit = Object.entries(reg).find(([, e]) => e.tab === tab?.id);
-    const value = hit ? { uid: hit[0], tab: hit[1].tab, kind: hit[1].kind, view: hit[1].view ?? "source", path: hit[1].path, on: hit[1].on, rel: hit[1].rel ?? relTo(project()?.path, hit[1].path), language: hit[1].kind === "diff" ? "Diff" : languageName(hit[1].path.split("/").pop()), dirty: Boolean(dirty[hit[0]]) } : null;
+    const value = hit ? { uid: hit[0], tab: hit[1].tab, kind: hit[1].kind, path: hit[1].path, on: hit[1].on, rel: hit[1].rel ?? relTo(project()?.path, hit[1].path), language: hit[1].kind === "diff" ? "Diff" : languageName(hit[1].path.split("/").pop()), dirty: Boolean(dirty[hit[0]]) } : null;
     const was = shared(ACTIVE)?.[space.id] ?? null;
     if (JSON.stringify(was) !== JSON.stringify(value)) {
       setShared(ACTIVE, { ...(shared(ACTIVE) ?? {}), [space.id]: value });
@@ -441,7 +412,7 @@ export default class Tabs extends View {
       cx.spawn(async (cx) => { await this.closer.closeTab(tabId); cx.notify(); });
     };
     const fileItem = (c, i, [uid, e]) => {
-      const name = e.path.split("/").pop(), label = fileTabLabel(e, c.name), isDirty = Boolean(dirty[uid]), hovered = this.hoverTab === c.id;
+      const name = e.path.split("/").pop(), isDirty = Boolean(dirty[uid]), hovered = this.hoverTab === c.id;
       return h_flex().id(`tab-${c.id}`).pl(10).pr(5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
         .when(c.active, lit)
         .when(!c.active, el => el.text_color(t.muted).hover(s => s.bg(t.hover)))
@@ -457,7 +428,7 @@ export default class Tabs extends View {
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "wb-tab-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { mode: "file", uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root ?? project()?.path ?? null, dirty: isDirty } }); })
         .child(e.kind === "changes" ? svg(pageIcon(e.ref)).size(12).flex_none().text_color(t.accent)
           : e.kind === "diff" ? svg("mods/workspace-chrome/git-compare.svg").size(12).flex_none().text_color(t.blocked) : div().size(8).flex_none().rounded(2).bg(fileTint(name, t)))
-        .child(div().max_w(200).truncate().when(Boolean(e.preview), el => el.italic()).child(label))
+        .child(div().max_w(200).truncate().when(Boolean(e.preview), el => el.italic()).child(c.name))
         .child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
           .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
           .child(isDirty && !hovered ? div().size(7).rounded(7).bg(c.active ? t.foreground : t.muted) : (c.active || hovered) ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div()));

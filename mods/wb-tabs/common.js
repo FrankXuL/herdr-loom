@@ -7,13 +7,13 @@
 import { spaces, panes, shared, setShared, exec, run } from "herdr";
 
 export const ROOTS = "ide.roots";    // { [spaceId]: { path, on } }
-export const OPEN = "ide.open";      // { space, kind, path, on, root?, rel?, line?, view?, preview?, closeAfterOpenTab?, afterOpenCommand?, at }
+export const OPEN = "ide.open";      // { space, kind, path, on, root?, rel?, line?, column?, view?, preview?, at }
 export const ACTIVE = "ide.active";  // { [spaceId]: { kind, path, on, rel, language } | null }
 export const TABS = "ide.tabs";      // { [spaceId]: { files: [descriptor], active } }
 export const FS = "ide.fs";          // { kind: "moved" | "removed", from?, to?, path?, at }
 export const SCM = "ide.scm";        // { [spaceId]: { count, branch, ahead, behind } }
 export const CMD = "ide.editor.cmd"; // { command, id: uid, at }: commands for one editor pane
-export const FILETABS = "ide.filetabs"; // { uid: { tab, space, kind, view, path, on, rel, root, ref, preview } }
+export const FILETABS = "ide.filetabs"; // { uid: { tab, space, kind, path, on, rel, root, ref, preview } }
 export const DIRTY = "ide.dirty";      // { uid: true } while an editor has unsaved edits
 export const GOTO = "ide.goto";        // { uid, line, column, at }: move an open editor's cursor
 

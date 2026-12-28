@@ -174,7 +174,7 @@ export function createCloseController({
     const tabPanes = allPanes.filter((p) => p.tab === pane.tab);
     if (tabPanes.length <= 1) return closeTab(pane.tab, { skipDirtyCheck });
 
-    if (!skipDirtyCheck && pane.mod === "ide-editor") {
+    if (!skipDirtyCheck && ["ide-editor", "wb-file-preview"].includes(pane.mod)) {
       const dirty = findDirtyFile(pane.tab);
       if (dirty) {
         const space = (spaces() ?? []).find((s) => s.tabs?.some((t) => t.id === pane.tab));

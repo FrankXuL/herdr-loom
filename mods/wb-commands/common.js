@@ -7,7 +7,7 @@
 import { spaces, panes, shared, setShared, exec, run } from "herdr";
 
 export const ROOTS = "ide.roots";    // { [spaceId]: { path, on } }
-export const OPEN = "ide.open";      // { space, kind, path, on, root?, rel?, line?, preview?, focus?, at }
+export const OPEN = "ide.open";      // { space, kind, path, on, root?, rel?, line?, column?, view?, preview?, at }
 export const ACTIVE = "ide.active";  // { [spaceId]: { kind, path, on, rel, language } | null }
 export const TABS = "ide.tabs";      // { [spaceId]: { files: [descriptor], active } }
 export const FS = "ide.fs";          // { kind: "moved" | "removed", from?, to?, path?, at }

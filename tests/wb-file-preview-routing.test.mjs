@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { openChatMarkdownLink, quartzOpenRequest } from "../mods/chat/file-links.js";
-import { fileTabLabel } from "../mods/wb-tabs/file-label.js";
 
 async function makeHarness({ onNewTab } = {}) {
   const values = new Map();
@@ -24,28 +23,44 @@ async function makeHarness({ onNewTab } = {}) {
   const pathHelpersStart = source.indexOf("function filePathKey(");
   const pathHelpersEnd = source.indexOf("const WARN_AT", pathHelpersStart);
   assert.ok(pathHelpersStart >= 0 && pathHelpersEnd > pathHelpersStart);
-  const { filePathKey, sameFilePath } = new Function(`${source.slice(pathHelpersStart, pathHelpersEnd)}\nreturn { filePathKey, sameFilePath };`)();
-  const start = source.indexOf("  files(cx) {");
-  const nextMethod = source.indexOf("  findInActiveFile() {", start);
-  const end = source.lastIndexOf("\n  }", nextMethod);
-  assert.ok(start >= 0 && nextMethod > start && end > start);
-  const editorCommand = (command, id = null) => setShared("ide.editor.cmd", { command, id, at: `editor-${requests.length + 1}` });
+  const { filePathKey, sameFilePath, isInlinePreviewFile } = new Function(
+    source.slice(pathHelpersStart, pathHelpersEnd) + "\nreturn { filePathKey, sameFilePath, isInlinePreviewFile };",
+  )();
+  const filesStart = source.indexOf("  files(cx) {");
+  const commandStart = source.indexOf("  editorCommandForActiveFile(command) {", filesStart);
+  const findStart = source.indexOf("  findInActiveFile() {", filesStart);
+  assert.ok(filesStart >= 0 && commandStart > filesStart && findStart > commandStart);
+  const method = (start, next) => {
+    const end = source.lastIndexOf("\n  }", next);
+    assert.ok(start >= 0 && end > start);
+    return source.slice(start, end + 4);
+  };
+  const editorCommand = (command, id = null) => setShared("ide.editor.cmd", { command, id, at: "editor-" + (requests.length + 1) });
   const files = new Function(
     "shared", "spaces", "setShared", "activeSpace", "run", "SHORTCUTS",
-    "FILETABS", "DIRTY", "OPEN", "GOTO", "CURSOR", "editorCommand", "filePathKey", "sameFilePath", "pageLabel", "notify",
-    `return ({ ${source.slice(start, end + 4)} }).files;`,
+    "FILETABS", "DIRTY", "OPEN", "GOTO", "editorCommand", "filePathKey", "sameFilePath",
+    "isInlinePreviewFile", "pageLabel", "notify",
+    "return ({ " + method(filesStart, commandStart) + " }).files;",
   )(
     shared, () => [space], setShared, () => space, run, [],
-    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto", "ide.cursor", editorCommand, filePathKey, sameFilePath, () => "changes", () => {},
+    "ide.filetabs", "ide.dirty", "ide.open", "ide.goto", editorCommand,
+    filePathKey, sameFilePath, isInlinePreviewFile, () => "changes", () => {},
   );
-  const findStart = source.indexOf("  findInActiveFile() {");
-  const syncStart = source.indexOf("  syncActive() {", findStart);
-  const findEnd = source.lastIndexOf("\n  }", syncStart);
-  assert.ok(findStart >= 0 && syncStart > findStart && findEnd > findStart);
+  const saveStart = source.indexOf("  saveInActiveFile() {", findStart);
+  const syncStart = source.indexOf("  syncActive() {", saveStart);
+  assert.ok(commandStart > filesStart && findStart > commandStart && saveStart > findStart && syncStart > saveStart);
+  const editorCommandForActiveFile = new Function(
+    "shared", "activeSpace", "FILETABS", "editorCommand",
+    "return ({ " + method(commandStart, findStart) + " }).editorCommandForActiveFile;",
+  )(shared, () => space, "ide.filetabs", editorCommand);
   const findInActiveFile = new Function(
-    "shared", "activeSpace", "setShared", "OPEN", "FILETABS", "editorCommand",
-    `return ({ ${source.slice(findStart, findEnd + 4)} }).findInActiveFile;`,
-  )(shared, () => space, setShared, "ide.open", "ide.filetabs", editorCommand);
+    "shared", "activeSpace", "FILETABS", "editorCommand",
+    "return ({ " + method(findStart, saveStart) + " }).findInActiveFile;",
+  )(shared, () => space, "ide.filetabs", editorCommand);
+  const saveInActiveFile = new Function(
+    "shared", "activeSpace", "FILETABS", "editorCommand",
+    "return ({ " + method(saveStart, syncStart) + " }).saveInActiveFile;",
+  )(shared, () => space, "ide.filetabs", editorCommand);
   const explorerSource = await readFile(new URL("../mods/ide-explorer/main.js", import.meta.url), "utf8");
   const activateStart = explorerSource.indexOf("  activate(item, cx, pin = false) {");
   const keyStart = explorerSource.indexOf("\n  key(e, cx) {", activateStart);
@@ -53,18 +68,18 @@ async function makeHarness({ onNewTab } = {}) {
   assert.ok(activateStart >= 0 && keyStart > activateStart && activateEnd > activateStart);
   let explorerOpenCount = 0;
   const activate = new Function(
-    "openInEditor", `return ({ ${explorerSource.slice(activateStart, activateEnd + 4)} }).activate;`,
+    "openInEditor", "return ({ " + explorerSource.slice(activateStart, activateEnd + 4) + " }).activate;",
   )((what) => values.set("ide.open", {
-    space: space.id, kind: "file", ...what, at: `explorer-${++explorerOpenCount}`,
+    space: space.id, kind: "file", ...what, at: "explorer-" + (++explorerOpenCount),
   }));
   const instance = {
     lastOpen: null,
     opening: false,
-    pendingFind: new Map(),
+    editorCommandForActiveFile(command) { return editorCommandForActiveFile.call(this, command); },
     syncActive() {},
     async doIt(name, args) {
       created.push([name, args]);
-      const tab = `opened-${created.length}`;
+      const tab = "opened-" + created.filter(([command]) => command === "tab.new").length;
       if (name === "tab.new") {
         onNewTab?.({ args, tab, values, setShared });
         space.tabs.push({ id: tab, active: false, name: args.name });
@@ -78,7 +93,7 @@ async function makeHarness({ onNewTab } = {}) {
     while (pending.length) await pending.shift()(cx);
   };
   const poll = () => files.call(instance, cx);
-  const openLink = (url, at = `chat-${requests.length + 1}`) => openChatMarkdownLink(url, {
+  const openLink = (url, at = "chat-" + (requests.length + 1)) => openChatMarkdownLink(url, {
     cwd: "/workspace/project", home: null,
   }, {
     openFile: (path, line, column) => {
@@ -87,252 +102,236 @@ async function makeHarness({ onNewTab } = {}) {
         space, cwd: "/workspace/project", home: null, at,
       }));
     },
-    openUrl: (href) => assert.fail(`file link unexpectedly opened as URL: ${href}`),
+    openUrl: (href) => assert.fail("file link unexpectedly opened as URL: " + href),
   });
   const openExplorer = (path) => activate.call({ cursor: null, on: null }, {
     dir: false,
     abs: path,
-    path: path.startsWith(`${space.folder}/`) ? path.slice(space.folder.length + 1) : path,
+    path: path.startsWith(space.folder + "/") ? path.slice(space.folder.length + 1) : path,
   }, null);
   const request = (value) => values.set("ide.open", { space: space.id, kind: "file", on: null, ...value });
-  return { values, space, commands, created, requests, flush, poll, openLink, openExplorer, findInActiveFile: () => findInActiveFile.call(instance), request };
+  return {
+    values, space, commands, created, requests, flush, poll, openLink, openExplorer, request,
+    findInActiveFile: () => findInActiveFile.call(instance),
+    saveInActiveFile: () => saveInActiveFile.call(instance),
+  };
 }
 
-test("Chat Markdown links without a line open a rendered preview through wb-tabs", async () => {
+test("Markdown and HTML files open in one wb-file-preview route with rendered as the initial view", async () => {
+  for (const ext of ["md", "markdown", "html", "htm"]) {
+    const harness = await makeHarness();
+    harness.request({ path: "/workspace/project/notes/guide." + ext, at: "open-" + ext });
+    await harness.flush();
+
+    const creation = harness.created.find(([name]) => name === "tab.new");
+    assert.ok(creation, ext);
+    assert.equal(creation[1].mod, "wb-file-preview", ext);
+    assert.equal(creation[1].props.view, "rendered", ext);
+    assert.equal(creation[1].props.line, null, ext);
+    assert.equal(Object.values(harness.values.get("ide.filetabs")).length, 1, ext);
+    assert.equal(Object.values(harness.values.get("ide.filetabs"))[0].view, undefined, ext);
+  }
+});
+
+test("an explicit source or line request remains in wb-file-preview and keeps line and column", async () => {
+  for (const ext of ["md", "markdown", "html", "htm"]) {
+    const harness = await makeHarness();
+    harness.request({
+      path: "/workspace/project/notes/guide." + ext,
+      view: "source",
+      line: 9,
+      column: 3,
+      at: "source-" + ext,
+    });
+    await harness.flush();
+
+    const creation = harness.created.find(([name]) => name === "tab.new");
+    assert.ok(creation, ext);
+    assert.equal(creation[1].mod, "wb-file-preview", ext);
+    assert.equal(creation[1].props.view, "source", ext);
+    assert.equal(creation[1].props.line, 9, ext);
+    assert.equal(creation[1].props.column, 3, ext);
+  }
+
+  const otherFile = await makeHarness();
+  otherFile.request({ path: "/workspace/project/src/main.ts", line: 9, at: "source-ts" });
+  await otherFile.flush();
+  assert.equal(otherFile.created.find(([name]) => name === "tab.new")[1].mod, "ide-editor");
+});
+
+test("Chat Markdown links open rendered previews, and /./ reuses the same tab", async () => {
   const harness = await makeHarness();
   harness.openLink("./notes/README.MARKDOWN");
   await harness.flush();
 
   assert.deepEqual(harness.requests, [["/workspace/project/./notes/README.MARKDOWN", null, null]]);
-  const creation = harness.created.find((item) => item[0] === "tab.new");
-  assert.ok(creation);
-  assert.equal(creation[1].mod, "wb-file-preview");
-  assert.equal(creation[1].props.view, "rendered");
-  assert.equal(creation[1].props.line, null);
-});
+  const first = harness.created.find(([name]) => name === "tab.new");
+  assert.ok(first);
+  assert.equal(first[1].mod, "wb-file-preview");
+  assert.equal(first[1].props.view, "rendered");
 
-test("Chat links with /./ reuse the Markdown preview first opened by Explorer", async () => {
-  const harness = await makeHarness();
-  harness.openExplorer("/workspace/project/notes/guide.md");
+  const entry = Object.values(harness.values.get("ide.filetabs"))[0];
+  harness.openExplorer("/workspace/project/notes/README.MARKDOWN");
   await harness.flush();
-  const preview = Object.values(harness.values.get("ide.filetabs"))[0];
-  assert.equal(preview.view, "rendered");
-
-  harness.openLink("./notes/guide.md");
-  await harness.flush();
-
   assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 1);
-  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === preview.tab));
+  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === entry.tab));
 });
 
-test("Chat line links with /./ reuse the source editor after Explorer's View Source flow", async () => {
+test("Chat #L9 links reuse the preview UID and publish a real GOTO", async () => {
   const harness = await makeHarness();
   harness.openExplorer("/workspace/project/notes/guide.md");
   await harness.flush();
-  const preview = Object.values(harness.values.get("ide.filetabs"))[0];
-  harness.request({ path: preview.path, view: "source", closeAfterOpenTab: preview.tab, at: "source-1" });
-  await harness.flush();
-  const [uid, source] = Object.entries(harness.values.get("ide.filetabs")).find(([, entry]) => entry.view === "source");
+  const [uid, entry] = Object.entries(harness.values.get("ide.filetabs"))[0];
+  assert.equal(harness.created[0][1].mod, "wb-file-preview");
 
   harness.openLink("./notes/guide.md#L9");
   await harness.flush();
 
-  assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 2);
+  assert.deepEqual(harness.requests, [["/workspace/project/./notes/guide.md", 9, null]]);
+  assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 1);
   assert.equal(harness.values.get("ide.goto").uid, uid);
   assert.equal(harness.values.get("ide.goto").line, 9);
-  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === source.tab));
+  assert.equal(harness.values.get("ide.goto").column, 1);
+  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === entry.tab));
 });
 
-test("/./ is deduplicated only for local absolute paths while /../ and remote paths stay distinct", async () => {
+test("/./ is equivalent only for local absolute paths; /../ and remote paths stay distinct", async () => {
   const harness = await makeHarness();
-  harness.request({ path: "/workspace/project/a/../notes/guide.md", view: "source", at: "dot-dot-1" });
+  harness.request({ path: "/workspace/project/a/../notes/guide.md", at: "dot-dot-1" });
   await harness.flush();
-  harness.request({ path: "/workspace/project/notes/guide.md", view: "source", at: "dot-dot-2" });
+  harness.request({ path: "/workspace/project/notes/guide.md", at: "dot-dot-2" });
   await harness.flush();
   assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 2);
 
-  harness.request({ path: "/workspace/project/./notes/guide.md", view: "source", on: "devbox", at: "remote-dot-1" });
+  harness.request({ path: "/workspace/project/./notes/remote.md", on: "devbox", at: "remote-dot-1" });
   await harness.flush();
-  harness.request({ path: "/workspace/project/notes/guide.md", view: "source", on: "devbox", at: "remote-dot-2" });
+  harness.request({ path: "/workspace/project/notes/remote.md", on: "devbox", at: "remote-dot-2" });
   await harness.flush();
   assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 4);
 });
 
-test("an explicit Markdown line link opens the source editor with its line", async () => {
-  const harness = await makeHarness();
-  harness.openLink("./notes/README.md#L9");
-  await harness.flush();
-
-  assert.deepEqual(harness.requests, [["/workspace/project/./notes/README.md", 9, null]]);
-  const creation = harness.created.find((item) => item[0] === "tab.new");
-  assert.equal(creation?.[1].mod, "ide-editor");
-  assert.equal(creation?.[1].props.view, "source");
-  assert.equal(creation?.[1].props.line, 9);
-});
-
-test("Find waits for the newly opened source editor's cursor-ready signal", async () => {
-  const harness = await makeHarness();
-  harness.request({ path: "/workspace/project/notes/guide.md", view: "source", afterOpenCommand: "find", at: "find-1" });
-  await harness.flush();
-  const uid = Object.keys(harness.values.get("ide.filetabs"))[0];
-
-  assert.equal(harness.values.get("ide.editor.cmd"), undefined);
-  harness.values.set("ide.cursor", { uid, line: 1, column: 1 });
-  await harness.poll();
-
-  assert.equal(harness.values.get("ide.editor.cmd").command, "find");
-  assert.equal(harness.values.get("ide.editor.cmd").id, uid);
-});
-
-test("the preview shortcut dispatches Find through View Source or the active source editor", async () => {
-  const keys = JSON.parse(await readFile(new URL("../keys.json", import.meta.url), "utf8"));
-  assert.equal(keys["mod:wb-file-preview"]["cmd-f"], "wb-tabs.find_in_file");
-
-  const harness = await makeHarness();
-  harness.request({ path: "/workspace/project/notes/guide.md", view: "source", at: "find-source" });
-  await harness.flush();
-  const [uid] = Object.entries(harness.values.get("ide.filetabs"))[0];
-  harness.findInActiveFile();
-  assert.equal(harness.values.get("ide.editor.cmd").command, "find");
-  assert.equal(harness.values.get("ide.editor.cmd").id, uid);
-
-  const previewHarness = await makeHarness();
-  previewHarness.openExplorer("/workspace/project/notes/guide.md");
-  await previewHarness.flush();
-  const preview = Object.values(previewHarness.values.get("ide.filetabs"))[0];
-  previewHarness.findInActiveFile();
-  const request = previewHarness.values.get("ide.open");
-  assert.equal(request.view, "source");
-  assert.equal(request.closeAfterOpenTab, preview.tab);
-  assert.equal(request.afterOpenCommand, "find");
-});
-
-test("Go to line is sent directly to the titlebar after the source tab opens", async () => {
-  const harness = await makeHarness();
-  harness.request({ path: "/workspace/project/notes/guide.md", view: "source", afterOpenCommand: "goto_line", at: "goto-line-1" });
-  await harness.flush();
-
-  assert.ok(harness.commands.some(([name]) => name === "wb-titlebar.search-line"));
-  assert.equal(harness.values.get("ide.editor.cmd"), undefined);
-});
-
-test("temporary tab state stays separate from Markdown rendering and reopening reuses its tab", async () => {
-  const harness = await makeHarness();
-  const request = { path: "/workspace/project/notes/guide.md", preview: true, at: "tree-1" };
-  harness.request(request);
-  await harness.flush();
-  const first = harness.created.find((item) => item[0] === "tab.new");
-
-  harness.request({ ...request, at: "tree-2" });
-  await harness.flush();
-
-  assert.equal(first?.[1].mod, "wb-file-preview");
-  assert.equal(first?.[1].props.view, "rendered");
-  assert.equal(first?.[1].props.preview, true);
-  assert.equal(harness.created.filter((item) => item[0] === "tab.new").length, 1);
-  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === "opened-1"));
-});
-
-test("file tab labels reveal rendered content independently of temporary tab state", () => {
-  assert.equal(fileTabLabel({ kind: "file", view: "rendered", preview: false, path: "/repo/guide.md" }, "guide.md"), "guide.md (Preview)");
-  assert.equal(fileTabLabel({ kind: "file", view: "source", preview: true, path: "/repo/main.ts" }, "main.ts"), "main.ts");
-});
-
-test("switching to source creates or reuses the editor before closing a clean temporary preview", async () => {
-  const harness = await makeHarness();
-  harness.request({ path: "/workspace/project/notes/guide.md", preview: true, at: "preview-1" });
-  await harness.flush();
-  const preview = Object.values(harness.values.get("ide.filetabs"))[0];
-
-  harness.request({ path: preview.path, view: "source", closeAfterOpenTab: preview.tab, at: "source-1" });
-  await harness.flush();
-
-  assert.equal(harness.created.filter((item) => item[0] === "tab.new").length, 2);
-  assert.equal(harness.created[1][1].mod, "ide-editor");
-  assert.ok(!harness.space.tabs.some((tab) => tab.id === preview.tab));
-  assert.equal(harness.commands.filter(([name, args]) => name === "tab.close" && args.id === preview.tab).length, 1);
-});
-
-test("switching to an existing dirty source editor preserves its draft and avoids another editor tab", async () => {
+test("a source-preference request does not split a preview tab", async () => {
   const harness = await makeHarness();
   const path = "/workspace/project/notes/guide.md";
-  harness.space.tabs.push({ id: "dirty-source", active: false, name: "guide.md" });
-  harness.values.set("ide.filetabs", {
-    dirtySource: { tab: "dirty-source", space: harness.space.id, kind: "file", view: "source", path, on: null, preview: false },
-  });
-  harness.values.set("ide.dirty", { dirtySource: true });
-  harness.request({ path, preview: true, at: "preview-dirty-1" });
+  harness.request({ path, preview: true, at: "preview-1" });
   await harness.flush();
-  const preview = Object.values(harness.values.get("ide.filetabs")).find((entry) => entry.view === "rendered");
+  const [uid, preview] = Object.entries(harness.values.get("ide.filetabs"))[0];
 
-  harness.request({ path, view: "source", closeAfterOpenTab: preview.tab, at: "source-dirty-1" });
+  harness.request({ path, view: "source", at: "source-1" });
   await harness.flush();
 
   assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 1);
-  assert.ok(harness.space.tabs.some((tab) => tab.id === "dirty-source"));
-  assert.ok(!harness.space.tabs.some((tab) => tab.id === preview.tab));
-  assert.equal(harness.values.get("ide.dirty").dirtySource, true);
+  assert.equal(Object.keys(harness.values.get("ide.filetabs")).length, 1);
+  assert.equal(harness.values.get("ide.filetabs")[uid].tab, preview.tab);
+  assert.ok(harness.space.tabs.some((tab) => tab.id === preview.tab));
+  assert.equal(harness.commands.filter(([name]) => name === "tab.close").length, 0);
 });
 
-test("a preview pinned while its replacement opens is not closed as a temporary tab", async () => {
-  let pinOldTab = false;
-  const harness = await makeHarness({ onNewTab: ({ values, setShared }) => {
-    if (!pinOldTab) return;
-    const reg = values.get("ide.filetabs") ?? {};
-    const [uid, entry] = Object.entries(reg)[0] ?? [];
-    if (uid) setShared("ide.filetabs", { ...reg, [uid]: { ...entry, preview: false } });
-  } });
-  harness.request({ path: "/workspace/project/notes/first.md", preview: true, at: "preview-1" });
-  await harness.flush();
-  const first = Object.values(harness.values.get("ide.filetabs"))[0];
-  pinOldTab = true;
+test("Find and Save shortcuts dispatch to the active preview UID through ide.editor.cmd", async () => {
+  const keys = JSON.parse(await readFile(new URL("../keys.json", import.meta.url), "utf8"));
+  const tabsSource = await readFile(new URL("../mods/wb-tabs/main.js", import.meta.url), "utf8");
+  assert.deepEqual(keys["mod:wb-file-preview"], {
+    "cmd-f": "wb-tabs.find_in_file",
+    "cmd-s": "wb-tabs.save_file",
+  });
+  assert.equal(keys["layout:herdr-loom"]["cmd-s"], "ide-editor.save");
+  assert.match(tabsSource, /c === "find_in_file"\) this\.findInActiveFile\(\)/);
+  assert.match(tabsSource, /c === "save_file"\) this\.saveInActiveFile\(\)/);
 
-  harness.request({ path: "/workspace/project/notes/second.md", preview: true, at: "preview-2" });
+  const harness = await makeHarness();
+  harness.openExplorer("/workspace/project/notes/guide.md");
   await harness.flush();
+  const [uid] = Object.entries(harness.values.get("ide.filetabs"))[0];
+  harness.findInActiveFile();
+  assert.deepEqual(harness.values.get("ide.editor.cmd"), { command: "find", id: uid, at: "editor-1" });
+  harness.saveInActiveFile();
+  assert.deepEqual(harness.values.get("ide.editor.cmd"), { command: "save", id: uid, at: "editor-1" });
 
-  assert.ok(harness.space.tabs.some((tab) => tab.id === first.tab));
-  assert.equal(harness.values.get("ide.filetabs")[Object.keys(harness.values.get("ide.filetabs"))[0]].preview, false);
+  const noFile = await makeHarness();
+  noFile.space.tabs.push({ id: "terminal", active: true });
+  noFile.findInActiveFile();
+  noFile.saveInActiveFile();
+  assert.equal(noFile.values.get("ide.editor.cmd"), undefined);
 });
 
-test("a temporary source tab edited while its replacement opens is not closed", async () => {
-  let dirtyOldTab = false;
-  const harness = await makeHarness({ onNewTab: ({ values, setShared }) => {
-    if (!dirtyOldTab) return;
-    const reg = values.get("ide.filetabs") ?? {};
-    const [uid] = Object.entries(reg)[0] ?? [];
+test("a restored preview UID is reused for opens, Find, and Save", async () => {
+  const harness = await makeHarness();
+  const path = "/workspace/project/notes/restored.md";
+  harness.space.tabs.push({ id: "restored-tab", active: true, name: "restored.md" });
+  harness.values.set("ide.filetabs", {
+    restoredUid: {
+      tab: "restored-tab", space: harness.space.id, kind: "file", path, on: null,
+      rel: "notes/restored.md", root: harness.space.folder, ref: "", preview: false,
+    },
+  });
+  harness.request({ path, at: "reopen-restored" });
+  await harness.flush();
+
+  assert.equal(harness.created.filter(([name]) => name === "tab.new").length, 0);
+  assert.equal(Object.keys(harness.values.get("ide.filetabs")).length, 1);
+  assert.ok(harness.commands.some(([name, args]) => name === "tab.select" && args.id === "restored-tab"));
+  harness.findInActiveFile();
+  assert.equal(harness.values.get("ide.editor.cmd").id, "restoredUid");
+  harness.saveInActiveFile();
+  assert.deepEqual(harness.values.get("ide.editor.cmd"), { command: "save", id: "restoredUid", at: "editor-1" });
+});
+
+test("command palette Find, Replace, Save, and Toggle Markdown preview use the current editor UID", async () => {
+  const source = await readFile(new URL("../mods/wb-commands/main.js", import.meta.url), "utf8");
+  const start = source.indexOf("function commands() {");
+  const end = source.indexOf("\nfunction match(query", start);
+  assert.ok(start >= 0 && end > start);
+  const calls = [], opens = [];
+  const active = { uid: "inline-uid", kind: "file", path: "/repo/guide.md", dirty: true };
+  const space = { id: "space" };
+  const makeNoop = () => () => {};
+  const entries = new Function(
+    "activeSpace", "project", "shared", "ACTIVE", "openInEditor", "editorCommand", "view",
+    "search", "popup", "setRoot", "setShared", "REVEAL", "run", "exec", "notify",
+    "panes", "focused", "pickFolder",
+    source.slice(start, end) + "\nreturn commands();",
+  )(
+    () => space, () => ({ path: "/repo" }), (key) => key === "ide.active" ? { space: active } : undefined, "ide.active",
+    (...args) => opens.push(args), (command, uid) => calls.push({ command, uid }),
+    makeNoop, makeNoop, makeNoop, () => {}, () => {}, "ide.reveal", () => {}, async () => {}, () => {}, () => [], () => null, async () => null,
+  );
+
+  for (const label of ["Find in file", "Replace in file", "Save file", "Toggle Markdown preview"]) {
+    const entry = entries.find(([name]) => name === label);
+    assert.ok(entry, label);
+    entry[2]();
+  }
+
+  assert.deepEqual(calls, [
+    { command: "find", uid: "inline-uid" },
+    { command: "find_replace", uid: "inline-uid" },
+    { command: "save", uid: "inline-uid" },
+    { command: "preview", uid: "inline-uid" },
+  ]);
+  assert.deepEqual(opens, []);
+});
+
+test("a replacement preview closes only a clean temporary tab and pins a dirty one", async () => {
+  const clean = await makeHarness();
+  clean.request({ path: "/workspace/project/notes/first.md", preview: true, at: "preview-1" });
+  await clean.flush();
+  const first = Object.values(clean.values.get("ide.filetabs"))[0];
+  clean.request({ path: "/workspace/project/notes/second.md", preview: true, at: "preview-2" });
+  await clean.flush();
+  assert.ok(!clean.space.tabs.some((tab) => tab.id === first.tab));
+  assert.equal(clean.commands.filter(([name, args]) => name === "tab.close" && args.id === first.tab).length, 1);
+
+  const dirty = await makeHarness({ onNewTab: ({ values, setShared }) => {
+    const [uid] = Object.entries(values.get("ide.filetabs") ?? {})[0] ?? [];
     if (uid) setShared("ide.dirty", { [uid]: true });
   } });
-  harness.request({ path: "/workspace/project/notes/first.ts", preview: true, at: "source-preview-1" });
-  await harness.flush();
-  const first = Object.values(harness.values.get("ide.filetabs"))[0];
-  dirtyOldTab = true;
-
-  harness.request({ path: "/workspace/project/notes/second.md", preview: true, at: "markdown-preview-1" });
-  await harness.flush();
-
-  assert.ok(harness.space.tabs.some((tab) => tab.id === first.tab));
-  assert.equal(harness.values.get("ide.dirty")[Object.keys(harness.values.get("ide.filetabs"))[0]], true);
-  assert.equal(harness.commands.filter(([name, args]) => name === "tab.close" && args.id === first.tab).length, 0);
-});
-
-test("a preview pinned while opening source stays open beside the source tab", async () => {
-  let pinOldTab = false;
-  const harness = await makeHarness({ onNewTab: ({ values, setShared }) => {
-    if (!pinOldTab) return;
-    const reg = values.get("ide.filetabs") ?? {};
-    const [uid, entry] = Object.entries(reg).find(([, value]) => value.view === "rendered") ?? [];
-    if (uid) setShared("ide.filetabs", { ...reg, [uid]: { ...entry, preview: false } });
-  } });
-  const path = "/workspace/project/notes/pinned.md";
-  harness.request({ path, preview: true, at: "preview-1" });
-  await harness.flush();
-  const preview = Object.values(harness.values.get("ide.filetabs"))[0];
-  pinOldTab = true;
-
-  harness.request({ path, view: "source", closeAfterOpenTab: preview.tab, at: "source-1" });
-  await harness.flush();
-
-  assert.ok(harness.space.tabs.some((tab) => tab.id === preview.tab));
-  assert.ok(harness.space.tabs.some((tab) => tab.id === "opened-2"));
-  assert.equal(harness.commands.filter(([name, args]) => name === "tab.close" && args.id === preview.tab).length, 0);
+  dirty.request({ path: "/workspace/project/notes/first.md", preview: true, at: "dirty-preview-1" });
+  await dirty.flush();
+  const firstDirty = Object.values(dirty.values.get("ide.filetabs"))[0];
+  dirty.request({ path: "/workspace/project/notes/second.md", preview: true, at: "dirty-preview-2" });
+  await dirty.flush();
+  await dirty.poll();
+  assert.ok(dirty.space.tabs.some((tab) => tab.id === firstDirty.tab));
+  assert.equal(Object.values(dirty.values.get("ide.filetabs")).find((entry) => entry.tab === firstDirty.tab).preview, false);
+  assert.equal(dirty.commands.filter(([name, args]) => name === "tab.close" && args.id === firstDirty.tab).length, 0);
 });

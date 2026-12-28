@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { buildRows, defaultOpen } from "../mods/chat/rows.js";
 import { space } from "../mods/chat/space.js";
-import { allNodes, allText, loadCards } from "./helpers/chat-cards-fixture.mjs";
+import { allNodes, allText, fakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 const cards = loadCards({ duration: (ms) => `${ms / 1000}s` }, ["row"]);
 const theme = {
@@ -217,6 +217,94 @@ test("an unmarked stopped turn keeps its last readable answer and stopped state"
   assert.match(rendered, /Stopped/);
   assert.match(rendered, /Last usable text before stopping\./);
   assert.doesNotMatch(rendered, /inspect/);
+});
+
+test("terminal execution progress renders as quiet unbounded process text while answers and errors keep their styles", () => {
+  const longText = Array.from({ length: 18 }, (_, i) => `Progress detail line ${i + 1}: ${"reviewing the execution result ".repeat(3)}`).join("\n");
+  for (const state of ["Stopped", "Failed", "No final reply"]) {
+    const progress = {
+      id: `terminal-progress-${state}`, kind: "assistant", text: longText,
+      ...(state === "Stopped" ? { stopReason: "aborted" } : {}),
+      ...(state === "No final reply" ? { autonomous: true } : {}),
+    };
+    const error = state === "Failed"
+      ? { id: "terminal-error", kind: "assistant", text: "The step failed.", error: "permission denied" }
+      : null;
+    const row = executionRow({
+      id: `terminal-${state}`, state,
+      items: [progress, ...(error ? [error] : [])],
+      progressItems: [progress, ...(error ? [error] : [])], progressItem: progress,
+    });
+    const rendered = cards.row(row, context());
+    const nodes = allNodes(rendered);
+    const progressBubble = nodes.find((node) => node.idValue === `assistant-bubble-${progress.id}`);
+    assert.ok(progressBubble, `${state} keeps the last readable assistant segment in the collapsed group`);
+    assert.equal(progressBubble._props.bg, undefined, `${state} progress has no answer surface`);
+    assert.equal(progressBubble._props.rounded, undefined, `${state} progress has no answer corners`);
+    assert.equal(progressBubble._props.border_1, undefined, `${state} progress has no answer border`);
+    assert.equal(progressBubble._props.px, undefined, `${state} progress has no answer-sized inset`);
+    assert.equal(progressBubble._props.py, undefined, `${state} progress has no answer-sized inset`);
+    assert.equal(progressBubble._props.text_color?.[0], theme.muted);
+    const progressText = allNodes(progressBubble).find((node) => node._props.text_size?.[0] === 12.5);
+    assert.ok(progressText, `${state} progress uses the preview text size`);
+    assert.equal(progressText._props.line_height?.[0], "18px");
+    assert.equal(progressBubble._props.max_h, undefined, "terminal text is not clipped to the live preview height");
+    assert.equal(progressBubble._props.overflow_hidden, undefined, "terminal text can show its complete content");
+    assert.ok(allText(progressBubble).includes(longText), "the full terminal progress remains in the rendered tree");
+    if (state === "Stopped") {
+      assert.match(allText(progressBubble), /Stopped/, "the stop prompt remains alongside the readable text");
+      assert.ok(allNodes(progressBubble).some((node) => node._props.text_color?.[0] === theme.dim), "the stop prompt keeps its status emphasis");
+    }
+    if (state === "No final reply") assert.match(allText(progressBubble), /on its own/, "the autonomous progress label remains visible");
+
+    if (error) {
+      const errorBubble = nodes.find((node) => node.idValue === "assistant-bubble-terminal-error");
+      assert.ok(errorBubble?._props.bg, "a real assistant error retains its emphasized surface");
+      assert.match(allText(rendered), /permission denied/);
+    }
+  }
+
+  const final = cards.row({ kind: "item", item: { id: "real-final", kind: "assistant", text: "The final answer stays a reply." } }, context());
+  const finalBubble = allNodes(final).find((node) => node.idValue === "assistant-bubble-real-final");
+  assert.ok(finalBubble?._props.bg, "a real answer keeps its answer surface");
+  assert.ok(finalBubble?._props.rounded, "a real answer keeps its rounded shape");
+});
+
+test("paged and animated execution progress keeps the same complete quiet rendering", () => {
+  const before = Array.from({ length: 12 }, (_, i) => tool(`page-tool-${i + 1}`));
+  const renderedBlocks = [];
+  const pagedCards = loadCards({
+    blocks: (it) => {
+      renderedBlocks.push(it.blocks);
+      const node = fakeElement();
+      node.child(it.text ?? "");
+      return node;
+    },
+  }, ["row"]);
+  const richBlocks = [{ type: "markdown", text: "Paged progress with [a link](https://example.test) and complete details." }];
+  const progress = { id: "paged-progress", kind: "assistant", text: richBlocks[0].text, blocks: richBlocks };
+  const row = executionRow({ id: "paged-terminal", state: "Stopped", items: [...before, progress], progressItems: [progress], progressItem: progress });
+  const rendered = pagedCards.row(row, context({
+    groupOpen: () => true,
+    groupPage: () => 1,
+    groupAnim: () => ({ target: "open", step: 0, h: 120 }),
+  }));
+  const nodes = allNodes(rendered);
+  const progressBubble = nodes.find((node) => node.idValue === "assistant-bubble-paged-progress");
+  assert.ok(progressBubble, "the last page mounts the progress row during its opening animation");
+  assert.equal(progressBubble._props.text_color?.[0], theme.muted);
+  assert.equal(progressBubble._props.max_h, undefined);
+  assert.match(allText(progressBubble), /Paged progress with/);
+  assert.ok(renderedBlocks.some((blocks) => blocks === richBlocks), "the complete rich block array still reaches the existing renderer");
+
+  const closing = pagedCards.row(row, context({
+    groupAnim: () => ({ target: "close", step: 0, h: 120 }),
+    groupPage: () => 1,
+  }));
+  const closingBubble = allNodes(closing).find((node) => node.idValue === "assistant-bubble-paged-progress");
+  assert.ok(closingBubble, "the collapsing group retains its progress row during the transition");
+  assert.equal(closingBubble._props.text_color?.[0], theme.muted);
+  assert.match(allText(closingBubble), /complete details\./);
 });
 
 test("a failed turn keeps its last readable answer and the error row", () => {

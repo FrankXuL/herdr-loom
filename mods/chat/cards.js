@@ -168,7 +168,7 @@ function rowContent(r, c) {
 export function item(it, c, footer, slot = true, opens = false) {
   switch (it.kind) {
     case "user": return user(it, c);
-    case "assistant": return assistant(it, c, footer, slot, opens);
+    case "assistant": return assistant(it, c, footer, slot, { opens });
     case "thinking": return thinking(it, c);
     case "tool": return tool(it, c);
     case "notice": return notice(it, c);
@@ -459,10 +459,11 @@ function report(it, from, text, c) {
 // `slot`: the actions and footer in a row under the answer bubble (it ends its
 // turn: the row sits inside the turn gap); else, on hover, over its bottom edge.
 // `opens`: the row opens its turn, so its identity line already carries the time.
-function assistant(it, c, footer, slot, opens = false) {
+function assistant(it, c, footer, slot, { opens = false, progress = false } = {}) {
   const t = c.t;
   const over = !slot && !it.streaming && c.hover === it.id;
   const hasError = it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error");
+  const executionProgress = Boolean(progress && !hasError);
   const hasBody = Boolean(it.autonomous || it.text || it.stopReason === "aborted" || it.stopReason === "length" || hasError);
   // A wide answer (code, a diagram, multi-line prose or a live stream) takes the
   // whole content column; a short line keeps the bubble as wide as its words.
@@ -481,10 +482,13 @@ function assistant(it, c, footer, slot, opens = false) {
     : null;
   const bubble = hasBody
     ? h_flex().w_full().justify_start().child(
-      styleAgentBubble(v_flex().id(`assistant-bubble-${it.id}`).min_w(0).max_w(maxW).gap(6), t, { failed: hasError })
+      v_flex().id(`assistant-bubble-${it.id}`).min_w(0).max_w(maxW).gap(6)
+        .when(executionProgress, (e) => e.text_color(t.muted))
+        .when(!executionProgress, (e) => styleAgentBubble(e, t, { failed: hasError }))
         .when(wide, (e) => e.w_full())
         .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
-        .when(Boolean(it.text), (e) => e.child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, bubbleCtx))))
+        .when(Boolean(it.text), (e) => e.child(div().text_size(executionProgress ? 12.5 : 14)
+          .line_height(executionProgress ? "18px" : `${SPACE.lineH}px`).child(blocks(it, bubbleCtx))))
         .when(it.stopReason === "aborted", (e) => e.child(div().text_size(11.5).text_color(t.dim).child("Stopped")))
         .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
         .when(Boolean(errorEl), (e) => e.child(errorEl)),
@@ -803,7 +807,7 @@ function group(r, c) {
   let pageControls = null;
   if (shownMembers.length) {
     const cardsList = v_flex().w_full().gap(3).pt(2)
-      .children(shownMembers.map((m) => m.kind === "assistant" ? item(m, c, null, false) : m.kind === "thinking" ? thinking(m, c) : tool(m, c)));
+      .children(shownMembers.map((m) => m.kind === "assistant" ? assistant(m, c, null, false, { progress: r.executionGroup }) : m.kind === "thinking" ? thinking(m, c) : tool(m, c)));
     if (open || anim?.target === "close") {
       inner = scrollWell({
         id: `grp-cards-${r.id}`,

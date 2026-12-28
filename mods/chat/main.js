@@ -4421,7 +4421,7 @@ export default class HerdrChat extends View {
     });
   }
 
-  // File links in Herdr Loom and its legacy Quartz layout use the existing editor tabs.
+  // File links in Herdr Loom use the existing editor tabs.
   // quartz-chat-file-links
   followMarkdownLink(url, cx) {
     if (!isLoomLayout(shared("layout"))) return cx.open_url(url);
@@ -4431,7 +4431,7 @@ export default class HerdrChat extends View {
     });
   }
 
-  // A file a tool touched, in an editor (files.js outside Quartz).
+  // A file a tool touched, in the Herdr Loom editor.
   openFile(path, line, cx, column = null) {
     if (isLoomLayout(shared("layout"))) {
       const spacesNow = spaces();

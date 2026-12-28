@@ -8,12 +8,6 @@ import sys
 import tempfile
 
 
-LEGACY_QUARTZ_KEYS = {
-    "ctrl-shift-f": "mod.open:wb-omnisearch",
-    "cmd-e": "mod.open:herdr-nvim",
-    "cmd-o": "herdr-nvim.pick",
-}
-
 MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.png"
 LEGACY_MYFLICKER_ICON = "mods/chat/icons/providers/myflicker.svg"
 MYFLICKER_MATCH = ["myflicker2", "mf", "agentmux"]
@@ -86,19 +80,12 @@ def prepare(repo, app, stage):
         if isinstance(user_bindings, dict):
             keys[section] = {**bindings, **user_bindings}
 
-    existing_quartz = keys.get("layout:quartz", {})
     existing_loom = keys.get("layout:herdr-loom", {})
     base_loom = base_keys["layout:herdr-loom"]
-
-    old_custom = {
-        chord: command
-        for chord, command in existing_quartz.items()
-        if not (
-            chord in LEGACY_QUARTZ_KEYS and command == LEGACY_QUARTZ_KEYS[chord]
-        ) and not (chord in base_loom and command == base_loom[chord])
-    } if isinstance(existing_quartz, dict) else {}
-    new_custom = existing_loom if isinstance(existing_loom, dict) else {}
-    keys["layout:herdr-loom"] = {**base_loom, **old_custom, **new_custom}
+    keys["layout:herdr-loom"] = {
+        **base_loom,
+        **(existing_loom if isinstance(existing_loom, dict) else {}),
+    }
 
     sys.path.insert(0, str(repo / "scripts"))
     from quartz_runtime import ensure_runtime
@@ -157,5 +144,5 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except Exception as error:
-        print(f"Quartz configuration failed: {error}", file=sys.stderr)
+        print(f"Herdr Loom configuration failed: {error}", file=sys.stderr)
         raise SystemExit(1)

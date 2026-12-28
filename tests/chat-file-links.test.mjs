@@ -156,13 +156,12 @@ test("relative paths keep symlink-sensitive dot-dot traversal for the filesystem
   }
 });
 
-test("Chat routes file links in Herdr Loom and the legacy Quartz layout", async () => {
+test("Chat routes file links through the Herdr Loom layout", async () => {
   const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
   const rich = await readFile(new URL("../mods/chat/rich.js", import.meta.url), "utf8");
   const cards = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
   assert.match(source, /quartzOpenRequest\(path, line, column/);
   assert.equal(isLoomLayout("herdr-loom"), true);
-  assert.equal(isLoomLayout("quartz"), true);
   assert.equal(isLoomLayout("other-layout"), false);
   assert.match(source, /setShared\("ide\.open", request\)/);
   assert.match(rich, /on_link_click\(\(url, cx\) => openLink\(url, cx\)\)/);
@@ -170,7 +169,7 @@ test("Chat routes file links in Herdr Loom and the legacy Quartz layout", async 
   assert.match(source, /openInExternalEditor\(/);
 });
 
-test("openFile outside Quartz launches $EDITOR directly without probing herdr-nvim", async () => {
+test("openFile outside Herdr Loom launches $EDITOR directly without probing herdr-nvim", async () => {
   const filesSource = await readTextFile(new URL("../mods/chat/files.js", import.meta.url), "utf8");
   const stripped = filesSource
     .replace(/^import .*$/gm, "")

@@ -1,4 +1,4 @@
-export const isLoomLayout = (layout) => layout === "herdr-loom" || layout === "quartz";
+export const isLoomLayout = (layout) => layout === "herdr-loom";
 
 function normalizeAbsolute(path) {
   const windows = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");

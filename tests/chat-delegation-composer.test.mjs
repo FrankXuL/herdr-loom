@@ -7,6 +7,7 @@ import { delegatedRecipientId, primaryRecipientId } from "../mods/chat/send-queu
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
 const menusSource = await readFile(new URL("../mods/chat/menus.js", import.meta.url), "utf8");
 const mainSource = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
+const alpha = (color, opacity) => `${color}@${opacity}`;
 
 class FakeTextareaState {
   static new() { return new FakeTextareaState(); }
@@ -49,7 +50,7 @@ class FakeTextareaState {
 }
 
 class FakeElement {
-  constructor() { this.childNodes = []; }
+  constructor() { this.childNodes = []; this.styles = {}; }
   id(value) { this.idValue = value; return this; }
   child(value) { this.childNodes.push(value); return this; }
   children(values) { this.childNodes.push(...values); return this; }
@@ -60,7 +61,10 @@ class FakeElement {
     return new Proxy(new FakeElement(), {
       get(target, property, receiver) {
         if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
-        if (typeof property === "string") return () => receiver;
+        if (typeof property === "string") return (...args) => {
+          target.styles[property] = args;
+          return receiver;
+        };
         return undefined;
       },
     });
@@ -78,7 +82,7 @@ function loadComposerModule() {
   return new Function(
     "TextareaState", "Textarea", "div", "v_flex", "h_flex", "alpha", "baseName", "fileChip", "icon", "thumbnail", "follow", "keyHint", "PLATFORM", "normalizeQuoteChip", "quoteChipLabel",
     `${moduleBody(composerSource)}\nreturn { Composer, skillToken, delegationToken, rank };`,
-  )(FakeTextareaState, FakeTextarea, element, element, element, () => ({}), (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" }, normalizeQuoteChip, quoteChipLabel);
+  )(FakeTextareaState, FakeTextarea, element, element, element, alpha, (path) => path.split("/").at(-1), element, element, element, () => {}, () => null, { pasteChords: [], submitChord: "enter" }, normalizeQuoteChip, quoteChipLabel);
 }
 
 function makeComposer({ skills = [] } = {}) {
@@ -94,6 +98,11 @@ function edit(composer, start, end, text) {
   composer.ta.set_selected_range({ start, end });
   composer.ta.replace(text);
   composer.ta.handlers.get("change")?.(null, {});
+}
+
+function renderSendButton(composer, theme, working = false) {
+  const tree = composer.view(theme, { working, footer: element(), action() {} });
+  return visit(tree).find((node) => node.idValue === (working && !composer.hasContent() ? "stop" : "send"));
 }
 
 function extractMethod(source, signature, bindings = {}) {
@@ -313,6 +322,39 @@ test("composer view keeps Primary Stop for a target pill and uses its dismiss ca
   close.click({ stop_propagation() {} }, cx);
   assert.deepEqual(dismissed, [[recovery.id, cx]]);
 });
+
+test("idle send button has a visible edge when the light raised and surface colors match", () => {
+  const composer = makeComposer();
+  const light = {
+    accent: "#0a66c2", input: "#d1d1d1", surface: "#ffffff", border: "#d1d1d1",
+    foreground: "#242424", background: "#ffffff", solid: "#0a66c2", solid_foreground: "#ffffff",
+    raised: "#ffffff", dim: "#666666", blocked: "#b42318", hover: "#eeeeee",
+  };
+  const send = renderSendButton(composer, light);
+
+  assert.ok(send, "the idle send action renders");
+  assert.equal(send.styles.bg?.[0], alpha(light.foreground, 0.08), "the same-color raised fill gets a subtle foreground tint");
+  assert.deepEqual(send.styles.border_1, [], "the same-color idle button gets a one pixel hairline");
+  assert.equal(send.styles.border_color?.[0], alpha(light.foreground, 0.16), "the hairline uses a low alpha foreground");
+  assert.deepEqual([send.styles.w?.[0], send.styles.h?.[0]], [30, 30], "the send button keeps its existing size");
+
+  const dark = { ...light, surface: "#1e1e1e", background: "#181818", raised: "#292929", foreground: "#e6e6e6" };
+  const darkSend = renderSendButton(makeComposer(), dark);
+  assert.equal(darkSend.styles.bg?.[0], dark.raised, "contrasting raised and surface colors keep the theme fill");
+  assert.equal(darkSend.styles.border_1, undefined, "contrasting themes do not get the extra hairline");
+
+  const typedComposer = makeComposer();
+  typedComposer.set("draft");
+  const typedSend = renderSendButton(typedComposer, light);
+  assert.equal(typedSend.styles.bg?.[0], light.solid, "the typed send action keeps its solid fill");
+  assert.equal(typedSend.styles.border_1, undefined, "the typed send action keeps its existing border treatment");
+
+  const stop = renderSendButton(makeComposer(), light, true);
+  assert.equal(stop?.idValue, "stop", "working with an empty composer keeps the Stop action");
+  assert.equal(stop.styles.bg?.[0], light.foreground, "Stop keeps its existing foreground fill");
+  assert.equal(stop.styles.border_1, undefined, "Stop does not get the idle send hairline");
+});
+
 
 test("a rejected Delegated Session resolution keeps its target, skill pill, and images in a separate draft", async () => {
   assert.match(mainSource, /sendDelegation\(cx, mode/, "delegation sends should have their own async path and carry the queue mode");

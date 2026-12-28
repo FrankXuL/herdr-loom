@@ -307,7 +307,7 @@ export default class Agents extends View {
     const chat = terminal.labels?.["herdr-chat.chat"];
     const published = chat ? shared("quartz.chat.promotedTabs")?.[chat] ?? null : null;
     const promoted = published && panes().some((p) => p.pane === published.pane) ? published : null;
-    // The selected Quartz layout opts in; a chat label alone doesn't imply the mod is installed.
+    // The selected layout opts in; a chat label alone doesn't imply the mod is installed.
     const action = routeSubagentClick(terminal, props()?.quartzChat === true, this.listed.has(addr), promoted);
     if (action.kind === "focusTab") {
       run("overlay.close", { id: "terminal-peek" });

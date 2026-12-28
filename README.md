@@ -55,7 +55,7 @@ When an Antigravity Chat runs an **Orchestrator** model, Loom adds a footer Plan
 
 ### Stay in the repo: search, history, files, and Git
 
-**Read what an agent changed without switching apps.** The left rail keeps every project pinned; the collapsible panel beside it switches between Files, Git, and unified session History for the active repository.
+**Read what an agent changed without switching apps.** The left rail keeps every project pinned. Drag a project row to reorder it, and Herdr saves the order. Existing <kbd>⌃</kbd>+number shortcuts keep working. The collapsible panel beside it switches between Files, Git, and unified session History for the active repository.
 
 - **One search popup:** <kbd>⌘</kbd>+<kbd>P</kbd> searches files (showing recent files when empty), <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> greps contents, and <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> runs live search. Pressing another search key while the popup is open switches modes instead of closing.
 
@@ -98,7 +98,7 @@ Paste into an agent running in Herdr:
 Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/FrankXuL/herdr-loom
 ```
 
-Herdr Loom uses the `herdr-loom` layout ID (`layouts/herdr-loom.json` / `layout:herdr-loom`). On upgrade, the installer leaves any existing `quartz` layout and its shortcuts in place and does not switch the active layout; run the command above once to move to Herdr Loom. The old layout may remain in Herdr's layout picker until you remove it. Other Herdr layouts are untouched (<kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>L</kbd> cycles back anytime). Existing custom shortcuts migrate to `layout:herdr-loom`. Bindings already set there take precedence. Reinstalling refreshes Loom's own mods and offline Chat runtime and installs missing shared `ide-*` editor mods without overwriting existing copies. See [`RECIPE.md`](RECIPE.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Herdr Loom uses the `herdr-loom` layout ID (`layouts/herdr-loom.json` / `layout:herdr-loom`). The installer registers this layout without switching the active layout or changing other layouts. Run the command above once to switch to Herdr Loom. Existing Herdr Loom shortcuts keep their values, with user bindings taking precedence over repository defaults. Reinstalling refreshes Loom's own mods and offline Chat runtime and installs missing shared `ide-*` editor mods without overwriting existing copies. See [`RECIPE.md`](RECIPE.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Keys
 
@@ -122,7 +122,7 @@ Chat-internal shortcuts (<kbd>Enter</kbd> steer, <kbd>⌥</kbd>+<kbd>Enter</kbd>
 
 ## Customization
 
-- **Themes:** Ships with `quartz-light` and `quartz-dark` (following macOS appearance); switching to any other Herdr theme keeps layout spacing intact.
+- **Themes:** Uses VS Code Light Modern and Dark Modern for Herdr's light and dark appearances. The installer adds missing theme files and preserves existing customizations.
 - **Tab launchers:** Pin custom quick-launch buttons (`claude`, `codex`, shell, project shortcuts) in `mods/wb-tabs/config.js`.
 - **Widths & keys:** Adjust `projects`, `sidebar-panel`, and `center` widths in `layouts/herdr-loom.json`, or override any chord in `~/.config/herdr-app/keys.json`.
 

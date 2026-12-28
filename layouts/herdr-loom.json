@@ -239,8 +239,8 @@
     }
   ],
   "theme": {
-    "light": "quartz-light",
-    "dark": "quartz-dark"
+    "light": "herdr-vscode-light-modern",
+    "dark": "herdr-vscode-dark-modern"
   },
   "window_blur": true,
   "terminal_opacity": 0.4

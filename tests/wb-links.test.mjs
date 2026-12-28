@@ -85,9 +85,8 @@ test("local file URI fallback handles line suffixes after checking the exact fil
   assert.equal(localFileUriCandidates("file:///work/a/link/../file")[0].path, "/work/a/link/../file");
 });
 
-test("link routing supports Herdr Loom and the legacy Quartz layout", () => {
+test("link routing only activates for Herdr Loom", () => {
   assert.equal(isLoomLayout("herdr-loom"), true);
-  assert.equal(isLoomLayout("quartz"), true);
   assert.equal(isLoomLayout("other-layout"), false);
 });
 

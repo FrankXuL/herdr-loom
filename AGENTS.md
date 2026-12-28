@@ -1,7 +1,7 @@
 # Herdr Loom (FrankXuL/herdr-loom) — Agent Notes
 
 A multi-project workbench layout and native multi-agent Chat suite for Herdr.
-The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), and its layout ID and keybinding namespace are `herdr-loom` (`layouts/herdr-loom.json`, `layout:herdr-loom`). Theme names (`quartz-light` / `quartz-dark`), install scripts (`scripts/install-quartz.sh`, `scripts/configure-quartz.py`), and provider/runtime storage names retain `quartz` for compatibility. **Do not rename remaining internal `quartz` IDs unless explicitly asked.**
+The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), and its layout ID and keybinding namespace are `herdr-loom` (`layouts/herdr-loom.json`, `layout:herdr-loom`). The layout uses VS Code Modern light/dark themes. Install scripts (`scripts/install-quartz.sh`, `scripts/configure-quartz.py`) and provider/runtime storage names retain `quartz` for compatibility. **Do not rename remaining internal `quartz` IDs unless explicitly asked.**
 
 ## Domain language & ADRs
 

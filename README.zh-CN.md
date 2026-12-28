@@ -55,7 +55,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 
 ### 不切应用看完代码、Diff 和全部历史
 
-**Agent 刚改了什么，就在旁边直接看。** 左侧常驻项目栏切换仓库，中间可折叠侧栏在「文件 / Git / 历史」间一键切换。
+**Agent 刚改了什么，就在旁边直接看。** 左侧常驻项目栏可拖动项目行调整顺序，Herdr 会保存顺序。原有 <kbd>⌃</kbd>+数字快捷键继续有效。中间可折叠侧栏在「文件 / Git / 历史」间一键切换。
 
 - **合一搜索弹窗：** <kbd>⌘</kbd>+<kbd>P</kbd> 搜文件名（空输入列出最近文件），<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> 全文 grep，<kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>F</kbd> 实时搜索；弹窗开着时按另一个快捷键直接切模式，不用关了重开。
 
@@ -98,7 +98,7 @@ herdr-app do layout.switch '{"name":"herdr-loom"}'
 Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/FrankXuL/herdr-loom
 ```
 
-Herdr Loom 使用 `herdr-loom` 布局 ID（`layouts/herdr-loom.json` / `layout:herdr-loom`）。升级时安装器会保留已有的 `quartz` 布局和快捷键，也不会自动切换当前布局。运行上面的命令一次即可切到 Herdr Loom。旧布局可能继续出现在 Herdr 的布局列表里，直到你手动删除。其他 Herdr 布局不受影响（按 <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>L</kbd> 随时切换）。旧布局的自定义快捷键会迁移到新布局；`layout:herdr-loom` 中已设置的键位优先。重装会刷新 Loom 自有模块与离线 Chat 运行时，并仅在缺失时补装共享 `ide-*` 编辑器模块。完整配方见 [`RECIPE.md`](RECIPE.md)，上游声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+Herdr Loom 使用 `herdr-loom` 布局 ID（`layouts/herdr-loom.json` / `layout:herdr-loom`）。安装器注册此布局，但不会切换当前布局或改动其他布局。运行上面的命令即可切换到 Herdr Loom。已有的 Herdr Loom 快捷键会保留，用户键位优先于仓库默认值。重装会刷新 Loom 自有模块与离线 Chat 运行时，并仅在缺失时补装共享 `ide-*` 编辑器模块。完整配方见 [`RECIPE.md`](RECIPE.md)，上游声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 快捷键
 
@@ -122,7 +122,7 @@ Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd>
 
 ## 自定义
 
-- **主题：** 自带跟随系统外观的 `quartz-light` 和 `quartz-dark`，切换其他 Herdr 主题也不会破坏间距与圆角。
+- **主题：** 使用 VS Code Light Modern / Dark Modern 配对，跟随 Herdr 当前亮暗外观。安装器只补充缺失的主题文件，并保留已有的自定义内容。
 - **快捷启动器：** 在 `mods/wb-tabs/config.js` 里固定常用标签启动按钮（`claude`、`codex`、shell 或项目入口）。
 - **栏宽与键位：** 在 `layouts/herdr-loom.json` 调整 `projects` / `sidebar-panel` / `center` 宽度，或在 `~/.config/herdr-app/keys.json` 覆盖任意快捷键。
 

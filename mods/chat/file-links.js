@@ -3,7 +3,7 @@
 
 const windowsAbsolute = (path) => /^[A-Za-z]:[\\/]/.test(path ?? "");
 
-export const isLoomLayout = (layout) => layout === "herdr-loom" || layout === "quartz";
+export const isLoomLayout = (layout) => layout === "herdr-loom";
 
 function decode(path) {
   try { return decodeURIComponent(path); } catch { return path; }

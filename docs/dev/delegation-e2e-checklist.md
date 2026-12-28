@@ -12,7 +12,7 @@ node --test tests/*.test.mjs        # 0 fail, 0 skip
 git diff -- runtime/herdr-chat/host/main.js   # must be empty (ADR-0001)
 ```
 
-Then, with `herdr-app do layout.switch '{"name":"quartz"}'`, two installed
+Then, with `herdr-app do layout.switch '{"name":"herdr-loom"}'`, two installed
 agents (`codex`, `claude`, …), and at least one project open:
 
 ## 1. Dispatch and continuation

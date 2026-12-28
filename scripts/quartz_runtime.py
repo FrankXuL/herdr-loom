@@ -234,7 +234,7 @@ def _install_provider_registry(source: Path, app_home: Path, node: str) -> tuple
         and provider["resolvedCommand"]
         for provider in providers
     ):
-        raise RuntimeProvisionError("herdr-chat needs at least one installed provider command from the Quartz provider registry")
+        raise RuntimeProvisionError("herdr-chat needs at least one installed provider command from the Herdr Loom provider registry")
     return destination, providers
 
 
@@ -242,7 +242,7 @@ def _find_command(env_name: str, command: str) -> str:
     configured = os.environ.get(env_name)
     path = configured or shutil.which(command)
     if not path:
-        raise RuntimeProvisionError(f"{command} is required for the selected Quartz integration")
+        raise RuntimeProvisionError(f"{command} is required for the selected Herdr Loom Chat integration")
     return str(Path(path).expanduser().resolve())
 
 
@@ -403,13 +403,13 @@ def _prepare_chat_mods(
     for name in ("chat", "new-chat", "chat-menu"):
         source = repo_mods / name
         if not (source / "mod.json").is_file():
-            raise RuntimeProvisionError(f"Quartz repo is missing bundled mods/{name}")
+            raise RuntimeProvisionError(f"Herdr Loom repository is missing bundled mods/{name}")
         destination = mods_root / name
         if (destination.exists() or destination.is_symlink()) and not _is_owned_mod(destination):
             raise RuntimeProvisionError(f"{destination} is not marked as herdr-chat's; left untouched")
         extra_ignore = {"config.json"} if name == "chat" else {"menu-base.js"} if name == "chat-menu" else None
         staged = _stage_tree(source, staged_parent, f"{name}-chat", extra_ignore=extra_ignore)
-        (staged / CHAT_MARK).write_text(f"Installed by Quartz from bundled herdr-chat {CHAT_VERSION}.\n", encoding="utf-8")
+        (staged / CHAT_MARK).write_text(f"Installed by Herdr Loom from bundled herdr-chat {CHAT_VERSION}.\n", encoding="utf-8")
         if name == "chat":
             (staged / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         elif name == "chat-menu":
@@ -484,7 +484,7 @@ def ensure_runtime(app_home: Path, selected: set[str] | None = None, repo_root: 
     chosen = {"chat"} if selected is None else set(selected)
     unknown = chosen - {"chat"}
     if unknown:
-        raise RuntimeProvisionError(f"unknown Quartz integrations: {', '.join(sorted(unknown))}")
+        raise RuntimeProvisionError(f"unknown Herdr Loom integrations: {', '.join(sorted(unknown))}")
     if not chosen:
         return
 

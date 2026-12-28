@@ -70,7 +70,16 @@ done
 rmdir "$APP/mods-incoming" 2>/dev/null || true
 [ -z "$MISSING" ] || echo "added missing shared mods:$MISSING"
 
-cp "$REPO/themes/quartz-light.json" "$REPO/themes/quartz-dark.json" "$APP/themes/"
+install_theme_if_missing() {
+  theme_source_path="$1"
+  theme_target_path="$APP/themes/$(basename "$theme_source_path")"
+  if [ ! -e "$theme_target_path" ] && [ ! -L "$theme_target_path" ]; then
+    cp "$theme_source_path" "$theme_target_path"
+  fi
+}
+mkdir -p "$APP/themes"
+install_theme_if_missing "$REPO/themes/herdr-vscode-light-modern.json"
+install_theme_if_missing "$REPO/themes/herdr-vscode-dark-modern.json"
 
 for m in $NEW; do herdr-app check "$APP/mods/$m" >/dev/null 2>&1 || { echo "installed check failed: $m" >&2; exit 1; }; done
 
@@ -80,4 +89,4 @@ trap - EXIT HUP INT TERM
 
 echo "installed: $(echo $NEW | wc -w | tr -d ' ') Herdr Loom mods, $(echo $SHARED | wc -w | tr -d ' ') shared mods, layouts/herdr-loom.json, layout:herdr-loom keys"
 echo "switch to it:  herdr-app do layout.switch '{\"name\":\"herdr-loom\"}'"
-echo "any existing Quartz layout remains available; other Herdr layouts are untouched"
+echo "other layouts and the active layout are unchanged"

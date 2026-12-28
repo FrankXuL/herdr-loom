@@ -589,11 +589,13 @@ export class Composer {
     const working = c.working;
     const typed = this.hasContent();
     const stop = working && !typed;
+    const tintIdle = !working && !typed && t.raised === t.surface;
     // The composer has the keyboard here: a stop key the field keeps (Ctrl+C off macOS) wouldn't stop.
     const stopKey = keyHint("stop", { inFields: true });
     const btn = h_flex().id(stop ? "stop" : "send").flex_none().w(30).h(30).rounded(10).items_center().justify_center().cursor_pointer()
-      .bg(stop ? t.foreground : typed ? t.solid : t.raised)
+      .bg(stop ? t.foreground : typed ? t.solid : tintIdle ? alpha(t.foreground, 0.08) : t.raised)
       .text_color(stop ? t.background : typed ? t.solid_foreground : t.dim)
+      .when(tintIdle, (s) => s.border_1().border_color(alpha(t.foreground, 0.16)))
       .hover((s) => s.opacity(0.85))
       .tooltip(stop ? `Stop (Esc${stopKey ? ` · ${stopKey}` : ""})` : (c.queueBusy || c.queueHasPending) ? "Add to queue (Enter)" : "Send (Enter)")
       .on_click((_e, cx) => c.action(stop ? "herdrchat_stop" : "herdrchat_enter", cx))

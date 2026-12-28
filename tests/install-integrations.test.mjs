@@ -12,6 +12,7 @@ import {
   readdir,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { delimiter, join } from "node:path";
@@ -79,6 +80,7 @@ async function scratchInstall() {
   const home = join(root, "home");
   const app = join(home, "herdr-app");
   const bin = join(root, "bin");
+  const checkLog = join(root, "herdr-app-checks.log");
   const layouts = join(app, "layouts");
 
   await mkdir(repo, { recursive: true });
@@ -87,7 +89,7 @@ async function scratchInstall() {
   }
   await copyFile(join(projectRoot, "keys.json"), join(repo, "keys.json"));
   await mkdir(join(repo, "scripts"), { recursive: true });
-  for (const script of ["install-quartz.sh", "configure-quartz.py", "quartz_runtime.py"]) {
+  for (const script of ["install-quartz.sh", "assemble-file-preview.mjs", "configure-quartz.py", "quartz_runtime.py"]) {
     await copyFile(join(projectRoot, "scripts", script), join(repo, "scripts", script));
   }
   await replaceOnlyRuntimeFunction(join(repo, "scripts", "quartz_runtime.py"));
@@ -107,8 +109,11 @@ async function scratchInstall() {
   await writeFile(herdrApp, [
     "#!/bin/sh",
     "set -eu",
+    'if [ -n "${HERDR_TEST_CHECK_LOG:-}" ]; then printf "%s|%s|%s\\n" "$0" "${1:-}" "${2:-}" >> "$HERDR_TEST_CHECK_LOG"; fi',
     '[ "${1:-}" = "check" ] || exit 64',
     '[ -f "$2/mod.json" ] || exit 65',
+    'case "$2" in */wb-file-preview) for file in main.js common.js links.js symbols.js; do [ -f "$2/base/$file" ] || exit 66; done; [ -d "$2/renderer" ] || exit 67 ;; esac',
+    'if [ "${HERDR_TEST_REJECT_PREVIEW:-}" = "1" ]; then case "$2" in */wb-file-preview) exit 68 ;; esac; fi',
     "exit 0",
     "",
   ].join("\n"));
@@ -120,6 +125,7 @@ async function scratchInstall() {
     home,
     app,
     bin,
+    checkLog,
     layoutTarget: join(layouts, "quartz-store.json"),
     keyTarget: join(app, "keys-store.json"),
   };
@@ -135,6 +141,7 @@ function runInstaller(fixture, args = [], extraEnv = {}) {
       PATH: [fixture.bin, process.env.PATH ?? ""].join(delimiter),
       HOME: fixture.home,
       HERDR_APP_HOME: fixture.app,
+      HERDR_TEST_CHECK_LOG: fixture.checkLog,
       QUARTZ_RUNTIME_CACHE: "",
       QUARTZ_RUNTIME_OFFLINE: "1",
       QUARTZ_TEST_RUNTIME_FAIL: "",
@@ -143,9 +150,31 @@ function runInstaller(fixture, args = [], extraEnv = {}) {
   });
 }
 
-function assertInstalled(result) {
+async function assertInstalled(result, fixture) {
+  let checks = "(no native checks recorded)";
+  try {
+    checks = await readFile(fixture.checkLog, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
   assert.equal(result.error, undefined, result.error?.message);
-  assert.equal(result.status, 0, `installer failed\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+  assert.equal(result.status, 0, `installer failed\nstdout: ${result.stdout}\nstderr: ${result.stderr}\nchecks:\n${checks}`);
+}
+
+async function previewCheckPaths(fixture) {
+  const output = await readFile(fixture.checkLog, "utf8");
+  return output.split(/\r?\n/).map((line) => line.split("|").at(-1))
+    .filter((candidate) => candidate?.endsWith("/wb-file-preview"));
+}
+
+async function assertPreviewCheckTargets(fixture, installRuns) {
+  const paths = await previewCheckPaths(fixture);
+  const installed = join(fixture.app, "mods", "wb-file-preview");
+  assert.equal(paths.length, installRuns * 2, "each install checks the assembled source and installed mod");
+  assert.equal(paths.filter((candidate) => candidate === installed).length, installRuns);
+  for (const candidate of paths.filter((path) => path !== installed)) {
+    assert.match(candidate, /herdr-loom-file-preview\.[^/]+\/wb-file-preview$/);
+  }
 }
 
 async function assertConfigLinks(fixture) {
@@ -194,7 +223,10 @@ async function assertInstalledState(
   assert.deepEqual(keys["layout:herdr-loom"], expectedLoom);
   assert.deepEqual(keys.global, initialKeys.global);
   assert.deepEqual(keys["layout:other"], initialKeys["layout:other"]);
-  assert.deepEqual(keys["mod:wb-file-preview"], { "cmd-f": "wb-tabs.find_in_file" });
+  assert.deepEqual(keys["mod:wb-file-preview"], {
+    "cmd-f": "wb-tabs.find_in_file",
+    "cmd-s": "wb-tabs.save_file",
+  });
   assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:herdr-loom", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat", "mod:wb-file-preview"]);
   await assertConfigLinks(fixture);
 }
@@ -208,6 +240,21 @@ async function runtimeCalls(fixture) {
   }
 }
 
+async function fileMap(root, prefix = "") {
+  const entries = await readdir(root, { withFileTypes: true });
+  const files = new Map();
+  for (const entry of entries) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) {
+      for (const [name, size] of await fileMap(full, relative)) files.set(name, size);
+    } else if (entry.isFile()) {
+      files.set(relative, (await lstat(full)).size);
+    }
+  }
+  return files;
+}
+
 async function dispose(fixture) {
   await rm(fixture.root, { recursive: true, force: true });
 }
@@ -215,8 +262,19 @@ async function dispose(fixture) {
 test("a fresh install enables built-in Chat, places usage-meter bottom-left, and is idempotent", async () => {
   const fixture = await scratchInstall();
   try {
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     await assertInstalledState(fixture);
+    for (const name of ["main.js", "common.js", "links.js", "symbols.js"]) {
+      assert.equal(
+        await readFile(join(fixture.app, "mods", "wb-file-preview", "base", name), "utf8"),
+        await readFile(join(fixture.repo, "mods", "ide-editor", name), "utf8"),
+      );
+    }
+    assert.deepEqual(
+      await fileMap(join(fixture.app, "mods", "wb-file-preview", "renderer")),
+      await fileMap(join(fixture.repo, "runtime", "mermaid")),
+    );
+    await assertPreviewCheckTargets(fixture, 1);
     for (const mod of ["wb-history", "wb-session-restore", "wb-home", "wb-tab-menu", "wb-file-preview"]) {
       assert.deepEqual(
         await json(join(fixture.app, "mods", mod, "mod.json")),
@@ -237,9 +295,47 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
       mod: "usage-meter",
       props: { block: "usage", placement: "sidebar-bottom" },
     });
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     await assertInstalledState(fixture);
+    await assertPreviewCheckTargets(fixture, 2);
     assert.deepEqual(await runtimeCalls(fixture), [["chat"], ["chat"]]);
+  } finally {
+    await dispose(fixture);
+  }
+});
+
+test("a failed assembled preview precheck leaves app install inputs untouched", async () => {
+  const fixture = await scratchInstall();
+  try {
+    const originalKeys = await readFile(join(fixture.app, "keys.json"), "utf8");
+    const originalLayout = await readFile(join(fixture.app, "layouts", "quartz.json"), "utf8");
+    const result = runInstaller(fixture, [], { HERDR_TEST_REJECT_PREVIEW: "1" });
+    assert.notEqual(result.status, 0, "the native precheck rejected the assembled preview");
+    assert.equal(await readFile(join(fixture.app, "keys.json"), "utf8"), originalKeys);
+    assert.equal(await readFile(join(fixture.app, "layouts", "quartz.json"), "utf8"), originalLayout);
+    assert.equal(await exists(join(fixture.app, "layouts", "herdr-loom.json")), false);
+    assert.equal(await exists(join(fixture.app, "mods", "wb-file-preview")), false);
+    const paths = await previewCheckPaths(fixture);
+    assert.equal(paths.length, 1, "only the assembled source precheck ran");
+    assert.notEqual(paths[0], join(fixture.app, "mods", "wb-file-preview"));
+  } finally {
+    await dispose(fixture);
+  }
+});
+
+test("an assembly failure exits before replacing app files", async () => {
+  const fixture = await scratchInstall();
+  try {
+    const originalKeys = await readFile(join(fixture.app, "keys.json"), "utf8");
+    const originalLayout = await readFile(join(fixture.app, "layouts", "quartz.json"), "utf8");
+    await unlink(join(fixture.repo, "mods", "ide-editor", "main.js"));
+    const result = runInstaller(fixture);
+    assert.notEqual(result.status, 0, "assembly rejects a missing editor dependency");
+    assert.equal(await readFile(join(fixture.app, "keys.json"), "utf8"), originalKeys);
+    assert.equal(await readFile(join(fixture.app, "layouts", "quartz.json"), "utf8"), originalLayout);
+    assert.equal(await exists(join(fixture.app, "layouts", "herdr-loom.json")), false);
+    assert.equal(await exists(join(fixture.app, "mods", "wb-file-preview")), false);
+    assert.equal(await exists(fixture.checkLog), false, "native checks do not run after assembly fails");
   } finally {
     await dispose(fixture);
   }
@@ -261,9 +357,14 @@ test("reinstall refreshes Herdr Loom-owned usage-meter while preserving shared i
     await mkdir(existingUsage, { recursive: true });
     await writeFile(join(existingUsage, "mod.json"), '{"title":"stale usage copy"}\n');
 
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     assert.equal(await readFile(join(existingShared, "mod.json"), "utf8"), '{"title":"local editor copy"}\n');
     assert.equal(await readFile(join(existingShared, "local-config.json"), "utf8"), '{"keep":true}\n');
+    assert.equal(
+      await readFile(join(fixture.app, "mods", "wb-file-preview", "base", "main.js"), "utf8"),
+      await readFile(join(fixture.repo, "mods", "ide-editor", "main.js"), "utf8"),
+      "file preview uses the repository editor source without replacing the local ide-editor mod",
+    );
     assert.equal(await readFile(join(localNvim, "mod.json"), "utf8"), '{"title":"user local herdr-nvim"}\n');
     assert.deepEqual(
       await json(join(existingUsage, "mod.json")),
@@ -278,7 +379,7 @@ test("installer output uses the Herdr Loom layout name and switch command", asyn
   const fixture = await scratchInstall();
   try {
     const result = runInstaller(fixture);
-    assertInstalled(result);
+    await assertInstalled(result, fixture);
     assert.match(result.stdout, /layouts\/herdr-loom\.json, layout:herdr-loom keys/);
     assert.match(result.stdout, /herdr-app do layout\.switch '\{"name":"herdr-loom"\}'/);
   } finally {
@@ -328,7 +429,7 @@ test("reinstalling over a legacy Nvim setup preserves old layout state and migra
       },
     });
 
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     await assertInstalledState(
       fixture,
       { ...initialKeys["layout:quartz"], "cmd-e": "mod.open:herdr-nvim", "cmd-o": "herdr-nvim.pick" },
@@ -351,7 +452,7 @@ test("reinstalling over a legacy Nvim setup preserves old layout state and migra
       },
     });
 
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     await assertInstalledState(
       fixture,
       { ...initialKeys["layout:quartz"], "cmd-e": "user.custom.editor", "cmd-o": "herdr-nvim.pick" },
@@ -370,7 +471,7 @@ test("reinstalling over a legacy Nvim setup preserves old layout state and migra
 test("a runtime failure does not replace the last successful layout or keys", async () => {
   const fixture = await scratchInstall();
   try {
-    assertInstalled(runInstaller(fixture));
+    await assertInstalled(runInstaller(fixture), fixture);
     await assertInstalledState(fixture);
     const [beforeLayout, beforeKeys] = await Promise.all([
       json(join(fixture.app, "layouts", "herdr-loom.json")),

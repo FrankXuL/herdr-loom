@@ -36,6 +36,7 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), and its
 - Node unit tests: `node --test tests/*.test.mjs` (or `node --test tests/<file>.test.mjs` while iterating).
 - Python script tests: `python3 -m unittest discover -s tests -p 'test_*.py'`.
 - Herdr mod validation (when `herdr-app` is installed): `herdr-app check mods/<mod>`.
+- `wb-file-preview` needs assembled native validation: `stage="$(mktemp -d)"; node scripts/assemble-file-preview.mjs "$PWD" "$stage/wb-file-preview"; herdr-app check "$stage/wb-file-preview"; rm -rf "$stage"` (the assembly includes `ide-editor` JavaScript and all files under `runtime/mermaid/`; the installer and `scripts/check.mjs` do this automatically).
 - Local reinstall with native Chat enabled: `sh scripts/install-quartz.sh`.
 - Keep working-draft notes in `docs/dev/` out of unrelated feature/fix commits.
 - **Primary workspace & worktree workflow**: Keep the primary checkout clean on the latest `main` (`git pull --ff-only origin main`). Do all feature, bug-fix, and experiment development in a dedicated `git worktree` (for example `git worktree add ../herdr-loom-<topic> -b <branch> main`); integrate back into `main` only after verification passes, then prune the temporary worktree.

@@ -24,15 +24,26 @@ fi
 command -v herdr-app >/dev/null 2>&1 || { echo "herdr-app is not on PATH" >&2; exit 1; }
 [ -d "$APP" ] || { echo "no Herdr app folder at $APP" >&2; exit 1; }
 
+PREVIEW_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/herdr-loom-file-preview.XXXXXX")"
+PREVIEW_MOD="$PREVIEW_STAGE/wb-file-preview"
+STAGE=""
+cleanup() {
+  rm -rf "$PREVIEW_STAGE"
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+node "$REPO/scripts/assemble-file-preview.mjs" "$REPO" "$PREVIEW_MOD" >/dev/null
+
 for m in $NEW $SHARED; do
-  herdr-app check "$REPO/mods/$m" >/dev/null 2>&1 || { echo "check failed: mods/$m" >&2; exit 1; }
+  CHECK_MOD="$REPO/mods/$m"
+  [ "$m" != "wb-file-preview" ] || CHECK_MOD="$PREVIEW_MOD"
+  herdr-app check "$CHECK_MOD" >/dev/null 2>&1 || { echo "check failed: mods/$m" >&2; exit 1; }
 done
 
 # Compose and validate config before replacing installed mods or themes. The
 # private staging directory is discarded if any later install step fails.
 STAGE="$(mktemp -d "$APP/.quartz-install.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
-trap 'exit 1' HUP INT TERM
 python3 "$REPO/scripts/configure-quartz.py" prepare "$REPO" "$APP" "$STAGE"
 
 # A mod folder must appear with its mod.json already in place, or Herdr docks it.
@@ -41,8 +52,10 @@ python3 "$REPO/scripts/configure-quartz.py" prepare "$REPO" "$APP" "$STAGE"
 mkdir -p "$APP/mods-incoming"
 for m in $NEW; do
   rm -rf "$APP/mods-incoming/$m"
+  SOURCE_MOD="$REPO/mods/$m"
+  [ "$m" != "wb-file-preview" ] || SOURCE_MOD="$PREVIEW_MOD"
   rsync -a --exclude '*.d.ts' --exclude 'jsconfig.json' --exclude '.DS_Store' --exclude '*.error' \
-    "$REPO/mods/$m/" "$APP/mods-incoming/$m/"
+    "$SOURCE_MOD/" "$APP/mods-incoming/$m/"
   rm -rf "$APP/mods/$m"
   mv "$APP/mods-incoming/$m" "$APP/mods/"
 done
@@ -62,7 +75,7 @@ cp "$REPO/themes/quartz-light.json" "$REPO/themes/quartz-dark.json" "$APP/themes
 for m in $NEW; do herdr-app check "$APP/mods/$m" >/dev/null 2>&1 || { echo "installed check failed: $m" >&2; exit 1; }; done
 
 python3 "$REPO/scripts/configure-quartz.py" commit "$APP" "$STAGE"
-rm -rf "$STAGE"
+rm -rf "$STAGE" "$PREVIEW_STAGE"
 trap - EXIT HUP INT TERM
 
 echo "installed: $(echo $NEW | wc -w | tr -d ' ') Herdr Loom mods, $(echo $SHARED | wc -w | tr -d ' ') shared mods, layouts/herdr-loom.json, layout:herdr-loom keys"

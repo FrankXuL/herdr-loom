@@ -86,16 +86,18 @@ async function loadView({ props = {}, values = new Map(), checking = true, readT
     readTextFile, writeTextFile, async () => new Promise(() => {}), () => theme, () => ({ font_family: "mono", ui_font: "sans" }), () => checking,
     () => {}, () => [], paneList, focusedPane,
     "ide.fs", "ide.editor.cmd", "ide.filetabs", "ide.dirty", "ide.goto", "ide.cursor", "ide.reveal", currentSpace,
-    () => ({ path: props.root ?? "/repo" }), (root, path) => path.slice((root ?? "/repo").length + 1), (what) => values.set("ide.open", what), () => {}, () => "#fff", resolveLink, findHeading, {}, () => [],
+    () => ({ path: props.root ?? "/repo" }), (root, path) => path.slice((root ?? "/repo").length + 1), (what) => values.set("ide.open", { space: props.space ?? "space-1", ...what }), () => {}, () => "#fff", resolveLink, findHeading, {}, () => [],
   );
   const source = await readFile(new URL("../mods/wb-file-preview/main.js", import.meta.url), "utf8");
   const code = source.replace(/^import .*;\s*$/gm, "").replace("export default class FilePreview", "class FilePreview");
   const FilePreview = new Function(
-    "IdeEditor", "div", "props", "checking", "panes", "focused", "theme",
+    "IdeEditor", "div", "props", "checking", "panes", "focused", "theme", "openInEditor", "project", "relTo", "activeSpace", "resolveLink",
     "openHtmlPreview", "openInDefaultBrowser", "prepareMarkdown", "markdownBody",
     `${code}\nreturn FilePreview;`,
   )(
     IdeEditor, fakeElement, () => props, () => checking, paneList, focusedPane, () => theme,
+    (what) => values.set("ide.open", { space: props.space ?? "space-1", ...what }),
+    () => ({ path: props.root ?? "/repo" }), (root, path) => path.slice((root ?? "/repo").length + 1), currentSpace, resolveLink,
     openHtmlPreview, openInDefaultBrowser, prepareMarkdown, markdownBody,
   );
   return { FilePreview, IdeEditor, created, tasks, values, cx };
@@ -277,6 +279,9 @@ test("local HTML tries Herdr Browser once on open; remote HTML never runs a loca
   const auto = tasks.at(-1);
   await auto(cx);
   assert.deepEqual(attempts, [["/repo/index.html", null]]);
+  assert.equal(view.herdrBrowserOpened, false);
+  assert.equal(allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-refresh-herdr"), undefined);
+  assert.ok(allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-open-default"));
   view.tick(cx);
   assert.equal(attempts.length, 1);
 
@@ -288,6 +293,38 @@ test("local HTML tries Herdr Browser once on open; remote HTML never runs a loca
   });
   init(new remote.FilePreview(), remote.cx);
   assert.deepEqual(remoteCalls, []);
+});
+
+test("a successful local Herdr Browser open leaves a refresh action after saving HTML edits", async () => {
+  const attempts = [];
+  const writes = [];
+  const setup = await loadView({
+    props: { uid: "html-refresh", path: "/repo/index.html", root: "/repo", rel: "index.html" },
+    checking: false,
+    openHtmlPreview: async (...args) => { attempts.push(args); return { ok: true }; },
+    writeTextFile: async (...args) => { writes.push(args); },
+  });
+  const view = new setup.FilePreview();
+  init(view, setup.cx);
+  view.show(view.b, "<main>saved version</main>");
+  view.b.state = "ready";
+  await setup.tasks.at(-1)(setup.cx);
+  assert.equal(view.herdrBrowserOpened, true);
+
+  view.b.code.set_value("<main>updated version</main>");
+  const pendingRefresh = allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-refresh-herdr");
+  assert.match(pendingRefresh._props.tooltip?.[0] ?? "", /saved HTML file.*Save first/);
+  view.command("save", setup.cx);
+  await setup.tasks.at(-1)(setup.cx);
+  assert.equal(view.b.dirty, false);
+  assert.equal(writes.length, 1);
+  const refresh = allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-refresh-herdr");
+  assert.ok(refresh);
+  assert.match(refresh._props.tooltip?.[0] ?? "", /Refresh in Herdr Browser/);
+
+  refresh.onClick(null, setup.cx);
+  await setup.tasks.at(-1)(setup.cx);
+  assert.deepEqual(attempts, [["/repo/index.html", null], ["/repo/index.html", null]]);
 });
 
 test("line, source preference, and restore key suppress automatic HTML browser launch", async () => {
@@ -415,10 +452,13 @@ test("ordinary Markdown avoids rescanning its buffer on every editor tick", asyn
   assert.deepEqual(requests, []);
 });
 
-test("Markdown headings and relative links continue through the inherited link handler", async () => {
+test("Markdown keeps web and anchor links and sends local file links to the workbench", async () => {
   const values = new Map();
+  const openedCommands = [];
   const { FilePreview, cx } = await loadView({
-    props: { uid: "md-links", path: "/repo/docs/readme.md", root: "/repo", rel: "docs/readme.md" }, values,
+    props: { uid: "md-links", space: "space-2", path: "/repo/docs/readme.md", root: "/repo", rel: "docs/readme.md", on: null },
+    values,
+    exec: async (...args) => { openedCommands.push(args); return { code: 0 }; },
   });
   const view = new FilePreview();
   init(view, cx);
@@ -432,5 +472,34 @@ test("Markdown headings and relative links continue through the inherited link h
 
   assert.deepEqual(openedUrls, ["https://example.com/docs"]);
   assert.equal(view.b.sectionAt, "# Intro\n\n".length);
-  assert.equal(values.get("ide.open").path, "/repo/guide.md");
+  assert.deepEqual(values.get("ide.open"), {
+    space: "space-2", kind: "file", path: "/repo/guide.md", on: null, root: "/repo", rel: "guide.md", preview: true,
+  });
+
+  view.followLink(view.b, "./assets/report.pdf", cx);
+  assert.deepEqual(values.get("ide.open"), {
+    space: "space-2", kind: "file", path: "/repo/docs/assets/report.pdf", on: null, root: "/repo", rel: "docs/assets/report.pdf", preview: true,
+  });
+  assert.deepEqual(openedCommands, [], "PDF and image links do not launch macOS open");
+});
+
+test("remote Markdown file links keep their machine and project root in the preview request", async () => {
+  const values = new Map();
+  const openedCommands = [];
+  const { FilePreview, cx } = await loadView({
+    props: { uid: "md-remote-links", space: "space-3", path: "/repo/docs/readme.md", root: "/repo", rel: "docs/readme.md", on: "build-host" },
+    values,
+    exec: async (...args) => { openedCommands.push(args); return { code: 0 }; },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "# Guide");
+  view.b.state = "ready";
+
+  view.followLink(view.b, "../assets/report.pdf", cx);
+
+  assert.deepEqual(values.get("ide.open"), {
+    space: "space-3", kind: "file", path: "/repo/assets/report.pdf", on: "build-host", root: "/repo", rel: "assets/report.pdf", preview: true,
+  });
+  assert.deepEqual(openedCommands, []);
 });

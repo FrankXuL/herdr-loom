@@ -65,19 +65,38 @@ test("checkAvoidIdentifiers flags forbidden glossary terms in DOM IDs and declar
 });
 
 test("modsToCheck always includes mods/chat plus changed non-ide mods only", () => {
-  const existing = ["mods/chat", "mods/new-chat", "mods/wb-search", "mods/ide-editor"];
+  const existing = ["mods/chat", "mods/new-chat", "mods/wb-search", "mods/wb-file-preview", "mods/ide-editor"];
   assert.deepEqual(
     modsToCheck(["README.md", "mods/ide-editor/main.js"], existing),
-    ["mods/chat"],
+    ["mods/chat", "mods/wb-file-preview"],
   );
   assert.deepEqual(
     modsToCheck(["mods/wb-search/indexer.mjs", "mods/new-chat/main.js", "mods/wb-search/main.js", "mods/ide-editor/main.js"], existing),
-    ["mods/chat", "mods/new-chat", "mods/wb-search"],
+    ["mods/chat", "mods/new-chat", "mods/wb-file-preview", "mods/wb-search"],
+  );
+  assert.deepEqual(
+    modsToCheck(["mods/wb-file-preview/main.js"], existing),
+    ["mods/chat", "mods/wb-file-preview"],
   );
   assert.deepEqual(
     modsToCheck(["mods/deleted-mod/main.js"], existing),
     ["mods/chat"],
   );
+});
+
+test("modsToCheck validates file preview when its editor, renderer, or assembler changes", () => {
+  const existing = ["mods/chat", "mods/ide-editor", "mods/wb-file-preview"];
+  for (const changed of [
+    "mods/ide-editor/main.js",
+    "runtime/mermaid/render.mjs",
+    "scripts/assemble-file-preview.mjs",
+  ]) {
+    assert.deepEqual(
+      modsToCheck([changed], existing),
+      ["mods/chat", "mods/wb-file-preview"],
+      `${changed} validates the assembled wb-file-preview dependency without checking ide-editor separately`,
+    );
+  }
 });
 
 test("checkGpuiFile flags ScrollHandle allocation inside render() and async GPUI event handlers", () => {

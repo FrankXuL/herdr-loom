@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { assembleFilePreview } from "./assemble-file-preview.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
@@ -114,7 +115,14 @@ export function modsToCheck(changedFiles, existingMods) {
   const selected = new Set();
   if (available.has("mods/chat")) selected.add("mods/chat");
   for (const file of changedFiles) {
-    const match = /^mods\/([^/]+)\//.exec(String(file).replaceAll("\\", "/"));
+    const normalized = String(file).replaceAll("\\", "/");
+    if (available.has("mods/wb-file-preview")
+      && (normalized.startsWith("mods/ide-editor/")
+        || normalized.startsWith("runtime/mermaid/")
+        || normalized === "scripts/assemble-file-preview.mjs")) {
+      selected.add("mods/wb-file-preview");
+    }
+    const match = /^mods\/([^/]+)\//.exec(normalized);
     if (!match) continue;
     const modName = match[1];
     if (modName.startsWith("ide-")) continue;
@@ -441,7 +449,17 @@ function main(argv = process.argv.slice(2)) {
   const targets = modsToCheck(changedRepoFiles(REPO_ROOT), listModDirs(REPO_ROOT));
   if (herdrApp) {
     for (const modDir of targets) {
-      runCommand(herdrApp, ["check", modDir], REPO_ROOT);
+      if (modDir === "mods/wb-file-preview") {
+        const stage = mkdtempSync(path.join(os.tmpdir(), "herdr-file-preview-check-"));
+        try {
+          const assembled = assembleFilePreview(REPO_ROOT, path.join(stage, "wb-file-preview"));
+          runCommand(herdrApp, ["check", assembled], REPO_ROOT);
+        } finally {
+          rmSync(stage, { recursive: true, force: true });
+        }
+      } else {
+        runCommand(herdrApp, ["check", modDir], REPO_ROOT);
+      }
     }
   } else {
     console.log(`Skipping \`herdr-app check\` for ${targets.join(", ")} (\`herdr-app\` binary not found).`);

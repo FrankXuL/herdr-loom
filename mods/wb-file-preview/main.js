@@ -1,4 +1,6 @@
 import IdeEditor from "./base/main.js";
+import { activeSpace, openInEditor, project, relTo } from "./base/common.js";
+import { resolveLink } from "./base/links.js";
 import { div } from "gpui-kit";
 import { props, checking, panes, focused, theme } from "herdr";
 import { openHtmlPreview, openInDefaultBrowser } from "./html.js";
@@ -13,6 +15,7 @@ export default class FilePreview extends IdeEditor {
     const p = props() ?? {};
     this.restoreKey = p.restoreKey ?? null;
     this.paneId = p.pane ?? null;
+    this.space = p.space ?? null;
     this.initialMarkdownMode = p.view === "source" ? "source" : "preview";
     this.initialMarkdownModePending = true;
     this.markdownPrepared = null;
@@ -21,13 +24,15 @@ export default class FilePreview extends IdeEditor {
     this.markdownPrepareAt = 0;
     this.markdownPreviewStamp = null;
     this.defaultBrowserResult = null;
+    this.herdrBrowserOpened = false;
 
     super.init(_props, cx);
 
     if (isHtml(this.b.path) && this.b.on === null && p.view !== "source" && !p.line && !this.restoreKey && !checking()) {
       const path = this.b.path;
       cx.spawn(async (eventCx) => {
-        await openHtmlPreview(path, null);
+        const result = await openHtmlPreview(path, null);
+        if (result?.ok) this.herdrBrowserOpened = true;
         eventCx?.notify();
       });
     }
@@ -73,6 +78,22 @@ export default class FilePreview extends IdeEditor {
     const wasPreview = this.b.mdPreview;
     super.openFind(replace, cx);
     if (wasPreview && !this.b.mdPreview) this.markdownPrepareAt++;
+  }
+
+  followLink(b, url, cx) {
+    const root = b.root ?? project()?.path ?? null;
+    const link = resolveLink(url, b.path, root);
+    if (link.kind !== "file") return super.followLink(b, url, cx);
+
+    openInEditor({
+      space: this.space ?? activeSpace()?.id ?? null,
+      kind: "file",
+      path: link.path,
+      on: b.on,
+      root,
+      rel: relTo(root, link.path),
+      preview: true,
+    });
   }
 
   prepareMarkdownPreview(cx, force = false) {
@@ -144,6 +165,12 @@ export default class FilePreview extends IdeEditor {
         : "Open this file in your default browser.";
       return super.button(id, text, primary, action, t).tooltip(tip);
     }
+    if (id === "file-preview-refresh-herdr") {
+      const tip = this.b.dirty
+        ? "Refreshes the saved HTML file. Save first to include your edits."
+        : "Refresh in Herdr Browser.";
+      return super.button(id, text, primary, action, t).tooltip(tip);
+    }
     return super.button(id, text, primary, action, t);
   }
 
@@ -158,6 +185,15 @@ export default class FilePreview extends IdeEditor {
       }, t));
     }
     if (isHtml(b.path) && b.on === null) {
+      if (this.herdrBrowserOpened) {
+        toolbar = toolbar.child(this.button("file-preview-refresh-herdr", "Refresh", false, (cx) => {
+          cx.spawn(async (eventCx) => {
+            const result = await openHtmlPreview(b.path, b.on);
+            if (result?.ok) this.herdrBrowserOpened = true;
+            eventCx?.notify();
+          });
+        }, t));
+      }
       toolbar = toolbar.child(this.button("file-preview-open-default", "Open in Default Browser", false, (cx) => {
         cx.spawn(async (eventCx) => {
           this.defaultBrowserResult = await openInDefaultBrowser(b.path, b.on);

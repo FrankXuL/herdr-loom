@@ -6,7 +6,7 @@ export const STATE_VERSION = 1;
 const object = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : null;
 const text = (value) => typeof value === "string" && value.length ? value : null;
 const positiveInt = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
-const isFileMod = (mod) => mod === "ide-editor" || mod === "wb-file-preview";
+export const isFileMod = (mod) => mod === "ide-editor" || mod === "wb-file-preview";
 
 /** Pick the workbench mod that opens a restorable file path. */
 export function fileModForPath(path) {

@@ -150,13 +150,15 @@ function linkifyLine(line, references) {
 }
 
 function linkifyMarkdown(text) {
-  const lines = String(text ?? "").split("\n");
+  const source = String(text ?? "");
+  if (!/https?:\/\//i.test(source)) return source;
+  const lines = source.split("\n");
   const references = new Set(lines.map((line) => REFERENCE.exec(line)?.[1]?.trim().replace(/\s+/g, " ").toLowerCase()).filter(Boolean));
   let fence = null;
   return lines.map((line) => {
     if (fence) {
       const escaped = fence.marker[0] === "`" ? "`" : "~";
-      const close = new RegExp(`^ {0,3}${escaped}{${fence.marker.length},}[ \\t]*$`).test(line);
+      const close = new RegExp(`^ {0,3}${escaped}{${fence.marker.length},}[ \\t]*\\r?$`).test(line);
       if (close) fence = null;
       return line;
     }

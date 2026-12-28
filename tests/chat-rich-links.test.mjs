@@ -112,6 +112,23 @@ test("existing Markdown links, angle autolinks, images, code and local file link
   assert.equal(rich.textViews[0].text, reply);
 });
 
+test("CRLF fenced blocks end before following prose URLs without changing block data", () => {
+  const rich = loadRich();
+  const opened = [];
+  const markdown = "```text\r\nhttps://example.test/in-code\r\n```\r\nOpen https://example.test/after-fence";
+  const item = { id: "crlf-fence", blocks: [{ type: "markdown", text: markdown }] };
+
+  rich.blocks(item, context(opened));
+
+  assert.equal(
+    rich.textViews[0].text,
+    "```text\r\nhttps://example.test/in-code\r\n```\r\nOpen <https://example.test/after-fence>",
+  );
+  assert.equal(item.blocks[0].text, markdown);
+  clickView(rich.textViews[0], "https://example.test/after-fence");
+  assert.deepEqual(opened, [{ url: "https://example.test/after-fence", cx: "link-click" }]);
+});
+
 test("plain streaming text and Markdown rich blocks share URL rendering", () => {
   const rich = loadRich();
   const opened = [];

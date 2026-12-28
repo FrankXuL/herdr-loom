@@ -1,6 +1,7 @@
 import {
   detectRecoveryPlan,
   fileModForPath,
+  isFileMod,
   normalizeSnapshot,
   providerForTerminal,
   providerSessionId,
@@ -12,7 +13,6 @@ const ALIASES_KEY = "wb-session-restore.ids";
 
 const string = (value) => typeof value === "string" && value.length ? value : null;
 const uniq = (values) => [...new Set((values ?? []).filter((value) => typeof value === "string" && value))];
-const isFileMod = (mod) => mod === "ide-editor" || mod === "wb-file-preview";
 
 function matchesFilePane(candidate, target) {
   return isFileMod(candidate?.mod) && candidate?.props?.path === target.path

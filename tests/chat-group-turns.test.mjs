@@ -24,7 +24,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
+function fakeAdapter({ providers = ["codex", "claude"], disposition = "started", sendGate = null, startError = null } = {}) {
   const started = [];
   let gate = null;
   return {
@@ -32,11 +32,16 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
     installGate() { gate = deferred(); return gate; },
     installedProviders: async () => providers,
     async startHost({ memberId, provider, label, onUpdate }) {
+      if (startError) throw startError;
       if (gate) await gate.promise;
       const handle = {
         memberId, provider, label, address: `t-${memberId}`, updates: onUpdate, sent: [], answers: [], stopped: 0, closed: false,
         store: { state: { commands: [{ name: "compact" }], model: { name: "GPT-5" }, usage: { percent: 12 } } },
-        async send(payload) { handle.sent.push(payload); return { disposition: "started" }; },
+        async send(payload) {
+          handle.sent.push(payload);
+          const gate = Array.isArray(sendGate) ? sendGate.shift() : sendGate;
+          return gate ? await gate.promise : { disposition };
+        },
         async answer(payload) { handle.answers.push(payload); },
         async stop() { handle.stopped += 1; },
         async shutdown() { handle.closed = true; },
@@ -50,20 +55,144 @@ function fakeAdapter({ providers = ["codex", "claude"] } = {}) {
   };
 }
 
-async function makeGroup({ providers, seed = [] } = {}) {
+async function makeGroup({ providers, seed = [], disposition = "started", sendGate = null, startError = null, onRecipientSettled = () => {} } = {}) {
   const io = memoryIo();
   const store = new GroupStore({ dir: "/groups", groupId: "g-test", io, now: () => 1000 });
   await store.load();
-  const adapter = fakeAdapter({ providers });
+  const adapter = fakeAdapter({ providers, disposition, sendGate, startError });
   const changes = [];
   const controller = new GroupController({
     groupId: "g-test", cwd: "/work", store, startHost: adapter, now: () => 1000,
     onChange: () => changes.push(controller.state().turns.length),
+    onRecipientSettled,
   });
   await controller.load();
   for (const provider of seed) await controller.addMember(provider);
   return { controller, adapter, store, io, changes };
 }
+
+test("a queued recipient run keeps its caller id and settles once at a true terminal", async () => {
+  const settled = [];
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], disposition: "queued", onRecipientSettled: (event) => settled.push(event) });
+  const [member] = controller.active();
+  const resolved = await controller.resolveRecipient({ memberId: member.id });
+  const repeated = await controller.resolveRecipient(resolved.target);
+  assert.equal(repeated.recipientId, resolved.recipientId, "all entry paths share the same stable member recipient id");
+  const runId = "qrun-fast-completion";
+  const turn = await controller.dispatch({ target: resolved.target, text: "answer", runId });
+  const recipientId = `group:g-test:${member.id}`;
+  assert.equal(turn.id, runId);
+  assert.deepEqual(controller.recipientState(recipientId), {
+    busy: true,
+    waiting: false,
+    capabilities: { steer: false },
+  });
+  assert.deepEqual(controller.recipientState("group:g-test:missing"), {
+    busy: false, waiting: false, capabilities: { steer: false },
+  });
+
+  const host = adapter.started[0];
+  host.updates({ dialog: { id: "approval-1", method: "permission", title: "Allow?" } }, null);
+  assert.equal(controller.recipientState(recipientId).waiting, true);
+  assert.deepEqual(settled, [], "approval is a wait, not a turn boundary");
+  host.updates({ status: "completed", result: "done" }, runId);
+  host.updates({ status: "completed", result: "late duplicate" }, runId);
+  await until(() => settled.length === 1, "the recipient settlement callback");
+  assert.deepEqual(settled, [{ recipientId, runId, status: "completed" }]);
+});
+
+test("a Group Member can finish before dispatch acknowledgement without losing its queue settlement", async () => {
+  const sendGate = deferred();
+  const settled = [];
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], sendGate, onRecipientSettled: (event) => settled.push(event) });
+  const [member] = controller.active();
+  const runId = "qrun-group-fast";
+  const dispatching = controller.dispatch({ target: memberTarget(member), text: "fast answer", runId });
+  await until(() => adapter.started[0]?.sent.length === 1, "the host send before acknowledgement");
+  adapter.started[0].updates({ status: "completed", result: "done" }, runId);
+  await until(() => settled.length === 1, "the terminal callback before acknowledgement");
+  sendGate.resolve({ disposition: "started" });
+  await dispatching;
+
+  const [turn] = controller.state().turns;
+  assert.equal(turn.id, runId);
+  assert.equal(turn.status, "completed");
+  assert.equal(turn.userBodySeq, 1, "the host terminal proves the accepted prompt entered shared context");
+  assert.equal(turn.replyBodySeq, 2, "the fast reply keeps its later shared-body cursor");
+  assert.deepEqual(settled, [{ recipientId: `group:g-test:${member.id}`, runId, status: "completed" }]);
+});
+
+test("a Peek-started Group Member turn settles the same recipient queue with its external run id", async () => {
+  const settled = [];
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], onRecipientSettled: (event) => settled.push(event) });
+  const [member] = controller.active();
+  await controller.dispatch({ target: memberTarget(member), text: "warm" });
+  const host = adapter.started[0];
+  host.updates({ externalTurn: "start", runId: "peek-run-4", text: "from Peek" }, null);
+  const external = controller.state().turns.find((turn) => turn.external);
+  assert.ok(external);
+  host.updates({ status: "completed", result: "peek answer" }, "peek-run-4");
+  await until(() => settled.length === 1, "the Peek turn settlement");
+  assert.deepEqual(settled, [{ recipientId: `group:g-test:${member.id}`, runId: "peek-run-4", status: "completed", external: true }]);
+});
+
+test("a rejected steer leaves the active Group Member turn intact", async () => {
+  const settled = [];
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], onRecipientSettled: (event) => settled.push(event) });
+  const [member] = controller.active();
+  const first = await controller.dispatch({ target: memberTarget(member), text: "first" });
+  const host = adapter.started[0];
+  host.updates({ status: "running", streamText: "still working" }, first.id);
+  host.send = async () => { throw new Error("steer rejected"); };
+
+  await assert.rejects(controller.dispatch({ target: memberTarget(member), text: "second", mode: "auto", runId: "qrun-rejected-steer" }), /steer rejected/);
+  assert.equal(controller.state().turns.find((turn) => turn.id === first.id).status, "running");
+  assert.deepEqual(settled, [{ recipientId: `group:g-test:${member.id}`, runId: "qrun-rejected-steer", status: "failed" }],
+    "only the rejected new turn settles; the older turn remains active");
+});
+
+test("overlapping Group Member sends supersede only the prior run after its own ACK", async () => {
+  const firstGate = deferred();
+  const secondGate = deferred();
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], sendGate: [firstGate, secondGate] });
+  const [member] = controller.active();
+  const firstDispatch = controller.dispatch({ target: memberTarget(member), text: "first", runId: "qrun-overlap-1" });
+  await until(() => adapter.started[0]?.sent.length === 1, "first send to reach the host");
+  const secondDispatch = controller.dispatch({ target: memberTarget(member), text: "second", runId: "qrun-overlap-2" });
+  await until(() => adapter.started[0]?.sent.length === 2, "second send to reach the host");
+
+  secondGate.resolve({ disposition: "started" });
+  const second = await secondDispatch;
+  firstGate.resolve({ disposition: "started" });
+  const first = await firstDispatch;
+  assert.equal(controller.state().turns.find((turn) => turn.id === first.id).status, "stopped");
+  assert.equal(controller.state().turns.find((turn) => turn.id === first.id).steered, true);
+  assert.equal(controller.state().turns.find((turn) => turn.id === second.id).status, "running");
+});
+
+test("stopping a Group Member notifies the queue once for each cancelled run", async () => {
+  const settled = [];
+  const { controller, adapter } = await makeGroup({ seed: ["codex"], onRecipientSettled: (event) => settled.push(event) });
+  const [member] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(member), text: "stop me", runId: "qrun-stop" });
+  adapter.started[0].updates({ streamText: "last readable text" }, turn.id);
+  assert.equal(controller.runs()[0].streamText, "last readable text", "the live stream is present before Stop");
+  controller.stopMember(member.id);
+  await until(() => settled.length === 1, "the stopped Group Member callback");
+  assert.equal(controller.state().turns.find((entry) => entry.id === turn.id).status, "stopped");
+  assert.equal(controller.state().turns.find((entry) => entry.id === turn.id).result, "last readable text");
+  assert.deepEqual(settled, [{ recipientId: `group:g-test:${member.id}`, runId: turn.id, status: "stopped" }]);
+});
+
+test("a rejected cold start keeps a queue-reserved Group Member id for continuation", async () => {
+  const { controller } = await makeGroup({ startError: new Error("host unavailable") });
+  const resolved = await controller.resolveRecipient({ kind: "provider", provider: "codex" }, { create: true });
+  assert.ok(resolved?.recipientId);
+  await assert.rejects(controller.dispatch({ target: resolved.target, text: "first prompt", runId: "qrun-cold-rejected" }), /host unavailable/);
+  assert.equal(controller.member(resolved.memberId).status, "open");
+  assert.equal(controller.state().turns.find((turn) => turn.id === "qrun-cold-rejected").status, "failed");
+  assert.equal(controller.recipientState(resolved.recipientId).busy, false);
+});
 
 const until = async (predicate, what) => {
   for (let i = 0; i < 200; i++) {
@@ -90,6 +219,41 @@ test("consecutive sends to two Group Members run at the same time", async () => 
   assert.deepEqual(controller.state().turns.map((turn) => turn.userBodySeq), [1, 2]);
 });
 
+test("Group Member context details use the latest host-confirmed queued echo, its own sources, and telemetry", async () => {
+  const { controller, adapter } = await makeGroup({ seed: ["codex"] });
+  const [member] = controller.active();
+  const turn = await controller.dispatch({
+    target: memberTarget(member), text: "Check this diagram", images: [{ path: "/repo/diagram.png" }],
+  });
+  const host = adapter.started[0];
+  host.store.state = {
+    model: { name: "GPT-5", contextWindow: 200_000 },
+    usage: { contextTokens: 80_000, contextWindow: 200_000, percent: 40 },
+    telemetry: { cacheHitPct: 62, cacheReadTokens: 31_000, effectiveInputTokens: 50_000 },
+  };
+  host.store.items = [
+    { id: "old-user", kind: "user", source: "composer", text: "earlier" },
+    { id: "old-tool", kind: "tool", status: "done", title: "old read" },
+    { id: "queued-echo", kind: "user", source: "queued", text: "Check this diagram" },
+    { id: "queued-tool", kind: "tool", status: "completed", title: "Inspect diagram" },
+    { id: "queued-pending", kind: "tool", status: "running", title: "Write result" },
+  ];
+
+  const snapshot = controller.contextSourceSnapshot(member.id);
+  const rosterMember = controller.roster().find((entry) => entry.id === member.id);
+
+  assert.deepEqual(snapshot, {
+    status: "sent", itemId: turn.id, text: "Check this diagram",
+    images: [{ name: "diagram.png", path: "/repo/diagram.png" }],
+    tools: [{ id: "queued-tool", kind: "tool", status: "completed", title: "Inspect diagram" }],
+    pendingToolCount: 1,
+  });
+  assert.equal(rosterMember.usage.contextTokens, 80_000);
+  assert.equal(rosterMember.telemetry.cacheHitPct, 62);
+  assert.equal(rosterMember.model, "GPT-5");
+  assert.equal(rosterMember.modelInfo.contextWindow, 200_000);
+});
+
 test("a member's own host finishes a turn: the Member Turn records the reply", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [codex] = controller.active();
@@ -107,6 +271,43 @@ test("a member's own host finishes a turn: the Member Turn records the reply", a
   assert.equal(settled.durationMs, 42);
   assert.equal(settled.replyBodySeq, 2, "the finalized reply takes the shared body's next cursor");
   assert.equal(controller.status(codex.id), "idle", "a warm host with nothing running is idle");
+});
+
+test("a completed Member Turn with no final reply keeps partial text without treating it as the result", async () => {
+  const { controller, adapter, store, io } = await makeGroup({ seed: ["codex"] });
+  const [codex] = controller.active();
+  const turn = await controller.dispatch({ target: memberTarget(codex), text: "continue" });
+  adapter.started[0].updates({ status: "completed", result: null, noFinalReply: true, partial: "last readable output" }, turn.id);
+
+  await until(() => controller.state().turns[0].status === "completed", "the empty final answer settles");
+  await store.flush();
+  const [settled] = controller.state().turns;
+  assert.deepEqual(
+    { status: settled.status, result: settled.result, noFinalReply: settled.noFinalReply, partial: settled.partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
+  );
+  const [run] = controller.runs();
+  assert.deepEqual(
+    { status: run.status, result: run.result, noFinalReply: run.noFinalReply, partial: run.partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
+    "the timeline projection retains trailing partial output without turning it into a result",
+  );
+
+  const restored = new GroupStore({ dir: "/groups", groupId: "g-test", io, now: () => 1000 });
+  await restored.load();
+  const [afterRestart] = restored.current.turns;
+  assert.deepEqual(
+    { status: afterRestart.status, result: afterRestart.result, noFinalReply: afterRestart.noFinalReply, partial: afterRestart.partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
+  );
+  const restoredController = new GroupController({ groupId: "g-test", cwd: "/work", store: restored, startHost: adapter, now: () => 1000 });
+  await restoredController.load();
+  const [restoredRun] = restoredController.runs();
+  assert.deepEqual(
+    { status: restoredRun.status, result: restoredRun.result, noFinalReply: restoredRun.noFinalReply, partial: restoredRun.partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
+    "the timeline projection retains the same terminal details after restart",
+  );
 });
 
 test("a completed Member Turn keeps its rich blocks while its host is warm", async () => {
@@ -250,7 +451,7 @@ test("a Stop then a late terminal frame keeps the turn stopped", async () => {
 
   const [stopped] = controller.state().turns;
   assert.equal(stopped.status, "stopped", "a late frame never rolls a stopped turn back to completed");
-  assert.equal(stopped.result, null);
+  assert.equal(stopped.result, "partial", "Stop retains the last readable text without changing its stopped state");
 });
 
 test("a queued Alt+Enter follow-up is never superseded by a steer", async () => {

@@ -27,6 +27,8 @@ function hasContextOrTelemetry(reading) {
     || number(reading?.rate) != null
     || number(reading?.ttftMs) != null
     || number(reading?.cacheHitPct) != null
+    || number(reading?.cacheReadTokens) != null
+    || reading?.cacheUsageStatus != null
     || number(reading?.outputTokens) != null
     || reading?.streaming === true;
 }
@@ -85,10 +87,14 @@ export function contextPresentation(reading) {
   const level = contextLevel(reading);
   const used = number(reading?.used);
   const window = number(reading?.window);
-  const rounded = percent == null ? null : Math.round(percent);
+  const displayed = percent == null ? null : Math.floor(percent);
   const rate = number(reading?.rate);
   const ttftMs = number(reading?.ttftMs);
   const cacheHitPct = number(reading?.cacheHitPct);
+  const cacheUsageStatus = reading?.cacheUsageStatus;
+  const cacheReadTokens = number(reading?.cacheReadTokens);
+  const effectiveInputTokens = number(reading?.effectiveInputTokens);
+  const cacheScope = typeof reading?.cacheScope === "string" && reading.cacheScope.trim() ? reading.cacheScope : null;
   const outputTokens = number(reading?.outputTokens);
   const tokens = used != null
     ? `${formatTokens(used)}${window != null ? ` / ${formatTokens(window)}` : ""} tokens`
@@ -96,12 +102,19 @@ export function contextPresentation(reading) {
   const rateLabel = rate == null ? null : `${reading?.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
   const ttft = ttftMs == null || ttftMs < 0 ? null : `TTFT ${Math.round(ttftMs)} ms`;
   const tooltip = [
-    rounded == null ? null : `Context ${rounded}% used`,
+    displayed == null ? null : `Context ${displayed}% used`,
     tokens,
-    rounded == null ? null : `${100 - rounded}% left`,
+    displayed == null ? null : `${100 - displayed}% left`,
     rateLabel,
     ttft,
-    cacheHitPct == null ? null : `Cache ${Math.round(cacheHitPct)}%`,
+    cacheHitPct == null
+      ? cacheUsageStatus === "not_provided" || cacheUsageStatus === "unknown" ? "Cache rate unknown"
+        : cacheUsageStatus === "no_input" ? "Cache rate unavailable (no input)" : null
+      : `Cache ${Math.round(cacheHitPct)}%`,
+    cacheReadTokens == null || effectiveInputTokens == null
+      ? null
+      : `Cache read ${formatTokens(cacheReadTokens)} / ${formatTokens(effectiveInputTokens)} input tokens`,
+    cacheScope,
     outputTokens == null ? null : `Output ${formatTokens(outputTokens)} tokens`,
     reading?.streaming === true ? "Streaming" : null,
     percent != null && percent >= 85 ? "High context (85%+): use /compact to free space" : null,

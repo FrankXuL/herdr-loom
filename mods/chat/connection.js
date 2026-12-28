@@ -156,19 +156,74 @@ export class DelegatedHost {
     this.onUpdate?.({ hostExited: true }, null);
   }
 
-  // The final assistant answer produced after a send boundary (or since a Peek
-  // turn started): what a card quotes back once its turn ends.
-  #finalAnswer(baseIds) {
-    return [...this.store.items].reverse().find((item) => item.kind === "assistant"
-      && !item.streaming && item.stopReason !== "error" && item.stopReason !== "aborted"
-      && (!baseIds || !baseIds.has(item.id)));
+  #answerItems(baseIds) {
+    const fresh = this.store.items.filter((item) => !item.parent && (!baseIds || !baseIds.has(item.id)));
+    let boundary = -1;
+    for (let i = 0; i < fresh.length; i++) {
+      if (fresh[i].kind === "user" || fresh[i].kind === "tool") boundary = i;
+    }
+    return fresh.slice(boundary + 1).filter((item) => item.kind === "assistant");
+  }
+
+  // A turn may finish in several top-level assistant records. Keep the entire
+  // trailing answer after its last user/tool boundary; never include an earlier
+  // progress segment that preceded a tool.
+  #finalAnswer(baseIds, savedItems = [], { includeStreaming = false } = {}) {
+    const items = savedItems.length ? savedItems : this.#answerItems(baseIds);
+    const settled = includeStreaming ? items : items.filter((item) => !item.streaming);
+    if (!settled.length) return null;
+    const readable = settled.filter((item) => String(item.text ?? "").trim()
+      || (Array.isArray(item.blocks) && item.blocks.length));
+    if (!readable.length) return null;
+    const completed = readable.filter((item) => item.stopReason !== "error" && item.stopReason !== "aborted");
+    const bodyItems = includeStreaming || !completed.length ? readable : completed;
+    const allRich = bodyItems.every((item) => Array.isArray(item.blocks) && item.blocks.length);
+    const text = bodyItems.map((item) => {
+      if (String(item.text ?? "").trim()) return String(item.text);
+      return (item.blocks ?? []).map((block) => {
+        if (typeof block?.text === "string") return block.text;
+        if (typeof block?.code === "string") return `\`\`\`${block.lang || ""}\n${block.code}\n\`\`\``;
+        return typeof block?.diff === "string" ? block.diff : "";
+      }).filter(Boolean).join("\n\n");
+    }).filter((part) => String(part).trim()).join("\n\n");
+    const blocks = allRich ? bodyItems.flatMap((item) => item.blocks) : null;
+    return { items: bodyItems, text: text || null, blocks };
+  }
+
+  #trackAnswerItems(target, upserts) {
+    if (!Array.isArray(target.answerItems)) target.answerItems = [];
+    if (!(target.answerBoundaries instanceof Set)) target.answerBoundaries = new Set();
+    for (const item of upserts) {
+      if (item.parent || target.baseIds?.has(item.id)) continue;
+      if (item.kind === "user" || item.kind === "tool") {
+        if (!target.answerBoundaries.has(item.id)) {
+          target.answerBoundaries.add(item.id);
+          target.answerItems = [];
+          target.sawFinal = false;
+          if (item.kind === "user") target.lastAssistantText = null;
+          if (Object.hasOwn(target, "finalText")) target.finalText = null;
+        }
+        continue;
+      }
+      if (item.kind !== "assistant") continue;
+      if (String(item.text ?? "").trim()) target.lastAssistantText = item.text;
+      const at = target.answerItems.findIndex((saved) => saved.id === item.id);
+      const prior = at >= 0 ? target.answerItems[at] : null;
+      const next = {
+        ...prior,
+        ...item,
+        text: String(item.text ?? "").trim() ? item.text : prior?.text ?? item.text,
+        blocks: Array.isArray(item.blocks) && item.blocks.length ? item.blocks : prior?.blocks,
+      };
+      if (at >= 0) target.answerItems[at] = next;
+      else target.answerItems.push(next);
+    }
   }
 
   // Any settled assistant item after the boundary, including an error row: the
   // wire-level evidence that a turn ended even when no busy frame was seen.
-  #hasFinal(baseIds) {
-    return this.store.items.some((item) => item.kind === "assistant"
-      && !item.streaming && (!baseIds || !baseIds.has(item.id)));
+  #hasFinal(baseIds, savedItems = []) {
+    return (savedItems.length ? savedItems : this.#answerItems(baseIds)).some((item) => !item.streaming);
   }
 
   // Whether a Delegation Run this Chat dispatched is still in flight. A Peek
@@ -187,13 +242,14 @@ export class DelegatedHost {
     // A Peek state switch (or a compaction with no real prompt) is not a turn.
     if (isStateCommand(user?.text)) return;
     if (!user && this.store.state.phase === "compacting") return;
+    const freshIds = new Set(fresh.map((item) => item.id));
     this.externalSeq = (this.externalSeq ?? 0) + 1;
     const runId = `x-${Date.now().toString(36)}-${this.externalSeq}`;
     this.external = {
       runId,
       // A settled assistant from an earlier turn must not mark this one done;
       // a streaming placeholder emitted beside the user message still may.
-      baseIds: new Set(this.store.items.filter((item) => item.kind === "assistant" && !item.streaming).map((item) => item.id)),
+      baseIds: new Set(this.store.items.filter((item) => item.kind === "assistant" && !item.streaming && !freshIds.has(item.id)).map((item) => item.id)),
       text: String(user?.text ?? ""),
       sawWorking: false,
       sawFinal: false,
@@ -202,6 +258,8 @@ export class DelegatedHost {
       error: null,
       lastProgress: null,
       lastStream: null,
+      answerItems: [],
+      lastAssistantText: null,
       completionPending: false,
       startedAt: Date.now(),
     };
@@ -211,6 +269,7 @@ export class DelegatedHost {
   #trackExternal(busy, upserts = []) {
     const turn = this.external;
     if (!turn) return;
+    this.#trackAnswerItems(turn, upserts);
     if (busy) turn.sawWorking = true;
     // A Peek turn can hit `working` before its user item lands: adopt the
     // prompt as soon as it does, so the parent card's summary is never blank.
@@ -234,12 +293,13 @@ export class DelegatedHost {
       }
       if (item.kind === "assistant" && item.stopReason === "aborted") turn.aborted = true;
     }
-    const final = this.#finalAnswer(turn.baseIds);
+    const final = this.#finalAnswer(turn.baseIds, turn.answerItems);
     if (final) {
       turn.sawFinal = true;
-      turn.finalText = final.text ?? null;
-    } else if (this.#hasFinal(turn.baseIds)) {
+      turn.finalText = final.text;
+    } else if (this.#hasFinal(turn.baseIds, turn.answerItems)) {
       turn.sawFinal = true;
+      turn.finalText = null;
     }
     const progress = progressOf(this.store);
     if (progress !== turn.lastProgress && (busy || this.store.state.dialog)) {
@@ -272,22 +332,26 @@ export class DelegatedHost {
       // The finished reply's footer metadata (model, duration) and its rich
       // blocks: the same fields a Delegation Run reports, so a Peek turn's card
       // reads as fully as one the parent Chat dispatched.
-      const finalItem = this.#finalAnswer(turn.baseIds);
-      const final = turn.finalText ?? finalItem?.text ?? null;
-      const blocks = Array.isArray(finalItem?.blocks) && finalItem.blocks.length ? finalItem.blocks : null;
+      const final = this.#finalAnswer(turn.baseIds, turn.answerItems);
+      const result = turn.finalText ?? final?.text ?? null;
+      const blocks = final?.blocks ?? null;
       const model = modelOf(this.store);
       const durationMs = Number.isFinite(turn.startedAt) ? Math.max(0, Date.now() - turn.startedAt) : null;
       this.onUpdate?.({
         status: "completed",
-        result: final,
+        result,
+        ...(!result ? { noFinalReply: true, partial: turn.lastAssistantText ?? null } : {}),
         ...(blocks ? { blocks } : {}),
         ...(model ? { model } : {}),
         ...(durationMs == null ? {} : { durationMs }),
       }, turn.runId);
     } else if (status === "failed") {
-      this.onUpdate?.({ status: "failed", error: error ?? "The delegated agent failed during its turn" }, turn.runId);
+      const final = this.#finalAnswer(turn.baseIds, turn.answerItems, { includeStreaming: true });
+      this.onUpdate?.({ status: "failed", error: error ?? "The delegated agent failed during its turn", result: final?.text ?? turn.lastAssistantText ?? null,
+        ...(final?.blocks ? { blocks: final.blocks } : {}) }, turn.runId);
     } else {
-      this.onUpdate?.({ status: "stopped" }, turn.runId);
+      const final = this.#finalAnswer(turn.baseIds, turn.answerItems, { includeStreaming: true });
+      this.onUpdate?.({ status: "stopped", result: final?.text ?? turn.lastAssistantText ?? null, ...(final?.blocks ? { blocks: final.blocks } : {}) }, turn.runId);
     }
   }
 
@@ -357,6 +421,7 @@ export class DelegatedHost {
 
     for (const run of this.runs) {
       if (run.terminal || !run.baseIds) continue;
+      this.#trackAnswerItems(run, upserts);
       for (const item of upserts) {
         if (!run.baseIds.has(item.id) && isPromptItem(item, run)) run.promptIds.add(item.id);
       }
@@ -441,7 +506,7 @@ export class DelegatedHost {
       if (busy) run.sawWorking = true;
       // A provider can answer so quickly that no busy frame is observed. Its
       // settled assistant item is the evidence that this turn finished.
-      if (run.started && run.baseIds && this.#hasFinal(run.baseIds)) run.sawFinal = true;
+      if (run.started && run.baseIds && this.#hasFinal(run.baseIds, run.answerItems)) run.sawFinal = true;
     }
     if (phase === "error" || this.store.state.error) {
       const error = runError(null, this.store.state.error, "The delegated agent failed to start");
@@ -489,7 +554,7 @@ export class DelegatedHost {
     const acceptance = deferred();
     acceptance.promise.catch(() => {});
     const run = {
-      runId, baseIds: null, promptIds: new Set(),
+      runId, baseIds: null, promptIds: new Set(), answerItems: [], lastAssistantText: null,
       text, images, mode, startedAt: Date.now(),
       accepted: false, started: false, queued: false, sawWorking: false, completionPending: false,
       rejection: null, terminal: false, acceptance,
@@ -642,17 +707,18 @@ export class DelegatedHost {
         this.finish(run, "failed", run.assistantError || run.lastError);
         return;
       }
-      const final = [...this.store.items].reverse()
-        .find((item) => item.kind === "assistant" && !item.streaming && !run.baseIds?.has(item.id));
-      this.finish(run, "completed", final?.text ?? null);
+      const final = this.#finalAnswer(run.baseIds, run.answerItems);
+      this.finish(run, "completed", final?.text ?? null, !final?.text ? { noFinalReply: true, partial: run.lastAssistantText ?? null } : {});
     });
   }
 
-  finish(run, status, value) {
+  finish(run, status, value, extra = {}) {
     if (run.terminal) return;
     run.terminal = true;
     if (status === "failed") {
-      this.#emit(run, { status, error: value ?? "The delegated agent failed" });
+      const final = this.#finalAnswer(run.baseIds, run.answerItems, { includeStreaming: true });
+      this.#emit(run, { status, error: value ?? "The delegated agent failed", result: final?.text ?? run.lastAssistantText ?? null,
+        ...(final?.blocks ? { blocks: final.blocks } : {}) });
       return;
     }
     if (status === "completed") {
@@ -660,19 +726,20 @@ export class DelegatedHost {
       // answered and the turn's own duration, each only when it is known.
       const model = modelOf(this.store);
       const durationMs = Number.isFinite(run.startedAt) ? Math.max(0, Date.now() - run.startedAt) : null;
-      const finalItem = [...this.store.items].reverse()
-        .find((item) => item.kind === "assistant" && !item.streaming && !run.baseIds?.has(item.id));
-      const blocks = Array.isArray(finalItem?.blocks) && finalItem.blocks.length ? finalItem.blocks : null;
+      const final = this.#finalAnswer(run.baseIds, run.answerItems);
+      const blocks = final?.blocks ?? null;
       this.#emit(run, {
         status,
-        result: value,
+        result: value ?? final?.text ?? null,
+        ...extra,
         ...(blocks ? { blocks } : {}),
         ...(model ? { model } : {}),
         ...(durationMs == null ? {} : { durationMs }),
       });
       return;
     }
-    this.#emit(run, { status, result: value });
+    const final = this.#finalAnswer(run.baseIds, run.answerItems, { includeStreaming: true });
+    this.#emit(run, { status, result: value ?? final?.text ?? run.lastAssistantText ?? null, ...(final?.blocks ? { blocks: final.blocks } : {}) });
   }
 
   // The host's dialog-answer protocol: an approval decision from this client.
@@ -685,7 +752,7 @@ export class DelegatedHost {
     if (this.stopPromise) return this.stopPromise;
     this.stopRequested = true;
     // Stopping a Peek-started turn: never let its late answer complete the card.
-    this.external = null;
+    if (this.external) this.#finishExternal("stopped");
     this.stopPromise = this.connection.req("abort", {}, { timeout: 30000 }).then((result) => {
       for (const run of this.runs) {
         if (run.terminal) continue;

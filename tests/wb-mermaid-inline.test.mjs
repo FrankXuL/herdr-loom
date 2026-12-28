@@ -25,6 +25,7 @@ function stripModuleSyntax(text) {
 function loadMermaid(home, palette = theme) {
   const markdownCalls = [];
   const imageCalls = [];
+  const overlayCalls = [];
   const execCalls = [];
   const bindings = {
     appHome: () => home,
@@ -45,6 +46,7 @@ function loadMermaid(home, palette = theme) {
       image.imagePath = relative;
       return image;
     },
+    openOverlay: (overlay) => overlayCalls.push(overlay),
     path,
     theme: () => palette,
     writeTextFile: async (file, text, expected) => {
@@ -72,10 +74,10 @@ function loadMermaid(home, palette = theme) {
     v_flex: fakeElement,
   };
   const names = Object.keys(bindings);
-  const api = new Function(...names, `${stripModuleSyntax(source)}\nreturn { prepareMarkdown, markdownBody };`)(
+  const api = new Function(...names, `${stripModuleSyntax(source)}\nreturn { prepareMarkdown, markdownBody, hasMarkdownImages };`)(
     ...names.map((name) => bindings[name]),
   );
-  return { ...api, markdownCalls, imageCalls, execCalls };
+  return { ...api, markdownCalls, imageCalls, execCalls, overlayCalls };
 }
 
 async function withHome(run) {
@@ -130,8 +132,100 @@ test("renders a Chinese Mermaid flowchart with the shipped offline renderer", as
     const onLinkClick = () => {};
     const body = renderer.markdownBody({ id: "md-uid-1", text: markdown, onLinkClick, prepared });
     assert.deepEqual(imagePaths(body), [prepared.diagrams[0].path]);
+    const diagram = allNodes(body).find((node) => node._id === "md-uid-1-mermaid-0");
+    assert.equal(typeof diagram?.onClick, "function", "a rendered Mermaid diagram opens the image viewer on click");
+    diagram.onClick({}, { stop_propagation() {} });
+    assert.deepEqual(renderer.overlayCalls.at(-1), {
+      mod: "chat", kind: "dialog", width: 0.85, height: 0.85,
+      props: { viewer: { path: prepared.diagrams[0].path } },
+    });
     assert.equal(renderer.markdownCalls.map((call) => call.text).join(""), "# 流程\n在编辑器中的未保存内容。\n渲染之后的文字。");
     assert.ok(renderer.markdownCalls.every((call) => call.element.linkHandler === onLinkClick));
+  });
+});
+
+test("standalone and inline image syntax outside Markdown code fences is prepared", async () => {
+  await withHome(async (home) => {
+    const renderer = loadMermaid(home);
+    assert.equal(renderer.hasMarkdownImages("![chart](images/chart.svg)"), true);
+    assert.equal(renderer.hasMarkdownImages("```md\n![code](images/code.svg)\n```"), false);
+    assert.equal(renderer.hasMarkdownImages("~~~\n![unfinished](images/unfinished.svg)"), false);
+    assert.equal(renderer.hasMarkdownImages("Text ![inline](images/inline.svg)"), true);
+  });
+});
+
+test("standalone local Markdown images expose an enlarge action and linked images keep their link action", async () => {
+  await withHome(async (home) => {
+    const renderer = loadMermaid(home);
+    const markdown = "![chart](images/chart.svg)\n\n[![linked](images/linked.png)](docs/report.md)\n\n![broken](images/broken.heic)\n\nInline ![chart](images/chart.svg) stays readable.\n\nReference ![chart][chart]\n\n[chart]: images/chart.svg\n\n![remote](https://example.test/chart.png)\n\n![escape](images/escape.svg)\n\n```md\n![code](images/code.svg)\n```\n\n```mermaid\nflowchart TD\n A-->B\n```";
+    const project = path.join(home, "project", "docs");
+    await fs.mkdir(path.join(project, "images"), { recursive: true });
+    await fs.mkdir(path.join(home, "project"), { recursive: true });
+    await fs.writeFile(path.join(project, "images", "chart.svg"), "<svg width=\"40\" height=\"20\"></svg>");
+    await fs.writeFile(path.join(project, "images", "linked.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64"));
+    await fs.writeFile(path.join(project, "images", "broken.heic"), "not a supported image");
+    await fs.writeFile(path.join(home, "outside.svg"), "<svg></svg>");
+    await fs.symlink(path.join(home, "outside.svg"), path.join(project, "images", "escape.svg"));
+    const stale = path.join(home, "data", "wb-file-preview", "images", "0123456789abcdef-0123456789abcdef.svg");
+    await fs.mkdir(path.dirname(stale), { recursive: true });
+    await fs.writeFile(stale, "old generated preview");
+    const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    await fs.utimes(stale, old, old);
+    const links = [];
+    const onLinkClick = (url) => links.push(url);
+    const resolveImage = (target) => /^(?:https?:|\/\/)/i.test(target) ? null : path.join(project, target);
+    const prepared = await renderer.prepareMarkdown(markdown, "images", { resolveImage, projectRoot: path.join(home, "project") });
+    assert.equal(prepared.images.length, 2, "external, code-fenced, and symlink-escaping targets are not copied");
+    assert.deepEqual(prepared.images.map(({ w, h }) => [w, h]), [[40, 20], [1, 1]]);
+    assert.equal(prepared.diagrams[0].ok, true, "one failed image conversion does not block Mermaid rendering");
+    assert.equal(renderer.execCalls.length, 1, "all diagrams and validated local image copies share one Node renderer process");
+    assert.match(prepared.images[0].path, /^data\/wb-file-preview\/images\/[a-f0-9]{16}-[a-f0-9]{16}\.svg$/);
+    await fs.access(path.join(home, ...prepared.images[0].path.split("/")));
+    await assert.rejects(fs.access(stale), { code: "ENOENT" });
+    const body = renderer.markdownBody({ id: "images", text: markdown, onLinkClick, prepared });
+    const nodes = allNodes(body);
+    const zoomButtons = nodes.filter((node) => /^image-enlarge-/.test(node._id ?? ""));
+    assert.equal(zoomButtons.length, 4, "standalone, linked, inline, and reference images each have an enlarge entry");
+    zoomButtons[0].onClick({}, { stop_propagation() {} });
+    assert.deepEqual(renderer.overlayCalls.at(-1), {
+      mod: "chat", kind: "dialog", width: 0.85, height: 0.85,
+      props: { viewer: { path: prepared.images[0].path, w: 40, h: 20 } },
+    });
+    const linked = nodes.find((node) => node._id?.startsWith("markdown-image-target-images-")
+      && node._children.some((child) => child.imagePath === prepared.images[1].path));
+    assert.equal(typeof linked?.onClick, "function");
+    linked.onClick({}, {});
+    assert.deepEqual(links, ["docs/report.md"]);
+    assert.match(renderer.markdownCalls.map((call) => call.text).join("\n"), /https:\/\/example\.test\/chart\.png/);
+    assert.match(renderer.markdownCalls.map((call) => call.text).join("\n"), /images\/code\.svg/);
+    assert.match(renderer.markdownCalls.map((call) => call.text).join("\n"), /images\/broken\.heic/, "a failed image remains available as Markdown source");
+    assert.match(renderer.markdownCalls.map((call) => call.text).join("\n"), /Inline !\[chart\]\(images\/chart\.svg\) stays readable/);
+    assert.ok(nodes.some((node) => /^image-enlarge-images-markdown-\d+-inline-/.test(node._id ?? "")));
+    const chartFile = path.join(project, "images", "chart.svg");
+    await fs.writeFile(chartFile, "<svg width=\"80\" height=\"40\"></svg>");
+    const nextTime = new Date(Date.now() + 2_000);
+    await fs.utimes(chartFile, nextTime, nextTime);
+    const refreshed = await renderer.prepareMarkdown(markdown, "images-refreshed", { resolveImage, projectRoot: path.join(home, "project") });
+    assert.notEqual(refreshed.images[0].path, prepared.images[0].path, "changed source files get a new GPUI image cache path");
+  });
+});
+
+test("a Mermaid diagram failure keeps successfully prepared Markdown images available", async () => {
+  await withHome(async (home) => {
+    const renderer = loadMermaid(home);
+    const project = path.join(home, "project");
+    await fs.mkdir(path.join(project, "docs", "images"), { recursive: true });
+    await fs.writeFile(path.join(project, "docs", "images", "chart.svg"), "<svg width=\"48\" height=\"24\"></svg>");
+    const markdown = "![chart](images/chart.svg)\n\n```mermaid\npie\n title Unsupported pie\n```";
+    const prepared = await renderer.prepareMarkdown(markdown, "renderer-failed", {
+      projectRoot: project,
+      resolveImage: (target) => path.join(project, "docs", target),
+    });
+    assert.equal(prepared.images.length, 1);
+    assert.equal(prepared.diagrams[0].ok, false);
+    const body = renderer.markdownBody({ id: "renderer-failed", text: markdown, prepared });
+    assert.deepEqual(imagePaths(body), [prepared.images[0].path]);
+    assert.match(renderer.markdownCalls.at(-1).text, /Unsupported pie/);
   });
 });
 

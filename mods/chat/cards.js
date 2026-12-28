@@ -758,6 +758,7 @@ function group(r, c) {
     .on_click((_e, cx) => c.toggle(r.id, cx))
     .child(phaseTile(`phase-tile-${r.id}`, s.dominant, c, { open, hovered, running: s.running, toggle: true }))
     .child(breathe(div().flex_none().max_w_full().truncate().child(s.text), s.running))
+    .when(r.executionGroup && r.executionState, (e) => e.child(div().flex_none().text_size(11).text_color(r.executionState === "Failed" ? t.ansi1 : t.dim).child(r.executionState)))
     .when(s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
     .when(s.failed || s.declined, (e) => e.child(statusIcon(s.failed ? "error" : "declined", t, 12)));
   // Opening and closing animate the cards' height (main.js `groupAnim`):
@@ -768,7 +769,7 @@ function group(r, c) {
   let pageControls = null;
   if (shownMembers.length) {
     const cardsList = v_flex().w_full().gap(3).pt(2)
-      .children(shownMembers.map((m) => (m.kind === "thinking" ? thinking(m, c) : tool(m, c))));
+      .children(shownMembers.map((m) => m.kind === "assistant" ? item(m, c, null, false) : m.kind === "thinking" ? thinking(m, c) : tool(m, c)));
     if (open || anim?.target === "close") {
       inner = scrollWell({
         id: `grp-cards-${r.id}`,
@@ -874,6 +875,7 @@ function statePill(run, blocked, active, t) {
   if (active) return tag("Working", t.working, t);
   if (run.steered) return tag("Steered", t.dim, t);
   if (run.status === "stopped") return tag("Stopped", t.dim, t);
+  if (run.status === "completed" && run.noFinalReply) return tag("No final reply", t.dim, t);
   return null; // a completed reply speaks for itself: its body is the answer
 }
 
@@ -892,7 +894,7 @@ function promptParts(run) {
 function replyBody(run) {
   const live = typeof run.streamText === "string" ? run.streamText : "";
   const active = run.status === "starting" || run.status === "running";
-  const text = live.trim() ? live : active ? "" : detailText(run.result ?? "");
+  const text = live.trim() ? live : active ? "" : detailText(run.noFinalReply ? run.partial ?? "" : run.result ?? "");
   return { text, lines: text.split("\n").length, live: live.trim().length > 0 };
 }
 
@@ -1062,8 +1064,7 @@ export function delegationReply(r, c) {
   // them; a plain saved reply stays Markdown, exactly as it was persisted.
   const rich = !active && Array.isArray(run.blocks) && run.blocks.length > 0;
   const foldable = !active && body.lines > REPLY_FOLD_LINES;
-  const open = c.expanded.has(`reply:${run.id}`);
-  const folded = foldable && !open;
+  const folded = foldable && c.expanded.has(`reply-folded:${run.id}`);
   // A wide turn takes the whole content column: an approval, a folded reply, a
   // code block, multi-line prose or a live stream; a short line stays snug.
   const wide = Boolean(blocked || folded
@@ -1084,9 +1085,9 @@ export function delegationReply(r, c) {
     .cursor_pointer().text_size(11.5).font_medium().text_color(t.accent)
     .bg(alpha(t.accent, 0.08)).border_1().border_color(alpha(t.accent, 0.22))
     .hover((s) => s.bg(alpha(t.accent, 0.16)))
-    .on_click((_e, cx) => c.toggle(`reply:${run.id}`, cx))
-    .child(open ? "Fold" : `Expand full reply (${body.lines} lines)`)
-    .child(icon(open ? "chevron-up" : "chevron-down", 11))) : null;
+    .on_click((_e, cx) => c.toggle(`reply-folded:${run.id}`, cx))
+    .child(folded ? `Show full reply (${body.lines} lines)` : "Fold reply")
+    .child(icon(folded ? "chevron-down" : "chevron-up", 11))) : null;
   const errorInner = errorText.trim() ? h_flex().gap(7).items_start().text_size(13).line_height("20px").text_color(t.ansi1)
     .child(div().pt(3).child(icon("alert", 13))).child(div().min_w(0).child(errorText)) : null;
   const errorLine = errorInner

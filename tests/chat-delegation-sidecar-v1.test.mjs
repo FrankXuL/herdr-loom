@@ -89,6 +89,8 @@ test("the optional Delegation Run fields survive the sidecar and a restart at SI
   adapter.channel(first.sessionId)({
     status: "completed", result: "The header is 48px", model: "codex/gpt-5-codex", durationMs: 1500,
   }, "x-peek-1");
+  adapter.channel(first.sessionId)({ externalTurn: "start", runId: "x-peek-empty", text: "Inspect this" }, null);
+  adapter.channel(first.sessionId)({ status: "completed", result: null, noFinalReply: true, partial: "last readable output" }, "x-peek-empty");
   await persist.flush();
 
   const manifest = await manifestOf(dir);
@@ -98,6 +100,11 @@ test("the optional Delegation Run fields survive the sidecar and a restart at SI
   assert.equal(saved.get(first.id).steered, true);
   assert.equal(saved.get(steering.id).steered, undefined, "an unsteered turn writes no steered marker");
   assert.equal(saved.get("x-peek-1").external, true, "a Peek turn is recorded as external");
+  assert.deepEqual(
+    { status: saved.get("x-peek-empty").status, result: saved.get("x-peek-empty").result, noFinalReply: saved.get("x-peek-empty").noFinalReply, partial: saved.get("x-peek-empty").partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
+    "missing-final-answer details survive without turning partial text into a successful result",
+  );
   assert.deepEqual(
     { model: saved.get("x-peek-1").model, durationMs: saved.get("x-peek-1").durationMs },
     { model: "codex/gpt-5-codex", durationMs: 1500 },
@@ -115,6 +122,10 @@ test("the optional Delegation Run fields survive the sidecar and a restart at SI
     { external: byId.get("x-peek-1").external, model: byId.get("x-peek-1").model, durationMs: byId.get("x-peek-1").durationMs },
     { external: true, model: "codex/gpt-5-codex", durationMs: 1500 },
     "the Peek turn reads back as external with its model and duration",
+  );
+  assert.deepEqual(
+    { status: byId.get("x-peek-empty").status, result: byId.get("x-peek-empty").result, noFinalReply: byId.get("x-peek-empty").noFinalReply, partial: byId.get("x-peek-empty").partial },
+    { status: "completed", result: null, noFinalReply: true, partial: "last readable output" },
   );
   await reloaded.close();
   await persist.close();

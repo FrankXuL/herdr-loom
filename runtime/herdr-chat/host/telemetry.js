@@ -12,7 +12,15 @@ export function createTelemetryState() {
     streaming: false,
     samples: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    effectiveInputTokens: 0,
+    cacheInputComplete: null,
     hasNativeUsage: false,
+    usageObserved: false,
+    inputKnown: null,
+    cacheReadKnown: null,
+    cacheWriteKnown: null,
+    cacheReported: false,
+    cacheUsageStatus: null,
     rate: null,
     rateEstimated: null,
     ttftMs: null,
@@ -44,11 +52,11 @@ export function observeTelemetryEvent(state, event, at, provider) {
     case "assistant_end": {
       const next = closeGeneration(state, at);
       if (provider === "codex" || !event.usage || !next.streaming) return next;
-      return addTelemetryUsage(next, event.usage, at, false);
+      return addTelemetryUsage(next, cacheUsageEvent(event.usage, provider), at, false);
     }
     case "codex_usage":
       if (!codexUsageBelongsToRun(state, event)) return state;
-      return addTelemetryUsage(state, event.usage, at, false);
+      return addTelemetryUsage(state, cacheUsageEvent(event.usage, provider), at, false);
     case "run_settled": {
       const next = closeGeneration(state, at);
       return next.streaming ? { ...next, streaming: false } : next;
@@ -86,25 +94,62 @@ export function addTelemetryUsage(state, usage, at, closeSegment = true) {
   const output = tokenCount(usage.output);
   const cacheRead = tokenCount(usage.cacheRead);
   const cacheWrite = tokenCount(usage.cacheWrite);
-  if ([input, output, cacheRead, cacheWrite].every((value) => value === null)) return next;
+  const explicitEffectiveInput = tokenCount(usage.effectiveInputTokens);
+  if ([input, output, cacheRead, cacheWrite, explicitEffectiveInput].every((value) => value === null)
+    && usage.inputKnown !== true && usage.cacheReadKnown !== true && usage.cacheWriteKnown !== true) return next;
 
+  const inputCount = input ?? (usage.inputKnown === true ? 0 : null);
+  const cacheReadCount = cacheRead ?? (usage.cacheReadKnown === true ? 0 : null);
+  const cacheWriteCount = cacheWrite ?? (usage.cacheWriteKnown === true ? 0 : null);
+  const eventEffectiveInput = explicitEffectiveInput ?? (inputCount !== null && cacheReadCount !== null && cacheWriteCount !== null
+    ? inputCount + cacheReadCount + cacheWriteCount
+    : null);
+  const cacheReportedEvent = explicitEffectiveInput !== null || cacheRead !== null || cacheWrite !== null
+    || usage.cacheReadKnown === true || usage.cacheWriteKnown === true;
+  const inputActivity = (inputCount ?? 0) > 0 || (cacheReadCount ?? 0) > 0 || (cacheWriteCount ?? 0) > 0
+    || usage.inputKnown === true || usage.cacheReadKnown === true || usage.cacheWriteKnown === true
+    || (eventEffectiveInput ?? 0) > 0;
+  const inputDataEvent = inputActivity || cacheReportedEvent;
   const totals = {
-    input: next.usage.input + (input ?? 0),
+    input: next.usage.input + (inputCount ?? 0),
     output: next.usage.output + (output ?? 0),
-    cacheRead: next.usage.cacheRead + (cacheRead ?? 0),
-    cacheWrite: next.usage.cacheWrite + (cacheWrite ?? 0),
+    cacheRead: next.usage.cacheRead + (cacheReadCount ?? 0),
+    cacheWrite: next.usage.cacheWrite + (cacheWriteCount ?? 0),
   };
-  const cacheTotal = totals.input + totals.cacheRead + totals.cacheWrite;
+  const accumulatedKnown = (previous, present, explicit, incomplete) => previous === false ? false
+    : present || explicit === true ? true
+      : explicit === false || incomplete ? false : previous;
+  const inputKnown = accumulatedKnown(next.inputKnown, inputCount !== null, usage.inputKnown, inputDataEvent);
+  const cacheReadKnown = accumulatedKnown(next.cacheReadKnown, cacheReadCount !== null, usage.cacheReadKnown, inputDataEvent);
+  const cacheWriteKnown = accumulatedKnown(next.cacheWriteKnown, cacheWriteCount !== null, usage.cacheWriteKnown, inputDataEvent);
+  const cacheInputComplete = inputDataEvent
+    ? next.cacheInputComplete !== false && cacheReadCount !== null && eventEffectiveInput !== null
+    : next.cacheInputComplete;
+  const effectiveInput = next.effectiveInputTokens + (eventEffectiveInput ?? 0);
+  const cacheReported = next.cacheReported || cacheReportedEvent;
+  const cacheComplete = cacheReported && cacheInputComplete === true;
+  const cacheUsageStatus = !cacheReported ? "not_provided"
+    : !cacheComplete ? "unknown"
+      : effectiveInput === 0 ? "no_input" : "available";
+  const cacheHitPct = cacheUsageStatus === "available" ? totals.cacheRead * 100 / effectiveInput : null;
   const generationMs = next.generationMs + (next.generationStartedAt === null ? 0 : Math.max(0, at - next.generationStartedAt));
   const hasNativeRate = totals.output > 0 && generationMs > 0;
 
   return {
     ...next,
     usage: totals,
+    effectiveInputTokens: effectiveInput,
+    cacheInputComplete,
     hasNativeUsage: true,
+    usageObserved: true,
+    inputKnown,
+    cacheReadKnown,
+    cacheWriteKnown,
+    cacheReported,
+    cacheUsageStatus,
     rate: hasNativeRate ? totals.output * 1_000 / generationMs : next.rate,
     rateEstimated: hasNativeRate ? false : next.rateEstimated,
-    cacheHitPct: cacheTotal > 0 ? totals.cacheRead * 100 / cacheTotal : next.cacheHitPct,
+    cacheHitPct,
   };
 }
 
@@ -119,6 +164,15 @@ export function telemetryPayload(state) {
     ...(state.ttftMs !== null ? { ttftMs: state.ttftMs } : {}),
     ...(state.cacheHitPct !== null ? { cacheHitPct: state.cacheHitPct } : {}),
     ...(state.hasNativeUsage ? { outputTokens: state.usage.output } : {}),
+    ...(state.usageObserved ? { cacheUsageStatus: state.cacheUsageStatus } : {}),
+    ...(state.cacheReported ? { cacheScope: "this execution" } : {}),
+    ...(state.cacheReported ? { cacheSource: "Provider Runtime telemetry" } : {}),
+    ...(state.inputKnown === true ? { inputTokens: state.usage.input } : {}),
+    ...(state.cacheReadKnown === true ? { cacheReadTokens: state.usage.cacheRead } : {}),
+    ...(state.cacheWriteKnown === true ? { cacheWriteTokens: state.usage.cacheWrite } : {}),
+    ...(state.cacheUsageStatus === "available" ? {
+      effectiveInputTokens: state.effectiveInputTokens,
+    } : {}),
     streaming: state.streaming,
   };
 }
@@ -158,6 +212,23 @@ function codexUsageBelongsToRun(state, event) {
     && event.threadId === state.codexThreadId
     && typeof event.turnId === "string"
     && state.codexTurnIds.includes(event.turnId);
+}
+
+function cacheUsageEvent(usage, provider) {
+  if (!usage || typeof usage !== "object" || provider !== "codex") return usage;
+  const input = tokenCount(usage.input);
+  const cacheRead = tokenCount(usage.cacheRead);
+  const cacheWrite = tokenCount(usage.cacheWrite);
+  // Codex's bundled mapper has already subtracted cached input from `input`.
+  // When it reports a positive read count, their sum (plus any write count)
+  // recovers its native effective-input total without adding cached input twice.
+  if (input === null || cacheRead === null || cacheRead <= 0) return usage;
+  return {
+    ...usage,
+    inputKnown: input > 0 || cacheRead > 0,
+    cacheReadKnown: true,
+    ...(cacheWrite !== null ? { effectiveInputTokens: input + cacheRead + cacheWrite } : {}),
+  };
 }
 
 function estimateRate(samples, at) {

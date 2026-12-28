@@ -57,7 +57,16 @@ export class Store {
             ? next.telemetry
             : {};
           const newStream = v.streaming === true && previous.streaming !== true;
-          next.telemetry = { ...(newStream ? {} : previous), ...v };
+          const telemetry = { ...(newStream ? {} : previous), ...v };
+          if (!newStream && Object.hasOwn(v, "cacheUsageStatus")) {
+            for (const key of [
+              "cacheHitPct", "inputTokens", "cacheReadTokens", "cacheWriteTokens",
+              "effectiveInputTokens", "cacheScope", "cacheSource",
+            ]) {
+              if (!Object.hasOwn(v, key)) delete telemetry[key];
+            }
+          }
+          next.telemetry = telemetry;
         } else next[k] = v;
       }
       this.state = next;

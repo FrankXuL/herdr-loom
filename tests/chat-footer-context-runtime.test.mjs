@@ -26,8 +26,18 @@ function block(source, startMarker, endMarker) {
 
 function textIn(node) {
   if (typeof node === "string") return node;
-  return node?.nodes?.map(textIn).join("") ?? "";
+  return [
+    ...(node?.nodes ?? []),
+    ...(node?.triggerNode ? [node.triggerNode] : []),
+    ...(node?.contentNode ? [node.contentNode] : []),
+  ].map(textIn).join("");
 }
+
+const walkNodes = (node) => [node, ...[
+  ...(node?.nodes ?? []),
+  ...(node?.triggerNode ? [node.triggerNode] : []),
+  ...(node?.contentNode ? [node.contentNode] : []),
+].flatMap(walkNodes)];
 
 class FakeElement {
   constructor(kind = "element") {
@@ -38,6 +48,7 @@ class FakeElement {
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
   min_h(value) { this.minHeight = value; return this; }
+  p(value) { this.padding = value; return this; }
   px(value) { this.paddingX = value; return this; }
   py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
@@ -55,6 +66,9 @@ class FakeElement {
   flex_1() { return this; }
   min_w(value) { this.minWidth = value; return this; }
   max_w(value) { this.maxWidth = value; return this; }
+  max_h(value) { this.maxHeight = value; return this; }
+  overflow_y_scroll() { this.scrollable = true; return this; }
+  my(value) { this.marginY = value; return this; }
   truncate() { return this; }
   overflow_hidden() { this.clipped = true; return this; }
   cursor_pointer() { return this; }
@@ -62,13 +76,15 @@ class FakeElement {
   on_click(handler) { this.clickHandler = handler; return this; }
   tooltip(value) { this.tooltipText = value; return this; }
   bg(value) { this.background = value; return this; }
+  justify_between() { return this; }
+  shadow_md() { return this; }
   child(value) { this.nodes.push(value); return this; }
   children(values) { this.nodes.push(...values); return this; }
   when(condition, render) { return condition ? render(this) : this; }
 }
 
 function footerHarness() {
-  const chipHelpers = block(chromeSource, "const STATUS_MAX = 28;", "function surface(");
+  const chipHelpers = block(chromeSource, "const STATUS_MAX = 28;", "export function footerTier(");
   const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
     .replaceAll("export function", "function");
   const makeElement = (kind) => () => new FakeElement(kind);
@@ -81,7 +97,9 @@ function footerHarness() {
   )(
     makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
-        anchor() { return this; }, open() { return this; }, on_open_change() { return this; }, trigger() { return this; }, content() { return this; },
+        anchor() { return this; }, open(value) { this.openValue = value; return this; },
+        on_open_change(handler) { this.openHandler = handler; return this; },
+        trigger(value) { this.triggerNode = value; return this; }, content(value) { this.contentNode = value; return this; },
       }),
     }, "chat",
     () => "alpha", () => "", icon, () => "", providerIcon, () => "", () => "", () => ({}),
@@ -128,10 +146,12 @@ const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", an
 function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, thinking = null, serviceTier = null, switchingControl = null }) {
   const { footerControls } = footerHarness();
   const view = {
+    contextDetailsOpen: false,
     store: { state: { model, thinking, serviceTier, capabilities: caps, usage, telemetry } },
     providerId: () => "myflicker",
     providerName: () => "MyFlicker",
     control: (name) => { view.lastControl = name; },
+    setContextDetailsOpen(open) { this.contextDetailsOpen = Boolean(open); },
     visibleStatuses: () => [],
     hiddenStatuses: () => [],
     switchingControl,
@@ -140,7 +160,8 @@ function footer({ width, usage = null, telemetry = null, caps = { contextWindow,
   return { rendered, view };
 }
 
-const chip = (rendered, id) => rendered.nodes.find((child) => child?.idValue === id);
+const chip = (rendered, id) => walkNodes(rendered).find((child) => child?.idValue === id);
+const usagePopover = (rendered) => rendered.nodes.find((child) => child?.kind === "popover");
 
 test("the unified model pill holds window and Provider Runtime while telemetry stays subtle", () => {
   for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
@@ -154,7 +175,12 @@ test("the unified model pill holds window and Provider Runtime while telemetry s
     assert.equal(rendered.clipped, undefined, `${tier} footer never sets overflow_hidden`);
     assert.equal(chip(rendered, "chip-thinking"), undefined, `${tier} consolidates thinking into chip-model`);
     assert.equal(chip(rendered, "chip-runtime"), undefined, `${tier} consolidates Provider Runtime into chip-model`);
-    assert.equal(chip(rendered, "chip-context"), undefined, `${tier} hides context telemetry before turn 1`);
+    const usage = usagePopover(rendered);
+    const context = walkNodes(usage?.triggerNode).find((node) => node?.idValue === "chip-context");
+    assert.ok(usage, `${tier} keeps the usage summary available`);
+    assert.ok(context, `${tier} keeps context status visible`);
+    assert.equal(context.nodes.some((node) => node?.kind === "svg"), false, `${tier} does not draw a zero-percent ring before usage is reported`);
+    assert.equal(textIn(context), "—");
     const modelChip = chip(rendered, "chip-model");
     assert.ok(modelChip, `${tier} renders lightweight borderless chip-model`);
     assert.equal(modelChip.bordered, undefined, `${tier} uses borderless dsh-acp-pro trigger styling`);
@@ -172,23 +198,29 @@ test("the unified model pill holds window and Provider Runtime while telemetry s
     assert.match(modelChip.tooltipText, /\/context-window/);
     modelChip.clickHandler(null, {});
     assert.equal(view.lastControl, "chip:model");
-    assert.deepEqual(view.footerChips, ["model"]);
+    assert.deepEqual(view.footerChips, ["model", "context", "speed", "cache"]);
   }
 });
 
-test("the context telemetry chip stays subtle once usage arrives and opens the unified configurator", () => {
+test("the context and cache summary opens a detail popover with the context-window action", () => {
+  const { footerControls } = footerHarness();
   const usage = { contextTokens: 200_000, contextWindow: 1_000_000, percent: 20 };
   for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
     const { rendered, view } = footer({ width, usage });
-    const context = chip(rendered, "chip-context");
+    const popover = usagePopover(rendered);
+    const context = walkNodes(popover?.triggerNode).find((node) => node?.idValue === "chip-context");
     assert.ok(context, `${tier} renders subtle context telemetry once usage arrives`);
     assert.equal(context.bordered, undefined, `${tier} keeps telemetry borderless`);
     assert.ok(context.nodes.some((node) => node?.kind === "svg"), `${tier} draws the usage ring`);
     assert.doesNotMatch(textIn(context), /1M/, `${tier} avoids repeating window size in telemetry`);
-    const pctShown = tier === "md" || tier === "full";
-    assert.equal(textIn(context).includes("20%"), pctShown, `${tier} shows percentage on md/full`);
-    assert.ok(context.clickHandler, `${tier} opens configurator when window is selectable`);
-    context.clickHandler(null, {});
+    assert.match(textIn(context), /20%/, `${tier} keeps the context percentage visible`);
+    popover.openHandler(true, { notify() {} });
+    assert.equal(view.contextDetailsOpen, true, `${tier} opens the usage details popover`);
+    const details = usagePopover(footerControls(view, theme, { width })).contentNode;
+    assert.match(textIn(details), /Context details/);
+    const changeWindow = walkNodes(details).find((node) => node?.idValue === "context-detail-switch");
+    assert.ok(changeWindow, `${tier} exposes context-window selection in the details popover`);
+    changeWindow.clickHandler(null, {});
     assert.equal(view.lastControl, "chip:context");
     assert.match(context.tooltipText, /\/context-window/);
     assert.equal(view.footerChips.includes("context"), true);
@@ -197,11 +229,15 @@ test("the context telemetry chip stays subtle once usage arrives and opens the u
 
 test("without selectable values context telemetry is read-only and Provider Runtime is omitted", () => {
   const caps = { contextWindow: { current: 1_000_000, label: "1M", options: [] }, providerRuntime: null };
-  const { rendered } = footer({ width: 600, caps, usage: { contextTokens: 100_000, contextWindow: 1_000_000, percent: 10 } });
+  const { footerControls } = footerHarness();
+  const { rendered, view } = footer({ width: 600, caps, usage: { contextTokens: 100_000, contextWindow: 1_000_000, percent: 10 } });
   const context = chip(rendered, "chip-context");
   assert.ok(context);
   assert.equal(context.clickHandler, undefined, "read-only window stays non-interactive");
   assert.doesNotMatch(chip(rendered, "chip-model").tooltipText, /Provider Runtime:/);
+  usagePopover(rendered).openHandler(true, { notify() {} });
+  const details = usagePopover(footerControls(view, theme, { width: 600 })).contentNode;
+  assert.equal(walkNodes(details).some((node) => node?.idValue === "context-detail-switch"), false, "read-only context window has no picker action");
 });
 
 test("a pending control switch shows a spinner and active styling on chip-model", () => {
@@ -519,7 +555,7 @@ test("narrow model-chip formatting shortens Orchestrator variants cleanly", () =
   }
 });
 
-test("sm chips stay compact and reserve width before showing inline rate", () => {
+test("md usage summary keeps output speed in its own compact chip", () => {
   const caps = {
     thinkingLevels: ["high"],
     orchestrator,
@@ -542,8 +578,11 @@ test("sm chips stay compact and reserve width before showing inline rate", () =>
   const usage = { contextTokens: 100_000, contextWindow: 1_000_000, percent: 10 };
   const withoutOrch = footer({ width: 340, usage, telemetry, caps: { contextWindow, providerRuntime: null }, model: { name: "Model" } });
   const withOrch = footer({ width: 340, usage, telemetry, caps: { contextWindow, providerRuntime: null, orchestrator }, model: { name: "Orchestrator (Carbon)" } });
-  assert.match(textIn(chip(withoutOrch.rendered, "chip-context")), /42 tok\/s/, "rate fits without the Orchestrator summary");
-  assert.doesNotMatch(textIn(chip(withOrch.rendered, "chip-context")), /tok\/s/, "Orchestrator summary width hides the rate before overflowing");
+  const speedWithoutOrch = chip(withoutOrch.rendered, "chip-speed");
+  const speedWithOrch = chip(withOrch.rendered, "chip-speed");
+  assert.match(textIn(speedWithoutOrch), /42 tok\/s/, "speed remains available without the Orchestrator summary");
+  assert.match(textIn(speedWithOrch), /42 tok\/s/, "the separate speed chip remains available beside Orchestrator");
+  assert.doesNotMatch(textIn(chip(withOrch.rendered, "chip-context")), /tok\/s/, "context and speed stay separate");
 });
 
 test("/orchestrator is a client command and opens a two-tab Planner/Executor picker", async () => {

@@ -1,7 +1,7 @@
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Popover } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking } from "herdr";
 import { routeSubagentClick } from "./chat-routing.js";
 import { GROUP_ICON, agentOrder, groupMembers, groupParents, memberProviderIcon, orderBySpace } from "./groups.js";
@@ -69,6 +69,9 @@ const SORTS = [
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+const exactTokens = (value) => typeof value === "number" && Number.isFinite(value)
+  ? Math.round(value).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+  : "Not reported";
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -164,12 +167,17 @@ export default class Agents extends View {
     const rate = typeof reading?.rate === "number" && Number.isFinite(reading.rate) ? reading.rate : null;
     const rateLabel = rate == null ? null : `${reading.rateEstimated === true ? "~" : ""}${Math.round(rate)}/s`;
     const showRate = rateLabel != null && (percent == null || reading?.streaming === true);
-    if (percent == null && !rateLabel && reading?.streaming !== true) return null;
+    const cachePct = typeof reading?.cacheHitPct === "number" && Number.isFinite(reading.cacheHitPct) ? reading.cacheHitPct : null;
+    const cacheStatus = reading?.cacheUsageStatus ?? (cachePct == null ? null : "available");
+    const cacheLabel = cachePct != null ? `Cache ${Math.round(cachePct)}%`
+      : cacheStatus === "no_input" ? "Cache —"
+        : cacheStatus === "unknown" || cacheStatus === "not_provided" ? "Cache unknown" : null;
+    if (percent == null && !rateLabel && reading?.streaming !== true && cacheLabel == null) return null;
     const color = level === "high" ? t.blocked : level === "warn" ? t.working : t.dim;
-    return h_flex()
+    let meter = h_flex()
       .id(id)
       .w_full()
-      .h(8)
+      .h(cacheLabel ? 14 : 8)
       .flex_none()
       .pl(indent)
       .gap(6)
@@ -179,7 +187,41 @@ export default class Agents extends View {
         .child(div().h_full().rounded(2).w(`${percent}%`).bg(color))))
       .when(percent == null, (el) => el.child(div().flex_1().min_w(0)))
       .child(div().w(showRate ? 42 : 28).h(8).flex_none().text_right().text_size(9).text_color(color)
-        .child(showRate ? rateLabel : percent == null ? "live" : `${Math.round(percent)}%`));
+        .child(showRate ? rateLabel : percent == null ? "live" : `${Math.floor(percent)}%`));
+    if (cacheLabel == null) return meter;
+    const button = h_flex().id(`${id}-cache-rate`).h(14).px(4).gap(3).items_center().rounded(4)
+      .cursor_pointer().text_size(9).text_color(t.dim).hover((element) => element.bg(t.border))
+      .tooltip(`${tooltip} · click for cache counts and range`)
+      .child(cacheLabel);
+    const panel = v_flex().p(9).gap(5).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+      .child(div().text_size(12).font_medium().text_color(t.foreground).child("Cache hit rate"))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Context used"))
+        .child(div().text_color(t.foreground).child(reading?.used == null ? "Not reported" : `${exactTokens(reading.used)} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Remaining"))
+        .child(div().text_color(t.foreground).child(reading?.used == null || reading?.window == null ? "Not reported" : `${exactTokens(Math.max(0, reading.window - reading.used))} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Context limit"))
+        .child(div().text_color(t.foreground).child(reading?.window == null ? "Not reported" : `${exactTokens(reading.window)} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Context scope"))
+        .child(div().text_color(t.foreground).child("Current Agent session")))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Rate"))
+        .child(div().text_color(t.foreground).child(cachePct == null ? cacheStatus === "no_input" ? "Unavailable · no input" : cacheStatus === "unknown" || cacheStatus === "not_provided" ? "Unknown" : "Not reported" : `${Math.round(cachePct)}%`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Cache read"))
+        .child(div().text_color(t.foreground).child(`${exactTokens(reading?.cacheReadTokens)} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Effective input"))
+        .child(div().text_color(t.foreground).child(`${exactTokens(reading?.effectiveInputTokens)} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Cache write"))
+        .child(div().text_color(t.foreground).child(`${exactTokens(reading?.cacheWriteTokens)} tokens`)))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Range"))
+        .child(div().text_color(t.foreground).child(reading?.cacheScope ?? "Not reported")))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Context source"))
+        .child(div().text_color(t.foreground).child(reading?.contextSource ?? (reading?.cacheSource === "Provider Runtime telemetry" ? "Provider Runtime usage" : "Agent session transcript"))))
+      .child(h_flex().gap(12).justify_between().text_size(11).child(div().text_color(t.dim).child("Cache source"))
+        .child(div().text_color(t.foreground).child(reading?.cacheSource ?? "Agent session transcript")));
+    return meter.child(Popover.new(`agent-cache-${id}`).anchor("bottom_right")
+      .open(this.contextCachePopover === id)
+      .on_open_change((open, cx) => { this.contextCachePopover = open ? id : null; cx.notify(); })
+      .trigger(button)
+      .content(panel));
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a

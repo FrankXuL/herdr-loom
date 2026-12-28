@@ -13,6 +13,7 @@ import {
   quoteChipLabel,
 } from "../mods/chat/delegation.js";
 import { stripClientEnvelopes } from "../mods/chat/autonomous-delegation.js";
+import { delegatedRecipientId, primaryRecipientId } from "../mods/chat/send-queue.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
 import { allNodes, allText, fakeElement, isFakeElement, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
@@ -89,7 +90,9 @@ function visit(value) {
 function extractMethod(source, signature, bindings = {}) {
   const start = source.indexOf(signature);
   assert.ok(start >= 0, `could not find method ${signature}`);
-  const open = source.indexOf("{", start);
+  const signatureEnd = source.indexOf(") {", start);
+  const open = signatureEnd < 0 ? -1 : signatureEnd + 2;
+  assert.ok(open >= start, `could not find body of method ${signature}`);
   let depth = 0, quote = null, escaped = false, lineComment = false, blockComment = false;
   let end = -1;
   for (let i = open; i < source.length; i++) {
@@ -194,11 +197,12 @@ test("the composer tray holds several Quote Chips, previews one, and removes exa
   assert.deepEqual(composer.quotes, []);
 });
 
-test("a failed send restores the instruction and every attached Quote Chip", async () => {
-  const send = extractMethod(mainSource, '  send(cx, mode = "auto") {', {
+test("normal send admission keeps the instruction and every attached Quote Chip with the queue item", async () => {
+  const send = extractMethod(mainSource, '  send(cx, mode = "auto", options = {}) {', {
     NotTaken: class NotTaken extends Error {},
     message: (error) => error?.message ?? String(error),
     composeOutgoingMessage,
+    primaryRecipientId,
   });
   const toComposer = extractMethod(mainSource, "  toComposer(text, images = [], quotes = []) {", { QUOTE_HEADER, parseQuotedMessage, stripClientEnvelopes });
   const composer = makeComposer();
@@ -211,7 +215,7 @@ test("a failed send restores the instruction and every attached Quote Chip", asy
     composer,
     timeline: { toBottom() {} },
     editingQueued: null,
-    req: async (op, args) => { sent.push([op, args]); throw new Error("send failed"); },
+    admitSend(payload) { sent.push(payload); composer.clear(); return true; },
     flash(text) { flashes.push(text); },
     debug: { mark() {} },
   };
@@ -221,40 +225,42 @@ test("a failed send restores the instruction and every attached Quote Chip", asy
   send.call(main, cx);
   await cx.task;
 
-  assert.deepEqual(composer.quotes.map((q) => q.id), ["reply:a1"], "the failed send restores its Quote Chip");
-  assert.equal(composer.value, "Apply the plan", "the failed send restores its instruction");
-  assert.match(sent[0][1].text, /^Apply the plan\n\n--- Quote · Primary Agent · reply · Plan body ---\nPlan body\n--- End Quote ---$/);
-  assert.match(flashes.at(-1), /send failed/);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].recipientId, primaryRecipientId(undefined));
+  assert.match(sent[0].text, /^Apply the plan\n\n--- Quote · Primary Agent · reply · Plan body ---\nPlan body\n--- End Quote ---$/);
+  assert.deepEqual(sent[0].quotes.map((q) => q.id), ["reply:a1"], "structured Quote Chip references stay attached to the queued message");
+  assert.equal(sent[0].rawText, "Apply the plan");
+  assert.deepEqual(composer.quotes, [], "queue admission clears the composer after retaining its references");
+  assert.equal(flashes.length, 0);
 });
 
-test("a Delegation Run receives Quote Chips as structured context and a rejected dispatch restores them", async () => {
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', {
+test("a Delegation Run queues Quote Chips as structured context and rejected routing restores them", async () => {
+  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto", options = {}) {', {
     message: (error) => error?.message ?? String(error),
     composeOutgoingMessage,
+    delegatedRecipientId,
   });
   const reply = quoteChipFromReply({ id: "a1", text: "Plan body" });
   const sent = [];
-  const controller = new DelegationController({
-    installedProviders: async () => ["codex"],
-    startHost: async () => ({
-      send: async (payload) => sent.push(payload),
-      stop: async () => {},
-      close() {},
-    }),
-  });
   const composer = makeComposer();
   composer.set("@codex apply the plan", { provider: "codex", label: "Codex" });
   composer.addQuote(reply);
   const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
-  const main = { composer, timeline: { toBottom() {} }, delegation: controller, req: async () => ({}), flash() {}, debug: { mark() {} } };
+  const main = {
+    composer, timeline: { toBottom() {} },
+    delegation: { async resolveRecipient(draft) { return { recipientId: delegatedRecipientId("s-codex"), target: { kind: "session", sessionId: "s-codex", provider: draft.provider, label: draft.label } }; } },
+    admitSend(payload) { sent.push(payload); composer.clear(); return true; },
+    flash() {}, debug: { mark() {} },
+  };
 
   sendDelegation.call(main, cx);
   await cx.task;
 
   assert.equal(sent.length, 1);
-  assert.equal(controller.runs[0].provider, "codex");
+  assert.equal(sent[0].target.provider, "codex");
   assert.match(sent[0].text, /^apply the plan\n\n--- Quote · Primary Agent · reply · Plan body ---\nPlan body\n--- End Quote ---$/,
-    "the Delegation Run reads the quoted plan beside the instruction");
+    "the delegated queue item carries the quoted plan beside the instruction");
+  assert.deepEqual(sent[0].quotes.map((q) => q.id), ["reply:a1"]);
   assert.deepEqual(composer.quotes, [], "a successful dispatch clears the tray");
 
   const failing = makeComposer();
@@ -263,8 +269,8 @@ test("a Delegation Run receives Quote Chips as structured context and a rejected
   const failingMain = {
     composer: failing,
     timeline: { toBottom() {} },
-    delegation: { dispatch: async () => { throw new Error("child start failed"); } },
-    req: async () => ({}),
+    delegation: { async resolveRecipient() { throw new Error("child route failed"); } },
+    admitSend() { assert.fail("a rejected recipient route cannot be admitted"); },
     flash() {},
     debug: { mark() {} },
   };

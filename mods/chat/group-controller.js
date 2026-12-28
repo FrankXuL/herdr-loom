@@ -109,6 +109,8 @@ export function memberTurnPatch(update = {}) {
     status,
     ...(Object.hasOwn(update, "result") ? { result: update.result } : {}),
     ...(Object.hasOwn(update, "error") ? { error: update.error } : {}),
+    ...(Object.hasOwn(update, "noFinalReply") ? { noFinalReply: update.noFinalReply === true } : {}),
+    ...(Object.hasOwn(update, "partial") ? { partial: typeof update.partial === "string" ? update.partial : null } : {}),
     ...(Object.hasOwn(update, "model") ? { model: update.model } : {}),
     ...(Object.hasOwn(update, "durationMs") ? { durationMs: update.durationMs } : {}),
     ...live,
@@ -288,13 +290,14 @@ export function groupEntry({
 // serve, and the composer-facing view of both. One instance owns one `groupId`;
 // the snapshot (`GroupStore`) is the durable half, this is the live half.
 export class GroupController {
-  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, log = () => {}, io = null, files = null, settingsFile = null, limits = null }) {
+  constructor({ groupId, cwd = "", store, startHost, now = Date.now, onChange = () => {}, onRecipientSettled = () => {}, log = () => {}, io = null, files = null, settingsFile = null, limits = null }) {
     this.groupId = groupId;
     this.cwd = cwd;
     this.store = store;
     this.adapter = startHost;
     this.now = now;
     this.onChange = onChange;
+    this.onRecipientSettled = onRecipientSettled;
     this.log = log;
     this.io = io;
     this.filesProvider = files;
@@ -313,6 +316,8 @@ export class GroupController {
     // The mode each open turn was sent with, so a steer supersedes a working
     // Enter turn but never a queued Alt+Enter follow-up.
     this.turnModes = new Map();
+    this.settledTurnIds = new Set();
+    this.pendingNewMembers = new Set();
     this.closed = false;
     this.shutdownPromise = null;
   }
@@ -380,6 +385,52 @@ export class GroupController {
     return memberStatus(this.member(id), {
       turn: this.turnFor(id), dialog: live.dialog, waiting: live.waiting, warm: this.warm(id),
     });
+  }
+
+  // Resolve a queue recipient before reserving a send. Creating a provider
+  // target is explicit so editing a queued item never creates a Group Member.
+  async resolveRecipient(input = {}, { create = false } = {}) {
+    const target = input.target ?? (input.kind ? input : null);
+    const memberId = input.memberId ?? null;
+    const provider = input.provider ?? null;
+    const id = memberId ?? target?.sessionId ?? (target?.kind === "member" ? target.id : target?.kind === "session" ? target.id : null);
+    let member = id ? this.member(id) : null;
+    let created = false;
+    const providerName = target?.kind === "provider" ? target.provider : provider ?? target?.provider;
+    if (!member && !id && create && providerName) {
+      member = await this.addMember(providerName);
+      created = Boolean(member);
+      if (member) this.pendingNewMembers.add(member.id);
+    }
+    return member && member.status === "open" && !member.promoted
+      ? {
+        recipientId: `group:${this.groupId}:${member.id}`,
+        target: memberTarget(member),
+        memberId: member.id,
+        provider: member.provider,
+        label: member.label,
+        created,
+      }
+      : null;
+  }
+
+  recipientState(recipientId) {
+    const prefix = `group:${this.groupId}:`;
+    const memberId = typeof recipientId === "string" && recipientId.startsWith(prefix) ? recipientId.slice(prefix.length) : null;
+    const member = memberId ? this.member(memberId) : null;
+    const live = member ? this.runtimeFor(member.id) : null;
+    const host = member ? this.#alive(member.id) : null;
+    const hostState = host?.store?.state;
+    const waiting = Boolean(live?.dialog || live?.waiting || hostState?.dialog || hostState?.waiting);
+    const busy = Boolean(live?.starting || hostState?.phase === "working" || hostState?.phase === "compacting"
+      || (this.state()?.turns ?? []).some((turn) => turn.memberId === memberId && WORKING.has(turn.status) && !waiting));
+    return { busy, waiting, capabilities: { steer: hostState?.capabilities?.steer === true } };
+  }
+
+  #notifyRecipientSettled(runId, memberId, status, steered = false, external = false) {
+    if (!runId || !memberId || !TERMINAL.has(status) || steered || this.settledTurnIds.has(runId)) return;
+    this.settledTurnIds.add(runId);
+    this.onRecipientSettled({ recipientId: `group:${this.groupId}:${memberId}`, runId, status, ...(external ? { external: true } : {}) });
   }
 
   // The composer pill a member can take, or null once it is closed or promoted.
@@ -484,11 +535,11 @@ export class GroupController {
       if (patch?.status) {
         // A non-terminal frame keeps the mapping: only the final frame detaches.
         if (TERMINAL.has(patch.status)) this.externalRuns.delete(runId);
-        this.#settle(entry.turnId, durablePatch(patch));
+        this.#settle(entry.turnId, durablePatch(patch), { runId, memberId: entry.memberId, accepted: true, external: true });
       }
     } else {
       if (runId && TERMINAL.has(update.status)) this.externalPending.delete(runId);
-      if (runId && patch?.status) this.#settle(runId, durablePatch(patch));
+      if (runId && patch?.status) this.#settle(runId, durablePatch(patch), { accepted: true });
     }
     this.onChange();
   }
@@ -544,8 +595,36 @@ export class GroupController {
     this.onChange();
   }
 
-  #settle(turnId, patch) {
-    return this.store.update((draft, api) => api.settleTurn(turnId, patch)).then(() => {
+  #settle(turnId, patch, { runId = turnId, memberId = null, accepted = false, external = false } = {}) {
+    let shouldNotify = false;
+    let resolvedMemberId = memberId;
+    return this.store.update((draft, api) => {
+      const before = draft.turns.find((entry) => entry.id === turnId);
+      if (before) {
+        resolvedMemberId ??= before.memberId;
+        shouldNotify = !TERMINAL.has(before.status) && TERMINAL.has(patch?.status) && patch?.steered !== true;
+        if (accepted && before.userBodySeq == null) {
+          const stateOnly = hostBuiltin(before.text, this.commands(before.memberId)) && !(before.images?.length);
+          if (!stateOnly) api.acceptTurn(turnId);
+        }
+      }
+      const nextPatch = { ...patch };
+      const liveText = this.turnLive.get(turnId)?.streamText;
+      if ((patch?.status === "stopped" || patch?.status === "failed") && !String(nextPatch.result ?? "").trim()
+        && typeof liveText === "string" && liveText.trim()) nextPatch.result = liveText;
+      const settled = api.settleTurn(turnId, nextPatch);
+      // GroupStore's legacy stop contract clears partial results. Keep the
+      // final readable tail on a stopped queue turn while its status still
+      // prevents it from being treated as a completed answer.
+      if (settled && patch?.status === "stopped" && typeof nextPatch.result === "string" && nextPatch.result.trim()) {
+        settled.result = nextPatch.result;
+      }
+      if (settled && patch?.noFinalReply === true) {
+        settled.noFinalReply = true;
+        settled.partial = typeof patch.partial === "string" ? patch.partial : null;
+      }
+      return settled;
+    }).then(() => {
       // The settled reply replaces the streamed body: a card never shows the
       // half-streamed text of a finished turn. A completed turn keeps its rich
       // blocks while its host is warm, so the reply renders as it arrived.
@@ -556,6 +635,7 @@ export class GroupController {
         this.turnModes.delete(turnId);
       }
       if (patch?.status === "completed") this.unseenDone = true;
+      if (shouldNotify) this.#notifyRecipientSettled(runId, resolvedMemberId, patch.status, patch.steered === true, external);
       this.onChange();
       return this.memberOfTurn(turnId);
     });
@@ -570,7 +650,7 @@ export class GroupController {
   // so a host that refuses it (closed, blocked, gone) leaves a settled turn
   // rather than a promise nobody can see; a prompt that never reaches a host is
   // settled as `stopped` and the person's draft is theirs to restore.
-  async dispatch({ target = null, memberId = null, provider = null, text = "", images = [], mode = "auto" } = {}) {
+  async dispatch({ target = null, memberId = null, provider = null, text = "", images = [], mode = "auto", runId = null } = {}) {
     if (this.closed) throw new Error("This Group Chat is closing");
     const body = String(text ?? "");
     // A caller may hand over plain paths or `{ name, path }` metadata; the host
@@ -579,27 +659,27 @@ export class GroupController {
       .map((image) => (typeof image === "string" ? image : typeof image?.path === "string" ? image.path : null))
       .filter((image) => typeof image === "string" && image);
     if (!body.trim() && !files.length) throw new Error("Nothing to send");
-    let member = memberId ? this.member(memberId) : target?.sessionId ? this.member(target.sessionId) : null;
-    let brandNew = false;
-    if (!member) {
-      const name = target?.provider ?? provider;
-      if (!name) throw new Error("Address a Group Member first");
-      member = await this.addMember(name);
-      brandNew = true;
-      if (!member) throw new Error("This Group Chat cannot take new members");
-    }
+    const resolved = await this.resolveRecipient({ target, memberId, provider }, { create: true });
+    const member = resolved ? this.member(resolved.memberId) : null;
+    const brandNew = resolved ? this.pendingNewMembers.delete(resolved.memberId) : false;
+    if (!member) throw new Error("Address a Group Member first");
     if (member.status !== "open") throw new Error(`${member.label} is closed`);
     if (member.promoted) throw new Error(`${member.label} is in its own tab`);
     const live = this.runtimeFor(member.id);
     if (live.dialog || live.waiting) throw new Error(`${member.label} needs you — approve it or answer in Peek`);
-
-    // Enter on a working member steers it: the prompt just sent becomes the
-    // turn being worked on, and the turns it superseded settle as merged
-    // Stopped entries with no answer of their own.
-    if (mode === "auto") await this.#settleSuperseded(member.id);
+    const priorTurnIds = (this.state()?.turns ?? [])
+      .filter((entry) => entry.memberId === member.id)
+      .map((entry) => entry.id);
 
     let turn = null;
-    await this.store.update((draft, api) => { turn = api.addTurn({ memberId: member.id, text: body, images: files }); });
+    const requestedRunId = typeof runId === "string" && runId.trim() ? runId.trim() : null;
+    if (requestedRunId && (this.state()?.turns ?? []).some((entry) => entry.id === requestedRunId)) {
+      throw new Error(`Member Turn already exists: ${requestedRunId}`);
+    }
+    await this.store.update((draft, api) => {
+      turn = api.addTurn({ memberId: member.id, text: body, images: files });
+      if (turn && requestedRunId) turn.id = requestedRunId;
+    });
     if (turn) this.turnModes.set(turn.id, mode);
     this.onChange();
     if (!turn) throw new Error(`${member.label} cannot take this prompt`);
@@ -633,6 +713,11 @@ export class GroupController {
       const started = (this.state()?.turns ?? []).find((candidate) => candidate.id === turn.id);
       if (started && TERMINAL.has(started.status)) return started;
       const data = await host.send({ runId: turn.id, text: outbound, images: files, mode });
+      // Only a prompt the host accepted can supersede an earlier run. A
+      // rejected or host-queued send must not make the active turn look stopped.
+      if (mode === "auto" && data?.disposition !== "queued" && data?.disposition !== "handled") {
+        await this.#settleSuperseded(member.id, priorTurnIds);
+      }
       let accepted = null;
       await this.store.update((draft, api) => {
         // A Stop that landed while the host was accepting wins: never revive it.
@@ -654,7 +739,7 @@ export class GroupController {
       // A member this prompt just created, whose host never took it, leaves no
       // history behind: the roster row and its placeholder turn are reaped and the
       // person gets their draft back (spec #34 2A).
-      if (brandNew && !(this.member(member.id)?.sessionFile)) await this.#reap(member.id);
+      if (brandNew && !requestedRunId && !(this.member(member.id)?.sessionFile)) await this.#reap(member.id);
       else await this.#settle(turn.id, { status: error?.name === "AbortError" ? "stopped" : "failed", error });
       throw error;
     }
@@ -664,8 +749,10 @@ export class GroupController {
   // sent: its partial stream and answer are dropped so the stop reads like any
   // other Stop, and `steered` tells the timeline to label it instead of hinting
   // at a reply that never came. A queued follow-up is its own turn and stays.
-  #settleSuperseded(memberId) {
+  #settleSuperseded(memberId, turnIds = null) {
+    const allowed = turnIds ? new Set(turnIds) : null;
     const superseded = (this.state()?.turns ?? []).filter((turn) => turn.memberId === memberId
+      && (!allowed || allowed.has(turn.id))
       && !TERMINAL.has(turn.status)
       && !(turn.status === "starting" && this.turnModes.get(turn.id) !== "auto"));
     if (!superseded.length) return;
@@ -711,13 +798,19 @@ export class GroupController {
 
   // The members the footer bar and the Members popover draw, with live state.
   roster() {
-    return this.members().map((entry) => ({
-      ...entry,
-      state: this.status(entry.id),
-      warm: this.warm(entry.id),
-      model: this.#liveState(entry.id)?.model?.name ?? null,
-      usage: this.#liveState(entry.id)?.usage ?? null,
-    }));
+    return this.members().map((entry) => {
+      const metrics = this.metrics(entry.id);
+      const modelInfo = metrics?.model ?? this.#liveState(entry.id)?.model ?? null;
+      return {
+        ...entry,
+        state: this.status(entry.id),
+        warm: this.warm(entry.id),
+        model: modelInfo?.name ?? null,
+        modelInfo,
+        usage: metrics?.usage ?? null,
+        telemetry: metrics?.telemetry ?? null,
+      };
+    });
   }
 
   // The roster as the shared catalog aggregates it: one row per member with its
@@ -765,6 +858,43 @@ export class GroupController {
     const telemetry = state?.telemetry ?? null;
     if (!usage && !model && !telemetry) return null;
     return { terminal: host.address ?? null, usage, model, telemetry };
+  }
+
+  // The latest confirmed prompt for one Group Member, read from that member's
+  // native host timeline. Local queue entries never enter host.store.items.
+  contextSourceSnapshot(id) {
+    const host = this.#alive(id);
+    const items = host?.store?.items ?? host?.store?.state?.items ?? [];
+    let index = -1;
+    for (let at = items.length - 1; at >= 0; at--) {
+      const item = items[at];
+      if (item?.kind === "user" && (item.source === "composer" || item.source === "queued")) {
+        index = at;
+        break;
+      }
+    }
+    if (index < 0) return null;
+    const item = items[index];
+    const text = readableMemberText(item.text);
+    const turns = this.state()?.turns ?? [];
+    const turn = [...turns].reverse().find((entry) => entry.memberId === id && entry.userBodySeq != null
+      && readableMemberText(entry.text) === text) ?? null;
+    let end = items.length;
+    for (let at = index + 1; at < items.length; at++) {
+      if (items[at]?.kind === "user") { end = at; break; }
+    }
+    const runItems = items.slice(index + 1, end);
+    const tools = runItems.filter((entry) => entry?.kind === "tool");
+    const completedTools = tools.filter((entry) => entry.status === "done" || entry.status === "completed");
+    const pendingTools = tools.filter((entry) => entry.status === "running" || entry.status === "pending");
+    return {
+      status: "sent",
+      itemId: turn?.id ?? null,
+      text,
+      images: turn?.images ?? item.images ?? [],
+      tools: completedTools,
+      pendingToolCount: pendingTools.length,
+    };
   }
 
   #liveState(id) {
@@ -819,6 +949,8 @@ export class GroupController {
         images: turn.images ?? [],
         imageCount: (turn.images ?? []).length,
         result: turn.result ?? null,
+        noFinalReply: turn.noFinalReply === true,
+        partial: turn.partial ?? null,
         error: turn.error ?? null,
         sessionId: turn.memberId,
         steered: turn.steered === true,
@@ -956,18 +1088,20 @@ export class GroupController {
 
   // Stop this member's in-flight turn, whether it is running, still starting, or
   // a queued follow-up: all of them settle as stopped (spec #34 P1-8).
-  stopMember(id) {
+  async stopMember(id) {
     const host = this.#alive(id);
-    host?.stop?.().catch?.(() => {});
+    // Let the host publish its terminal result first. `#settle` below is a
+    // fallback for queued turns and hosts that stop without a terminal frame;
+    // it copies each turn's latest stream text while keeping Stopped status.
+    try {
+      await host?.stop?.();
+    } catch {
+      // A failed abort still settles the visible turns locally below.
+    }
     const turns = (this.state()?.turns ?? []).filter((turn) => turn.memberId === id && !TERMINAL.has(turn.status));
-    if (!turns.length) return;
-    this.store.update((draft, api) => {
-      for (const turn of turns) {
-        api.settleTurn(turn.id, { status: "stopped" });
-        this.turnLive.delete(turn.id);
-      }
-    });
-    this.onChange();
+    for (const turn of turns) await this.#settle(turn.id, { status: "stopped" });
+    if (turns.length) this.onChange();
+    return turns.length > 0;
   }
 
   // The person's Close: settle its unfinished turns, shut the host down, and
@@ -986,10 +1120,10 @@ export class GroupController {
     live.dialog = null;
     live.waiting = null;
     const turns = (this.state()?.turns ?? []).filter((turn) => turn.memberId === id && WORKING.has(turn.status));
-    this.store.update((draft, api) => {
-      for (const turn of turns) api.settleTurn(turn.id, { status: "stopped" });
-      api.updateMember(id, { status: "closed" });
-    });
+    for (const turn of turns) {
+      void this.#settle(turn.id, { status: "stopped" });
+    }
+    this.store.update((draft, api) => api.updateMember(id, { status: "closed" }));
     if (host) {
       const carry = member.sessionFile ? { sessionFile: member.sessionFile } : {};
       Promise.resolve(host.shutdown?.({ ...carry })).catch(() => host.close?.());

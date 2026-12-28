@@ -63,10 +63,12 @@ export function childrenOf(items) {
   return kids;
 }
 
-// A work group's open state when the person hasn't chosen: open while it
-// failed or was declined (the cards say what), else closed.
+// A work group's open state when the person hasn't chosen. Execution history
+// stays folded except for its active approval; the header and latest progress
+// still surface its state. Ordinary work groups open when a step failed.
 export function defaultOpen(r) {
   if (r.agentPhase) return true;
+  if (r.executionGroup) return Boolean(r.hasApproval);
   return r.items.some((x) => x.status === "error" || x.status === "declined");
 }
 
@@ -86,6 +88,12 @@ export function liveSteps(it, children) {
 // history: opening it pages through the complete group.
 export function groupCards(r, open, children, limit = Infinity) {
   if (open) return r.items;
+  if (r.executionGroup) {
+    const wanted = new Set(r.items.filter((x) => x.kind !== "assistant" && liveSteps(x, children).length).map((x) => x.id));
+    for (const item of r.progressItems ?? (r.progressItem ? [r.progressItem] : [])) wanted.add(item.id);
+    const shown = r.items.filter((x) => wanted.has(x.id));
+    return Number.isFinite(limit) ? shown.slice(-limit) : shown;
+  }
   if (!Number.isFinite(limit) || r.items.length <= limit) return r.items.filter((x) => liveSteps(x, children).length);
   const shown = [];
   for (let i = r.items.length - 1; i >= 0 && shown.length < limit; i--) {
@@ -206,10 +214,21 @@ export function buildRows(items, state, runs = []) {
   const hasDelegations = runs.length > 0;
   rows.hasDelegations = hasDelegations;
   const latest = latestRuns(runs);
-  let group = null;
+  let pending = [];
   let agentPhase = null;
   const notified = new Set();
   let run = null;
+  const events = runs.length ? orderedEvents(items, runs) : items;
+  let lastUserItemId = null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    const item = event.kind === "item" ? event.item : event.kind === "run" ? null : event;
+    if (item?.kind === "user" && !item.parent) {
+      lastUserItemId = item.id;
+      break;
+    }
+  }
+  let currentTurnIsLatest = !lastUserItemId;
   const pushPrimary = (row) => {
     rows.push(row);
     if (run) {
@@ -217,11 +236,23 @@ export function buildRows(items, state, runs = []) {
       run.lastRowIndex = rows.length - 1;
     }
   };
-  const flush = () => {
-    if (!group) return;
-    if (group.length === 1) pushPrimary({ id: group[0].id, kind: "item", item: group[0] });
-    else pushPrimary({ id: `g-${group[0].id}`, kind: "group", items: group });
-    group = null;
+  const flushPending = () => {
+    let thoughts = [];
+    const flushThoughts = () => {
+      if (!thoughts.length) return;
+      if (thoughts.length === 1) pushPrimary({ id: thoughts[0].id, kind: "item", item: thoughts[0] });
+      else pushPrimary({ id: `g-${thoughts[0].id}`, kind: "group", items: thoughts });
+      thoughts = [];
+    };
+    for (const item of pending) {
+      if (item.kind === "thinking") thoughts.push(item);
+      else {
+        flushThoughts();
+        pushPrimary({ id: item.id, kind: "item", item });
+      }
+    }
+    flushThoughts();
+    pending = [];
   };
   const flushAgentPhase = () => {
     if (!agentPhase?.length) return;
@@ -246,12 +277,52 @@ export function buildRows(items, state, runs = []) {
       });
     }
   };
-  const events = runs.length ? orderedEvents(items, runs) : items;
+  let execution = null;
+  const flushExecution = (terminal = false) => {
+    if (!execution) {
+      flushPending();
+      return;
+    }
+    const tail = execution.tail;
+    const last = tail.at(-1);
+    const tailFailed = Boolean(last && (last.error || ["error", "aborted", "length"].includes(last.stopReason)));
+    const failedTurn = currentTurnIsLatest && (state.phase === "error" || state.phase === "stopped");
+    const hasFinalAnswer = terminal && last && !tailFailed && !last.streaming && !failedTurn;
+    const workFailed = execution.items.some((item) => item.kind === "tool" && (item.status === "error" || item.status === "declined"));
+    const workStopped = execution.items.some((item) => item.kind === "tool" && item.status === "stopped");
+    const stateLabel = hasFinalAnswer ? "Completed" : tailFailed
+      ? last.stopReason === "aborted" ? "Stopped" : last.stopReason === "length" ? "Stopped at the length limit" : "Failed"
+      : (currentTurnIsLatest && state.phase === "error") || workFailed ? "Failed"
+        : (currentTurnIsLatest && state.phase === "stopped") || workStopped || last?.stopReason === "aborted" ? "Stopped"
+          : terminal ? "No final reply" : "In progress";
+    const groupItems = hasFinalAnswer ? execution.items.slice(0, -tail.length) : execution.items;
+    if (groupItems.length === 1 && groupItems[0].kind === "tool" && hasFinalAnswer && !workFailed) {
+      pushPrimary({ id: groupItems[0].id, kind: "item", item: groupItems[0] });
+      for (const assistant of tail) pushPrimary({ id: assistant.id, kind: "item", item: assistant });
+      execution = null;
+      return;
+    }
+    pushPrimary({
+      id: `g-${groupItems[0].id}`, kind: "group", items: groupItems, executionGroup: true,
+      executionState: stateLabel,
+      progressItems: hasFinalAnswer ? [] : tailFailed
+        ? [...new Set([
+          [...groupItems].reverse().find((x) => x.kind === "assistant" && x.text?.trim()) ?? null,
+          last,
+        ].filter(Boolean))]
+        : [tail.at(-1) ?? [...groupItems].reverse().find((x) => x.kind === "assistant")].filter(Boolean),
+      progressItem: hasFinalAnswer ? null : tailFailed ? last : tail.at(-1) ?? [...groupItems].reverse().find((x) => x.kind === "assistant") ?? null,
+      hasApproval: Boolean(state.dialog) && execution.items.some((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending")),
+    });
+    if (hasFinalAnswer) for (const assistant of tail) pushPrimary({ id: assistant.id, kind: "item", item: assistant });
+    execution = null;
+  };
   const working = state.phase === "working" || state.phase === "compacting";
   for (const event of events) {
     if (hasDelegations && event.kind === "run") {
-      flush();
+      flushPending();
       flushAgentPhase();
+      flushExecution(true);
       // Two turns per run: the prompt that dispatched it and the reply it
       // streamed back, anchored side by side at the dispatch position. The
       // approval belongs to the run the host is serving (`run.dialog`).
@@ -267,16 +338,19 @@ export function buildRows(items, state, runs = []) {
     const it = runs.length ? event.item : event;
     if (it.parent) continue; // nested under its agent card
     if (it.kind === "user") {
-      flush();
+      flushPending();
       flushAgentPhase();
+      flushExecution(true);
       endRun(true);
       run = { assistants: [], lastRow: null, lastRowIndex: -1 };
+      currentTurnIsLatest = !lastUserItemId || it.id === lastUserItemId;
     }
     const agent = it.kind === "tool" && it.detail?.type === "agent";
     const liveAgent = agent && working && (it.status === "running" || it.status === "pending");
     const settledAgent = agent && (it.status === "error" || it.status === "declined");
     if (liveAgent || settledAgent) {
-      flush();
+      flushExecution(true);
+      flushPending();
       (agentPhase ??= []).push(it);
       continue;
     }
@@ -288,20 +362,41 @@ export function buildRows(items, state, runs = []) {
       if (notified.has(key)) continue;
       notified.add(key);
     }
-    if (it.kind === "assistant") (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
+    if (it.kind === "assistant") {
+      (run ??= { assistants: [], lastRow: null, lastRowIndex: -1 }).assistants.push(it);
+      if (visible(it)) {
+        if (execution) {
+          execution.items.push(it);
+          execution.tail.push(it);
+        } else pending.push(it);
+      }
+      continue;
+    }
     // An empty thinking placeholder never breaks the work group or leaves a blank line.
     if (it.kind === "thinking" && !it.streaming && !it.text?.trim() && it.durationMs == null) continue;
     if (!visible(it)) continue;
     if (WORK.has(it.kind)) {
-      (group ??= []).push(it);
+      if (execution) {
+        execution.items.push(it);
+        execution.tail = [];
+        continue;
+      }
+      if (it.kind === "tool") {
+        execution = { items: [...pending, it], tail: [] };
+        pending = [];
+        continue;
+      }
+      pending.push(it);
       continue;
     }
-    flush();
+    flushExecution(true);
+    flushPending();
     // Once a Delegation Run exists the Primary Agent names itself: `markTurnHeads`
     // marks each turn's opening row with `speaker`; cards.js draws its header.
     pushPrimary({ id: it.id, kind: "item", item: it });
   }
-  flush();
+  flushExecution(!working);
+  flushPending();
   flushAgentPhase();
   endRun(!working);
   if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
@@ -382,6 +477,7 @@ export function groupSummary(items) {
   const paths = { edit: new Set(), write: new Set(), read: new Set() };
   let thinking = 0, failed = false, declined = false, running = false, start = Infinity, end = 0;
   for (const it of items) {
+    if (it.kind === "assistant") continue;
     start = Math.min(start, it.ts ?? Infinity);
     end = Math.max(end, (it.ts ?? 0) + (it.durationMs ?? 0));
     if (it.kind === "thinking") {

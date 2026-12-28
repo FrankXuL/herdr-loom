@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { buildRows } from "../mods/chat/rows.js";
+import { buildRows, defaultOpen, groupCards } from "../mods/chat/rows.js";
 import { space, SPACE } from "../mods/chat/space.js";
 import { QUOTE_HEADER, parseQuotedMessage, quoteChipLabel } from "../mods/chat/delegation.js";
 import { commandChips, fileTarget, latestActionLabel, searchChips, stepLabel } from "../mods/chat/tool-format.js";
@@ -36,14 +36,41 @@ test("Delegation Runs sort by time, split work groups, and pair prompt with repl
     ["group", "g-t2"],
     ["delegation-prompt", "d2"],
     ["delegation-reply", "reply-d2"],
-    ["item", "t4"],
-    ["item", "answer"],
+    ["group", "g-t4"],
     ["activity", "activity"],
   ]);
   assert.deepEqual(rows.find((row) => row.id === "g-t1").items.map((item) => item.id), ["t1", "owner"]);
   assert.deepEqual(rows.find((row) => row.id === "g-t2").items.map((item) => item.id), ["t2", "t3"],
     "the primary item at the same millisecond stays before a Delegation Run and can finish its work group");
   assert.equal(rows.children.get("owner")[0], child, "nested run output remains attached to its agent card");
+});
+
+test("historical execution stays complete when the latest turn fails or stops", () => {
+  const items = [
+    { id: "u1", kind: "user", ts: 1, text: "first" },
+    tool("t1", 2),
+    tool("t1b", 2.5),
+    { id: "a1", kind: "assistant", ts: 3, text: "First answer, part one." },
+    { id: "a2", kind: "assistant", ts: 4, text: "First answer, part two.", stopReason: "end_turn" },
+    { id: "u2", kind: "user", ts: 5, text: "second" },
+    { id: "nested-user", kind: "user", parent: "agent", ts: 6, text: "child input" },
+    tool("t2", 7),
+    { id: "a3", kind: "assistant", ts: 8, text: "Second answer.", stopReason: "end_turn" },
+  ];
+  const modes = [
+    { name: "without Delegation Runs", runs: [] },
+    { name: "with Delegation Runs", runs: [{ id: "d1", ts: 1.5, anchorItemId: "u1", provider: "codex", status: "completed", text: "review" }] },
+  ];
+
+  for (const { name, runs } of modes) for (const phase of ["error", "stopped"]) {
+    const rows = buildRows(items, state(phase), runs);
+    const historical = rows.find((row) => row.executionGroup && row.items.some((item) => item.id === "t1"));
+    assert.equal(historical.executionState, "Completed", `${name}: old execution retains its completed state after ${phase}`);
+    assert.deepEqual(rows.filter((row) => row.kind === "item" && row.item.kind === "assistant").map((row) => row.item.id),
+      ["a1", "a2"], `${name}: both historical answer segments remain intact after ${phase}`);
+    const current = rows.find((row) => row.executionGroup && row.items.some((item) => item.id === "t2"));
+    assert.equal(current.executionState, phase === "error" ? "Failed" : "Stopped", `${name}: latest execution keeps its ${phase} state`);
+  }
 });
 
 test("a Delegation Run between turns does not steal the primary assistant footer", () => {
@@ -144,6 +171,125 @@ test("a Chat with Delegation Runs flags its Primary Agent rows with a speaker", 
   assert.equal(pure.hasDelegations, false);
   assert.equal(Object.hasOwn(pure.find((row) => row.id === "a1"), "speaker"), false,
     "a pure Primary Chat keeps its headerless layout");
+});
+
+test("assistant progress before tools stays reviewable and successful post-tool replies stay complete", () => {
+  const rows = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "do work" },
+    { id: "progress-1", kind: "assistant", ts: 2, text: "I will inspect the files." },
+    { id: "tool-1", kind: "tool", ts: 3, title: "Read file", status: "completed" },
+    { id: "progress-2", kind: "assistant", ts: 4, text: "I found the relevant code." },
+    { id: "tool-2", kind: "tool", ts: 5, title: "Edit file", status: "completed" },
+    { id: "answer-1", kind: "assistant", ts: 6, text: "First full answer paragraph." },
+    { id: "answer-2", kind: "assistant", ts: 7, text: "Second full answer paragraph.", stopReason: "end_turn" },
+  ], state());
+
+  const work = rows.find((row) => row.kind === "group" && row.executionGroup);
+  assert.deepEqual(work?.items.map((item) => item.id), ["progress-1", "tool-1", "progress-2", "tool-2"]);
+  assert.deepEqual(rows.filter((row) => row.kind === "item" && row.item.kind === "assistant").map((row) => row.item.id), ["answer-1", "answer-2"]);
+});
+
+test("running execution shows only its newest assistant progress, while failure and stop keep a labeled last segment", () => {
+  const running = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "do work" },
+    { id: "old", kind: "assistant", ts: 2, text: "Earlier progress" },
+    { id: "tool", kind: "tool", ts: 3, title: "Read", status: "running" },
+    { id: "latest", kind: "assistant", ts: 4, text: "Current progress", streaming: true },
+  ], state("working"));
+  const active = running.find((row) => row.executionGroup);
+  assert.deepEqual(active.items.map((item) => item.id), ["old", "tool", "latest"]);
+  assert.deepEqual(groupCards(active, false, running.children).map((item) => item.id), ["tool", "latest"]);
+
+  const failed = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "do work" },
+    { id: "progress", kind: "assistant", ts: 2, text: "Still working" },
+    { id: "tool", kind: "tool", ts: 3, title: "Run", status: "error" },
+    { id: "failure", kind: "assistant", ts: 4, text: "Could not finish", stopReason: "error", error: "Command failed" },
+  ], state("error"));
+  const stopped = failed.find((row) => row.executionGroup);
+  assert.equal(stopped.executionState, "Failed");
+  assert.equal(defaultOpen(stopped), false, "an interrupted run keeps its recent segment visible without reopening all history");
+  assert.ok(groupCards(stopped, false, failed.children).some((item) => item.id === "failure"));
+  assert.ok(stopped.items.some((item) => item.id === "failure"));
+});
+
+test("a completed answer after a nonfatal tool error keeps the full answer and is not labeled failed", () => {
+  const rows = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "do work" },
+    { id: "tool", kind: "tool", ts: 2, title: "Optional check", status: "error" },
+    { id: "answer-1", kind: "assistant", ts: 3, text: "The check failed, but here is the result." },
+    { id: "answer-2", kind: "assistant", ts: 4, text: "This is the rest of the answer.", stopReason: "end_turn" },
+  ], state());
+  const work = rows.find((row) => row.executionGroup);
+  assert.equal(work.executionState, "Completed");
+  assert.deepEqual(rows.filter((row) => row.kind === "item" && row.item.kind === "assistant").map((row) => row.item.id), ["answer-1", "answer-2"]);
+});
+
+test("a finished tool-only turn keeps its last assistant progress visible and says no final reply", () => {
+  const rows = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "inspect" },
+    { id: "progress", kind: "assistant", ts: 2, text: "I found a likely cause." },
+    { id: "tool", kind: "tool", ts: 3, title: "Read", status: "completed" },
+  ], state());
+  const work = rows.find((row) => row.executionGroup);
+  assert.equal(work.executionState, "No final reply");
+  assert.deepEqual(groupCards(work, false, rows.children).map((item) => item.id), ["progress"]);
+});
+
+test("pre-tool thinking and assistant progress retain their source order, and plain-text turns remain separate", () => {
+  const withWork = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "inspect" },
+    { id: "assistant-first", kind: "assistant", ts: 2, text: "First progress." },
+    { id: "thinking", kind: "thinking", ts: 3, text: "Checking the approach" },
+    { id: "tool", kind: "tool", ts: 4, title: "Read", status: "running" },
+  ], state("working"));
+  const work = withWork.find((row) => row.executionGroup);
+  assert.deepEqual(work.items.map((item) => item.id), ["assistant-first", "thinking", "tool"]);
+
+  const plain = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "explain" },
+    { id: "thinking-1", kind: "thinking", ts: 2, text: "Plan" },
+    { id: "assistant-1", kind: "assistant", ts: 3, text: "First answer part." },
+    { id: "thinking-2", kind: "thinking", ts: 4, text: "Reviewing" },
+    { id: "assistant-2", kind: "assistant", ts: 5, text: "Second answer part." },
+  ], state());
+  assert.deepEqual(plain.map((row) => row.id), ["u", "thinking-1", "assistant-1", "thinking-2", "assistant-2"]);
+});
+
+test("an invisible empty assistant update cannot replace the last usable progress segment", () => {
+  const rows = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "inspect" },
+    { id: "progress", kind: "assistant", ts: 2, text: "Useful progress." },
+    { id: "tool", kind: "tool", ts: 3, title: "Read", status: "completed" },
+    { id: "empty", kind: "assistant", ts: 4, text: "", streaming: false },
+  ], state());
+  const work = rows.find((row) => row.executionGroup);
+  assert.equal(work.executionState, "No final reply");
+  assert.equal(work.progressItem.id, "progress");
+  assert.deepEqual(groupCards(work, false, rows.children).map((item) => item.id), ["progress"]);
+});
+
+test("empty aborted and error markers keep the last readable text visible with their terminal status", () => {
+  const aborted = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "inspect" },
+    { id: "progress", kind: "assistant", ts: 2, text: "Useful progress." },
+    { id: "tool", kind: "tool", ts: 3, title: "Read", status: "completed" },
+    { id: "abort-marker", kind: "assistant", ts: 4, text: "", streaming: false, stopReason: "aborted" },
+  ], state());
+  const abortedWork = aborted.find((row) => row.executionGroup);
+  assert.equal(abortedWork.executionState, "Stopped");
+  assert.deepEqual(groupCards(abortedWork, false, aborted.children).map((item) => item.id), ["progress", "abort-marker"]);
+
+  const failed = buildRows([
+    { id: "u", kind: "user", ts: 1, text: "inspect" },
+    { id: "progress", kind: "assistant", ts: 2, text: "Useful progress." },
+    { id: "tool", kind: "tool", ts: 3, title: "Read", status: "completed" },
+    { id: "partial", kind: "assistant", ts: 4, text: "Partial result." },
+    { id: "error-marker", kind: "assistant", ts: 5, text: "", streaming: false, stopReason: "error", error: "Provider failed" },
+  ], state());
+  const failedWork = failed.find((row) => row.executionGroup);
+  assert.equal(failedWork.executionState, "Failed");
+  assert.deepEqual(groupCards(failedWork, false, failed.children).map((item) => item.id), ["partial", "error-marker"]);
 });
 
 test("an approval rides the reply row of the run that owns it", () => {
@@ -391,20 +537,30 @@ test("a finished reply shows model · duration metadata and a Copy control", () 
   assert.doesNotMatch(allText(bare), /name:/, "metadata is omitted when unavailable");
 });
 
-test("a long finished reply soft-folds with Expand full reply, while streaming never folds", () => {
+test("a completed turn without a final answer shows its last progress separately and names the missing reply", () => {
+  const run = { id: "run-no-final", provider: "codex", label: "codex #1", status: "completed", result: null,
+    noFinalReply: true, partial: "I found a likely cause." };
+  const element = render(replyRow(run), context());
+  assert.match(allText(element), /No final reply/);
+  assert.match(allText(element), /I found a likely cause/);
+});
+
+test("a long finished reply shows all text by default and can be manually folded, while streaming never folds", () => {
   const toggled = [];
   const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
   const done = { id: "run-l", provider: "codex", label: "codex #1", status: "completed", result: long };
   const ctx = context({ toggle: (key) => toggled.push(key) });
 
-  const folded = allNodes(render(replyRow(done), ctx)).find((node) => node._id === "delegation-fold-run-l");
-  assert.ok(folded?.onClick, "a long finished reply has a fold control");
-  assert.match(allText(folded), /Expand full reply \(30 lines\)/);
-  folded.onClick({}, { stop_propagation() {} });
-  assert.deepEqual(toggled, ["reply:run-l"]);
+  const full = render(replyRow(done), ctx);
+  const fold = allNodes(full).find((node) => node._id === "delegation-fold-run-l");
+  assert.ok(fold?.onClick, "a long finished reply has a manual fold control");
+  assert.match(allText(fold), /Fold reply/);
+  assert.doesNotMatch(allText(full), /Show full reply/, "the completed answer starts fully visible");
+  fold.onClick({}, { stop_propagation() {} });
+  assert.deepEqual(toggled, ["reply-folded:run-l"]);
 
-  const open = render(replyRow(done), context({ expanded: new Set(["reply:run-l"]) }));
-  assert.match(allText(allNodes(open).find((node) => node._id === "delegation-fold-run-l")), /Fold/);
+  const folded = render(replyRow(done), context({ expanded: new Set(["reply-folded:run-l"]) }));
+  assert.match(allText(allNodes(folded).find((node) => node._id === "delegation-fold-run-l")), /Show full reply \(30 lines\)/);
 
   const streaming = { ...done, status: "running", result: null, streamText: long };
   assert.equal(allNodes(render(replyRow(streaming), ctx)).some((node) => node._id === "delegation-fold-run-l"), false,

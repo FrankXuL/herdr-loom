@@ -2,9 +2,9 @@ import IdeEditor from "./base/main.js";
 import { activeSpace, openInEditor, project, relTo } from "./base/common.js";
 import { resolveLink } from "./base/links.js";
 import { div } from "gpui-kit";
-import { props, checking, panes, focused, theme } from "herdr";
+import { props, checking, panes, focused, theme, openOverlay } from "herdr";
 import { openHtmlPreview, openInDefaultBrowser } from "./html.js";
-import { prepareMarkdown, markdownBody } from "./mermaid.js";
+import { prepareMarkdown, markdownBody, hasMarkdownImages } from "./mermaid.js";
 
 const isMarkdown = (path) => /\.(md|markdown)$/i.test(path ?? "");
 const isHtml = (path) => /\.html?$/i.test(path ?? "");
@@ -105,7 +105,7 @@ export default class FilePreview extends IdeEditor {
       && this.markdownPreviewStamp?.sectionAt === stamp.sectionAt) return;
     this.markdownPreviewStamp = stamp;
     const text = b.code.value().slice(sectionAt);
-    if (!hasMermaid(text)) {
+    if (!hasMermaid(text) && !hasMarkdownImages(text)) {
       if (this.markdownPreparedSource !== null) {
         this.markdownPrepareAt++;
         this.markdownPreparedSource = null;
@@ -126,7 +126,20 @@ export default class FilePreview extends IdeEditor {
     cx.spawn(async (eventCx) => {
       let prepared = null;
       let failed = false;
-      try { prepared = await prepareMarkdown(text, this.uid); } catch { failed = true; }
+      try {
+        prepared = await prepareMarkdown(text, this.uid, {
+          projectRoot: b.on === null ? (b.root ?? project()?.path ?? null) : null,
+          resolveImage: (url) => {
+            if (b.on !== null) return null;
+            const root = b.root ?? project()?.path ?? null;
+            if (!root) return null;
+            const link = resolveLink(url, b.path, root);
+            if (link.kind !== "file") return null;
+            const insideRoot = link.path === root || link.path.startsWith(`${root.replace(/\/$/, "")}/`);
+            return insideRoot && /\.(?:png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(link.path) ? link.path : null;
+          },
+        });
+      } catch { failed = true; }
       const current = this.b;
       if (generation !== this.markdownPrepareAt) return;
       if (!current.mdPreview || !current.code || current.code.value().slice(current.sectionAt ?? 0) !== text) {
@@ -203,6 +216,11 @@ export default class FilePreview extends IdeEditor {
       if (this.defaultBrowserResult?.ok === false) {
         toolbar = toolbar.child(div().id("file-preview-default-status").text_size(11).text_color(t.dim).child("Could not open default browser"));
       }
+    }
+    if (b.viewer === "image" && b.on === null && b.pages?.[0]?.src) {
+      toolbar = toolbar.child(this.button("file-preview-enlarge", "Enlarge", false, () => {
+        openOverlay({ mod: "chat", kind: "dialog", width: 0.85, height: 0.85, props: { viewer: { path: b.pages?.[0]?.src, w: b.pages?.[0]?.w ?? null, h: b.pages?.[0]?.h ?? null } } });
+      }, t));
     }
     return toolbar;
   }

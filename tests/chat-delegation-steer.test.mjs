@@ -174,7 +174,7 @@ test("steering a session whose first prompt is still starting settles that turn 
   await controller.close();
 });
 
-test("Stop drops the partial streamed text and any result, before and after a restart", async (t) => {
+test("Stop preserves the partial streamed text as a stopped result, before and after a restart", async (t) => {
   const dir = await tempDir(t, "herdr-stop-text-");
   const adapter = fakeAdapter();
   const persist = sidecar("c-stop-text", dir);
@@ -189,13 +189,13 @@ test("Stop drops the partial streamed text and any result, before and after a re
   assert.equal(await controller.stop(run.id), true);
   assert.deepEqual(
     { status: run.status, streamText: run.streamText, result: run.result },
-    { status: "stopped", streamText: null, result: null },
-    "an aborted turn shows no half text",
+    { status: "stopped", streamText: null, result: "Half an ans" },
+    "an aborted turn retains its last readable output as a stopped result",
   );
 
   // A late answer from the aborted host turn cannot refill the stopped turn.
   adapter.channel(run.sessionId)({ status: "completed", result: "Too late" }, run.id);
-  assert.equal(run.result, null);
+  assert.equal(run.result, "Half an ans");
 
   await persist.flush();
   const reloaded = controllerWith(fakeAdapter(), { persist: sidecar("c-stop-text", dir) });
@@ -203,7 +203,7 @@ test("Stop drops the partial streamed text and any result, before and after a re
   const restored = reloaded.runs.find(({ id }) => id === run.id);
   assert.deepEqual(
     { status: restored.status, streamText: restored.streamText ?? null, result: restored.result },
-    { status: "stopped", streamText: null, result: null },
+    { status: "stopped", streamText: null, result: "Half an ans" },
     "a stopped turn reads identically after a restart",
   );
   await reloaded.close();

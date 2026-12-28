@@ -118,8 +118,10 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
       anchorItemId: optionalText(entry.anchorItemId),
       text: typeof entry.text === "string" ? entry.text : "",
       status: runStatus(entry.status),
-      result: entry.result ?? null,
+      result: typeof entry.result === "string" ? entry.result : null,
       error: errorText(entry.error),
+      ...(entry.noFinalReply === true ? { noFinalReply: true } : {}),
+      ...(typeof entry.partial === "string" ? { partial: entry.partial } : {}),
       sessionClosed: entry.sessionClosed === true,
       // Optional and additive: a turn Enter superseded while the session worked.
       // A manifest written before this field existed has no steered turns.

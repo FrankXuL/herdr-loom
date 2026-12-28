@@ -200,11 +200,12 @@ function abortError(message) {
 // restores them when a scope opens. Restored sessions start cold (`host: null`)
 // and lazily relaunch their host from the saved native session file on demand.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, openTab = null, persist = null, latestAnchor = null }) {
+  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, onRecipientSettled = () => {}, openTab = null, persist = null, latestAnchor = null }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
     this.now = now;
     this.onChange = onChange;
+    this.onRecipientSettled = onRecipientSettled;
     this.openTab = openTab;
     this.persist = persist;
     // Where the Primary Chat's newest top-level item sits right now: a Peek turn
@@ -213,6 +214,7 @@ export class DelegationController {
     this.latestAnchor = latestAnchor;
     this.runs = [];
     this.runById = new Map();
+    this.settledRunIds = new Set();
     this.sessions = new Map();
     this.sessionOrder = [];
     this.nextByProvider = new Map();
@@ -297,6 +299,56 @@ export class DelegationController {
   session(id) {
     const session = this.sessions.get(id);
     return session && session.status === "open" ? { id: session.id, provider: session.provider, ordinal: session.ordinal, label: session.label } : null;
+  }
+
+  // Resolve a queue recipient before reserving a send. Creating a provider
+  // target is explicit so editing a queued item never creates a session.
+  resolveRecipient(input = {}, { create = false } = {}) {
+    const target = input.target ?? (input.kind ? input : null);
+    const sessionId = input.sessionId ?? null;
+    const provider = input.provider ?? null;
+    const autonomous = input.autonomous === true;
+    const requested = target ?? (sessionId ? { kind: "session", id: sessionId } : provider ? { kind: "provider", provider } : null);
+    let session = null;
+    if (requested?.kind === "session") {
+      session = this.sessions.get(requested.id ?? requested.sessionId);
+      if (!session || session.status !== "open" || session.promoted || this.#unresumableCold(session)) return null;
+    } else if (requested?.kind === "provider" && requested.provider && create) {
+      session = this.#newSession(requested.provider, { autonomous });
+    }
+    return session ? {
+      recipientId: `delegated:${session.id}`,
+      target: { kind: "session", id: session.id, sessionId: session.id, provider: session.provider, label: session.label },
+      sessionId: session.id,
+      provider: session.provider,
+      label: session.label,
+    } : null;
+  }
+
+  recipientState(recipientId) {
+    const sessionId = typeof recipientId === "string" && recipientId.startsWith("delegated:")
+      ? recipientId.slice("delegated:".length) : null;
+    const session = sessionId ? this.sessions.get(sessionId) : null;
+    const host = this.#aliveHost(session);
+    const state = host?.store?.state;
+    const waiting = Boolean(session?.dialog || session?.waiting || state?.dialog || state?.waiting);
+    const busy = Boolean(session?.starting || state?.phase === "working" || state?.phase === "compacting"
+      || (session?.runIds ?? []).some((id) => {
+        const run = this.runById.get(id);
+        return run && !TERMINAL.has(run.status) && !run.dialog && !run.waiting;
+      }));
+    return { busy, waiting, capabilities: { steer: state?.capabilities?.steer === true } };
+  }
+
+  #notifyRecipientSettled(run, status) {
+    if (!run || !TERMINAL.has(status) || run.steered || this.settledRunIds.has(run.id)) return;
+    this.settledRunIds.add(run.id);
+    this.onRecipientSettled({
+      recipientId: `delegated:${run.sessionId}`,
+      runId: run.id,
+      status,
+      ...(run.external ? { external: true } : {}),
+    });
   }
 
   // What a card and the Peek dialog need to know about one Delegated Session:
@@ -527,26 +579,27 @@ export class DelegationController {
   // `autonomous` marks a session the Primary Agent started through the opt-in
   // bridge (ADR-0004): the marker follows the session into the sidecar so a Chat
   // reload can keep continuing its own sessions and still never a manual one.
-  async dispatch({ provider, sessionId, target, text, images = [], mode = "auto", anchorItemId = null, autonomous = false }) {
+  async dispatch({ provider, sessionId, target, text, images = [], mode = "auto", anchorItemId = null, autonomous = false, runId = null }) {
     if (this.closed) throw new Error("Delegation controller is closed");
     const requested = target ?? (sessionId ? { kind: "session", id: sessionId } : { kind: "provider", provider });
-    let session;
-    if (requested.kind === "session") {
-      session = this.sessions.get(requested.id ?? requested.sessionId);
-      if (!session) throw new Error(`Unknown Delegated Session: ${requested.id ?? requested.sessionId}`);
-      if (session.status !== "open") throw abortError("The Delegated Session is closed");
-      if (this.#unresumableCold(session)) throw new Error("That Delegated Session has no saved conversation to resume yet");
-    } else {
+    const resolved = this.resolveRecipient({ target: requested, autonomous }, { create: requested.kind === "provider" });
+    if (!resolved) {
+      if (requested.kind === "session") {
+        const existing = this.sessions.get(requested.id ?? requested.sessionId);
+        if (!existing) throw new Error(`Unknown Delegated Session: ${requested.id ?? requested.sessionId}`);
+        if (existing.status !== "open") throw abortError("The Delegated Session is closed");
+        throw new Error("That Delegated Session has no saved conversation to resume yet");
+      }
       if (!requested.provider) throw new Error("A new task needs a provider");
-      session = this.#newSession(requested.provider, { autonomous });
+      throw new Error("The provider could not create a Delegated Session");
     }
+    const session = this.sessions.get(resolved.sessionId);
 
     const ts = this.now();
-    const id = `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
-    // Enter on a running Delegated Session steers it: the prompt just sent
-    // becomes the turn being worked on, and the turns it superseded stay as
-    // lightweight Stopped entries with no answer of their own.
-    if (mode === "auto") this.#settleSuperseded(session);
+    const callerRunId = typeof runId === "string" && runId.trim() ? runId.trim() : null;
+    const id = callerRunId ?? `c-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    if (this.runById.has(id)) throw new Error(`Delegation Run already exists: ${id}`);
+    const priorRunIds = session.runIds.slice();
     const run = {
       id, ts, sessionId: session.id, provider: session.provider, label: session.label,
       text, images, imageCount: images.length, mode, status: "starting", progress: null, result: null, error: null,
@@ -569,6 +622,11 @@ export class DelegationController {
         throw abortError("Delegation stopped before sending");
       }
       const data = await host.send({ runId: id, text, images, mode });
+      // A rejected/unaccepted steer must leave the prior run intact. Supersede
+      // it only after the host took this prompt, and never for a queued turn.
+      if (mode === "auto" && data?.disposition !== "queued" && data?.disposition !== "handled") {
+        this.#settleSuperseded(session, priorRunIds);
+      }
       if (run.status === "starting") {
         this.#setStatus(run, data?.disposition === "queued" ? "starting" : "running");
       }
@@ -577,23 +635,24 @@ export class DelegationController {
       if (error?.name === "AbortError") {
         // A user Stop or a closed Chat before the prompt was sent: never a failure card.
         this.#setStatus(run, "stopped");
-        this.#reapSessionWithoutHost(session);
+        this.#reapSessionWithoutHost(session, { preserve: Boolean(callerRunId) });
         throw error;
       }
       if (run.stopRequested) {
         this.#setStatus(run, "stopped");
-        this.#reapSessionWithoutHost(session);
+        this.#reapSessionWithoutHost(session, { preserve: Boolean(callerRunId) });
         throw abortError("Delegation stopped while the host was starting");
       }
       this.#updateRun(run, { status: "failed", error });
-      this.#reapSessionWithoutHost(session);
+      this.#reapSessionWithoutHost(session, { preserve: Boolean(callerRunId) });
       throw error;
     }
   }
 
   // A brand-new Delegated Session that never got a warm host has nothing to
   // continue: retire it instead of leaving a ghost in `@` and openSessions().
-  #reapSessionWithoutHost(session) {
+  #reapSessionWithoutHost(session, { preserve = false } = {}) {
+    if (preserve) return;
     if (!session || session.host || session.status !== "open") return;
     // A session hibernating with its Chat or scope is open by definition: its
     // host stopping is not the person closing it.
@@ -623,8 +682,8 @@ export class DelegationController {
   // is superseded by the prompt just sent. Its partial streamed text and answer
   // are dropped so the stop reads like any other Stop, and `steered` tells the
   // timeline to label it instead of hinting at a reply that never came.
-  #settleSuperseded(session) {
-    for (const id of session.runIds) {
+  #settleSuperseded(session, runIds = session.runIds) {
+    for (const id of runIds) {
       const run = this.runById.get(id);
       if (!run || TERMINAL.has(run.status)) continue;
       // A turn waiting on the person is not superseded: its approval must stay
@@ -642,8 +701,9 @@ export class DelegationController {
   // same in memory, in the sidecar and after a restart.
   #markStopped(run) {
     run.status = "stopped";
+    if (run.steered) run.result = null;
+    else if (!String(run.result ?? "").trim() && typeof run.streamText === "string" && run.streamText.trim()) run.result = run.streamText;
     run.streamText = null;
-    run.result = null;
     this.#clearDialogs(run);
   }
 
@@ -735,6 +795,7 @@ export class DelegationController {
     }
     this.onChange(this.runs);
     this.#persist();
+    this.#notifyRecipientSettled(run, status);
   }
 
   // A run that reached a terminal state answers nothing any more: clearing its
@@ -828,6 +889,16 @@ export class DelegationController {
       changed = true;
       durable = true;
     }
+    if (Object.hasOwn(update, "noFinalReply")) {
+      run.noFinalReply = update.noFinalReply === true;
+      changed = true;
+      durable = true;
+    }
+    if (Object.hasOwn(update, "partial")) {
+      run.partial = typeof update.partial === "string" ? update.partial : null;
+      changed = true;
+      durable = true;
+    }
     // What a finished turn reports about itself: the model that answered and how
     // long its turn took. Both stay optional (older hosts never send them).
     if (Object.hasOwn(update, "model")) {
@@ -851,10 +922,15 @@ export class DelegationController {
       if (status === "stopped") this.#markStopped(run);
       else {
         run.status = status;
+        if (status === "failed") {
+          if (!String(run.result ?? "").trim() && typeof run.streamText === "string" && run.streamText.trim()) run.result = run.streamText;
+          run.streamText = null;
+        }
         if (TERMINAL.has(status)) this.#clearDialogs(run);
       }
       changed = true;
       durable = true;
+      this.#notifyRecipientSettled(run, status);
     }
     if (changed) this.onChange(this.runs);
     if (durable) this.#persist();
@@ -1166,9 +1242,11 @@ export class DelegationController {
         id, provider, ordinal, label, sessionFile: sessionFile ?? null, status, promoted: promoted === true,
         ...(autonomous === true ? { autonomous: true } : {}),
       })),
-      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs }) => ({
+      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs, noFinalReply, partial }) => ({
         id, sessionId, provider, label, ts, anchorItemId: anchorItemId ?? null, text,
         status, result: result ?? null, error: error ?? null, sessionClosed: sessionClosed === true,
+        ...(noFinalReply === true ? { noFinalReply: true } : {}),
+        ...(typeof partial === "string" ? { partial } : {}),
         // Optional additive fields: written only when they carry something, so a
         // manifest of plain completed turns keeps the shape it always had.
         ...(steered === true ? { steered: true } : {}),

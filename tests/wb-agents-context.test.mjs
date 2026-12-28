@@ -88,7 +88,7 @@ test("a ContextPublisher skips empty stats and avoids repeated reads and writes 
   assert.equal(calls.write, 1);
   assert.deepEqual(shared, {
     "term-unrelated": { pct: 10, used: 10_000, window: 100_000, updatedAt: 1 },
-    "chat:publisher-dedup": { pct: 40, used: 80_000, window: 200_000, updatedAt: 100 },
+    "chat:publisher-dedup": { pct: 40, used: 80_000, window: 200_000, updatedAt: 100, contextSource: "Provider Runtime usage" },
   });
   publisher.close();
 });
@@ -152,7 +152,7 @@ test("an idle publisher heartbeat preserves newer stats from another view of the
   idle.publish({ usage: idleUsage, terminalAddress });
   now = 60_000;
   active.publish({ usage: latestUsage, terminalAddress });
-  const latestTerminal = { pct: 35, used: 70_000, window: 200_000, updatedAt: 60_000 };
+  const latestTerminal = { pct: 35, used: 70_000, window: 200_000, updatedAt: 60_000, contextSource: "Provider Runtime usage" };
   const latestChat = { ...latestTerminal };
   assert.deepEqual(shared[terminalAddress], latestTerminal);
   assert.deepEqual(shared["chat:publisher-heartbeat-newer-view"], latestChat);
@@ -528,7 +528,8 @@ test("real Claude, Codex, and Antigravity transcript rows produce current contex
       usage: { input_tokens: 120_000, cache_read_input_tokens: 35_000, cache_creation_input_tokens: 5_000, output_tokens: 2_000 },
     },
   };
-  assert.deepEqual(summary(parseTuiTranscriptLine("claude", JSON.stringify(claude))), {
+  const claudeReading = parseTuiTranscriptLine("claude", JSON.stringify(claude));
+  assert.deepEqual(summary(claudeReading), {
     tokens: 160_000,
     model: "claude-opus-4-7[1m]",
     contextWindow: 1_000_000,
@@ -553,6 +554,36 @@ test("real Claude, Codex, and Antigravity transcript rows produce current contex
     contextWindow: 272_000,
   });
   assert.equal(codexReading.contextWindowExplicit, true);
+  assert.deepEqual({
+    cacheUsageStatus: claudeReading.cacheUsageStatus,
+    inputTokens: claudeReading.inputTokens,
+    cacheReadTokens: claudeReading.cacheReadTokens,
+    cacheWriteTokens: claudeReading.cacheWriteTokens,
+    effectiveInputTokens: claudeReading.effectiveInputTokens,
+    cacheHitPct: claudeReading.cacheHitPct,
+    cacheScope: claudeReading.cacheScope,
+  }, {
+    cacheUsageStatus: "available",
+    inputTokens: 120_000,
+    cacheReadTokens: 35_000,
+    cacheWriteTokens: 5_000,
+    effectiveInputTokens: 160_000,
+    cacheHitPct: 21.875,
+    cacheScope: "most recent request",
+  });
+  assert.deepEqual({
+    inputTokens: codexReading.inputTokens,
+    cacheReadTokens: codexReading.cacheReadTokens,
+    cacheWriteTokens: codexReading.cacheWriteTokens,
+    effectiveInputTokens: codexReading.effectiveInputTokens,
+    cacheHitPct: codexReading.cacheHitPct,
+  }, {
+    inputTokens: 8_000,
+    cacheReadTokens: 30_000,
+    cacheWriteTokens: null,
+    effectiveInputTokens: 38_000,
+    cacheHitPct: 78.94736842105263,
+  }, "Codex input tokens already include cached input and must not add it twice");
   const codexTurn = parseTuiTranscriptLine("codex", JSON.stringify({
     type: "turn_context",
     payload: { model: "gpt-5.4-codex", model_context_window: 272_000 },
@@ -581,6 +612,20 @@ test("real Claude, Codex, and Antigravity transcript rows produce current contex
     model: "gemini-2.5-pro",
     contextWindow: 1_000_000,
   });
+  const antigravityReading = parseTuiTranscriptLine("antigravity", JSON.stringify(antigravity));
+  assert.deepEqual({
+    inputTokens: antigravityReading.inputTokens,
+    cacheReadTokens: antigravityReading.cacheReadTokens,
+    effectiveInputTokens: antigravityReading.effectiveInputTokens,
+    cacheHitPct: antigravityReading.cacheHitPct,
+    cacheScope: antigravityReading.cacheScope,
+  }, {
+    inputTokens: 160_000,
+    cacheReadTokens: 40_000,
+    effectiveInputTokens: 200_000,
+    cacheHitPct: 20,
+    cacheScope: "most recent request",
+  });
   assert.deepEqual(summary(parseTuiTranscriptLine("antigravity", JSON.stringify({
     type: "PLANNER_RESPONSE",
     input_tokens: 160_000,
@@ -591,6 +636,24 @@ test("real Claude, Codex, and Antigravity transcript rows produce current contex
     model: "gemini-2.5-pro",
     contextWindow: 2_000_000,
   });
+});
+
+test("cache presentation keeps reported percent separate from counters and scope", () => {
+  const presentation = contextPresentation({
+    cacheUsageStatus: "available",
+    cacheHitPct: 0,
+    cacheReadTokens: 0,
+    inputTokens: 100,
+    cacheWriteTokens: 0,
+    effectiveInputTokens: 100,
+    cacheScope: "this execution",
+  });
+  assert.match(presentation.tooltip, /Cache 0%/);
+  assert.match(presentation.tooltip, /this execution/i);
+  assert.match(presentation.tooltip, /0 \/ 100/);
+  const unknown = contextPresentation({ cacheUsageStatus: "not_provided" });
+  assert.match(unknown.tooltip, /Cache rate unknown/);
+  assert.doesNotMatch(contextPresentation({}).tooltip, /Cache 0%/);
 });
 
 test("Antigravity usage above 200k uses the one-million fallback while exactly 200k keeps the default", () => {

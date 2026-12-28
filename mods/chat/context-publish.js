@@ -8,16 +8,25 @@ const isObject = (value) => value && typeof value === "object" && !Array.isArray
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const asNumber = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
 const sameRecord = (a, b) => sameContextStats(a, b) && a.updatedAt === b.updatedAt;
-const TELEMETRY_NUMBERS = ["rate", "ttftMs", "cacheHitPct", "outputTokens"];
+const TELEMETRY_NUMBERS = [
+  "rate", "ttftMs", "cacheHitPct", "outputTokens", "inputTokens",
+  "cacheReadTokens", "cacheWriteTokens", "effectiveInputTokens",
+];
 const TELEMETRY_FLAGS = ["rateEstimated", "streaming"];
+const TELEMETRY_STRINGS = ["cacheUsageStatus", "cacheScope", "cacheSource"];
 const owners = new Map(); // key → { views: Set<ContextPublisher>, record: last record written here }
 
 export function contextRecord(usage, model, updatedAt = Date.now(), telemetry = null) {
+  const contextSource = asNumber(usage?.percent) !== null || asNumber(usage?.contextTokens) !== null
+    ? "Provider Runtime usage"
+    : asNumber(usage?.contextWindow) !== null ? "Provider Runtime context limit"
+      : asNumber(model?.contextWindow) !== null ? "Model metadata" : null;
   const record = {
     pct: asNumber(usage?.percent),
     used: asNumber(usage?.contextTokens),
     window: asNumber(usage?.contextWindow ?? model?.contextWindow),
     updatedAt,
+    ...(contextSource ? { contextSource } : {}),
   };
   if (isObject(telemetry)) {
     for (const key of TELEMETRY_NUMBERS) {
@@ -26,6 +35,9 @@ export function contextRecord(usage, model, updatedAt = Date.now(), telemetry = 
     }
     for (const key of TELEMETRY_FLAGS) {
       if (typeof telemetry[key] === "boolean") record[key] = telemetry[key];
+    }
+    for (const key of TELEMETRY_STRINGS) {
+      if (typeof telemetry[key] === "string") record[key] = telemetry[key];
     }
   }
   return record;
@@ -41,7 +53,8 @@ export function contextKeys(chatId, terminalAddress) {
 export function sameContextStats(a, b) {
   return Boolean(isObject(a) && isObject(b)
     && a.pct === b.pct && a.used === b.used && a.window === b.window
-    && [...TELEMETRY_NUMBERS, ...TELEMETRY_FLAGS].every((key) => a[key] === b[key]));
+    && a.contextSource === b.contextSource
+    && [...TELEMETRY_NUMBERS, ...TELEMETRY_FLAGS, ...TELEMETRY_STRINGS].every((key) => a[key] === b[key]));
 }
 
 function merge(current, keys, record, onWrite, forceRefresh = false) {
@@ -115,7 +128,7 @@ export class ContextPublisher {
     if (this.closed || (!isObject(usage) && !isObject(telemetry))) return false;
     const record = contextRecord(usage, model, this.now(), telemetry);
     const hasContext = record.pct !== null || record.used !== null || record.window !== null;
-    const hasTelemetry = [...TELEMETRY_NUMBERS, ...TELEMETRY_FLAGS].some((key) => record[key] != null);
+    const hasTelemetry = [...TELEMETRY_NUMBERS, ...TELEMETRY_FLAGS, ...TELEMETRY_STRINGS].some((key) => record[key] != null);
     if (!hasContext && !hasTelemetry) return false;
     const keys = contextKeys(this.chatId, terminalAddress);
     const nextKeys = new Set(keys);

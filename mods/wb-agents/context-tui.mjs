@@ -628,6 +628,29 @@ function usageTokens(usage, provider) {
   return (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
 }
 
+function usageCache(usage, provider) {
+  if (!isObject(usage)) return null;
+  const pi = provider === "pi";
+  const inputTokens = firstNonnegative(pi ? usage.input : usage.input_tokens, pi ? usage.input_tokens : null);
+  const cacheReadTokens = firstNonnegative(pi ? usage.cacheRead : usage.cache_read_input_tokens, pi ? usage.cache_read_input_tokens : null);
+  const cacheWriteTokens = firstNonnegative(pi ? usage.cacheWrite : usage.cache_creation_input_tokens, pi ? usage.cache_creation_input_tokens : null);
+  const reported = cacheReadTokens != null || cacheWriteTokens != null;
+  const complete = inputTokens != null && cacheReadTokens != null && cacheWriteTokens != null;
+  const effectiveInputTokens = complete ? inputTokens + cacheReadTokens + cacheWriteTokens : null;
+  const cacheUsageStatus = !reported ? "not_provided"
+    : !complete ? "unknown"
+      : effectiveInputTokens === 0 ? "no_input" : "available";
+  return {
+    cacheUsageStatus,
+    cacheScope: "most recent request",
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    effectiveInputTokens,
+    cacheHitPct: cacheUsageStatus === "available" ? cacheReadTokens * 100 / effectiveInputTokens : null,
+  };
+}
+
 function explicitWindow(entry, metadata, usage) {
   return firstNonnegative(
     entry?.window, entry?.contextWindow, entry?.context_window, entry?.model_context_window,
@@ -658,31 +681,33 @@ function parseAdditionalTranscriptLine(provider, line, options) {
     const usage = isObject(message?.usage) ? message.usage : entry.usage;
     const model = modelId(message?.model ?? entry.model);
     const tokens = usageTokens(usage, "pi");
+    const cache = usageCache(usage, "pi");
     const window = explicitWindow(entry, metadata, usage);
     if (tokens == null && window == null && !model) return null;
     if (tokens == null && window == null) return null;
-    return providerReading("pi", tokens, model, window, options);
+    return { ...providerReading("pi", tokens, model, window, options), ...cache };
   }
 
   if (provider !== "myflicker") return null;
   const normalizedType = String(entry.type ?? "").toLowerCase();
   const model = modelId(entry.model ?? entry.modelId ?? metadata?.model ?? metadata?.modelId);
   const usage = isObject(entry.usage) ? entry.usage : isObject(metadata?.usage) ? metadata.usage : null;
+  const cache = usageCache(usage, "myflicker");
   const window = explicitWindow(entry, metadata, usage);
   if (normalizedType === "message") {
     if (String(entry.role ?? "").toLowerCase() !== "assistant") return null;
     const tokens = usageTokens(usage, "myflicker");
     const hasCache = firstNonnegative(usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens) > 0;
     if (tokens === 0 && window == null && !hasCache) {
-      return model ? providerReading("myflicker", null, model, window, options) : null;
+      return model ? { ...providerReading("myflicker", null, model, window, options), ...cache } : null;
     }
     if (tokens == null && window == null) return null;
-    return providerReading("myflicker", tokens, model, window, options);
+    return { ...providerReading("myflicker", tokens, model, window, options), ...cache };
   }
   if (normalizedType !== "turn-metadata" && normalizedType !== "turn_metadata") return null;
   const tokens = usageTokens(usage, "myflicker");
   if (tokens == null && window == null) return null;
-  return providerReading("myflicker", tokens, model, window, options);
+  return { ...providerReading("myflicker", tokens, model, window, options), ...cache };
 }
 
 function parseContextTranscriptLine(provider, line, options) {

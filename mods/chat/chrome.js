@@ -35,6 +35,210 @@ function surface(t) {
   return v_flex().p(4).gap(1).rounded(10).border_1().border_color(t.border).bg(t.popover).shadow_md();
 }
 
+function formatCount(value) {
+  const text = String(Math.round(value));
+  return text.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function metricRow(label, value, t, id = null) {
+  let row = h_flex().gap(12).items_center().justify_between().text_size(11.5)
+    .child(div().text_color(t.dim).child(label))
+    .child(div().text_color(t.foreground).child(value));
+  return id ? row.id(id) : row;
+}
+
+function contextSources(v, sent = v.contextSourceSnapshot?.()) {
+  if (!sent || sent.status === "queued") return sent?.status === "queued" ? [{
+    key: "context-source-queued",
+    label: "Current request",
+    detail: "Queued · not started",
+    source: null,
+    expandable: false,
+  }] : [];
+  const sources = [{
+    key: "context-source-prompt",
+    label: "User input",
+    detail: "Sent in this execution",
+    text: String(sent.text ?? ""),
+    source: sent.itemId ? { kind: "row", rowId: sent.itemId } : null,
+    expandable: true,
+  }];
+  const quoteRowId = (quote) => {
+    const id = String(quote?.id ?? "");
+    return id.startsWith("reply:") ? id.slice("reply:".length)
+      : id.startsWith("run:") ? `reply-${id.slice("run:".length)}` : null;
+  };
+  const quotes = sent.quotes ?? [];
+  if (quotes.length === 1) {
+    const quote = quotes[0];
+    const rowId = quoteRowId(quote);
+    sources.push({
+      key: "context-source-quotes",
+      label: "Quote Chips",
+      detail: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}`,
+      text: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}\n${quote?.text ?? ""}`,
+      source: rowId ? { kind: "row", rowId } : null,
+      expandable: true,
+    });
+  } else {
+    quotes.forEach((quote, index) => {
+      const rowId = quoteRowId(quote);
+      sources.push({
+        key: `context-source-quote-${index + 1}`,
+        label: `Quote Chip ${index + 1}`,
+        detail: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}`,
+        text: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}\n${quote?.text ?? ""}`,
+        source: rowId ? { kind: "row", rowId } : null,
+        expandable: true,
+      });
+    });
+  }
+  const imagePaths = (sent.images ?? []).map((image) => typeof image === "string" ? image : image?.path)
+    .filter((path) => typeof path === "string" && path)
+    .map((path) => ({ path, file: path.split(/[\\/]/).at(-1) || path }));
+  if (imagePaths.length === 1) {
+    const image = imagePaths[0];
+    sources.push({
+      key: "context-source-files",
+      label: "Explicit attachment",
+      detail: image.file,
+      text: image.path,
+      source: { kind: "file", path: image.path },
+      expandable: false,
+    });
+  } else {
+    imagePaths.forEach((image, index) => sources.push({
+      key: `context-source-file-${index + 1}`,
+      label: `Attachment ${index + 1}`,
+      detail: image.file,
+      text: image.path,
+      source: { kind: "file", path: image.path },
+      expandable: false,
+    }));
+  }
+  const tools = sent.tools ?? [];
+  const toolRowId = (tool) => v.groupMode
+    ? (sent.itemId ? `reply-${sent.itemId}` : null)
+    : (typeof tool?.id === "string" ? tool.id : null);
+  const toolName = (tool) => tool?.title ?? tool?.name ?? tool?.tool?.name ?? tool?.tool ?? "Tool";
+  if (tools.length === 1) {
+    const tool = tools[0];
+    const rowId = toolRowId(tool);
+    sources.push({
+      key: "context-source-tools",
+      label: "Tool result",
+      detail: `1 completed · ${toolName(tool)}`,
+      source: rowId ? { kind: "row", rowId } : null,
+      expandable: false,
+    });
+  } else {
+    tools.forEach((tool, index) => {
+      const rowId = toolRowId(tool);
+      sources.push({
+        key: `context-source-tool-${index + 1}`,
+        label: "Tool result",
+        detail: toolName(tool),
+        source: rowId ? { kind: "row", rowId } : null,
+        expandable: false,
+      });
+    });
+  }
+  if (sent.pendingToolCount > 0) sources.push({
+    key: "context-source-pending-tools",
+    label: "Tool activity",
+    detail: `${sent.pendingToolCount} running · results not available yet`,
+    source: null,
+    expandable: false,
+  });
+  else if (!tools.length) sources.push({
+    key: "context-source-tools-empty",
+    label: "Tool results",
+    detail: "No completed tool results recorded",
+    source: null,
+    expandable: false,
+  });
+  return sources;
+}
+
+function contextSourceRow(v, t, source) {
+  const expanded = source.expandable && v.contextSourceExpanded?.(source.key);
+  const act = (_event, cx) => {
+    if (source.source) v.openContextSource?.(source.source, cx);
+    else if (source.expandable) v.toggleContextSource?.(source.key, cx);
+  };
+  const clickable = Boolean(source.source || source.expandable);
+  let row = h_flex().id(source.key).gap(12).px(6).py(4).rounded(5).items_center().justify_between()
+    .text_size(11.5).text_color(t.foreground)
+    .child(div().child(source.label))
+    .child(div().max_w(190).truncate().text_color(t.dim).child(source.detail));
+  if (clickable) row = row.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act);
+  return v_flex().gap(2).child(row)
+    .when(Boolean(expanded), (element) => element.child(div().id(`${source.key}-preview`).px(6).text_size(11).text_color(t.dim)
+      .child(String(source.text ?? "").length > 400 ? `${String(source.text).slice(0, 400)}…` : String(source.text ?? ""))));
+}
+
+function contextDetails(v, t, { member = null, sourceSnapshot } = {}) {
+  const state = member ? { model: member.modelInfo ?? (typeof member.model === "object" ? member.model : { name: member.model }), usage: member.usage, telemetry: member.telemetry }
+    : v.groupMode ? {} : v.store.state;
+  const usage = state.usage ?? {};
+  const telemetry = state.telemetry ?? {};
+  const contextCap = state.capabilities?.contextWindow ?? null;
+  const candidates = [usage.contextWindow, state.model?.contextWindow, contextCap?.current];
+  const window = candidates.find((value) => typeof value === "number" && Number.isFinite(value)) ?? null;
+  const used = typeof usage.contextTokens === "number" && Number.isFinite(usage.contextTokens) ? usage.contextTokens : null;
+  const percent = typeof usage.percent === "number" && Number.isFinite(usage.percent)
+    ? Math.max(0, Math.min(100, usage.percent))
+    : used != null && window > 0 ? Math.max(0, Math.min(100, used / window * 100)) : null;
+  const remaining = used != null && window != null ? Math.max(0, window - used) : null;
+  const contextSource = typeof usage.contextTokens === "number" || typeof usage.percent === "number"
+    ? "Provider Runtime usage"
+    : typeof usage.contextWindow === "number" ? "Provider Runtime context limit"
+      : typeof state.model?.contextWindow === "number" ? "Model metadata"
+        : window != null ? "Provider Runtime option" : "Not reported";
+  const rate = typeof telemetry.rate === "number" && Number.isFinite(telemetry.rate) ? telemetry.rate : null;
+  const cachePct = typeof telemetry.cacheHitPct === "number" && Number.isFinite(telemetry.cacheHitPct)
+    ? telemetry.cacheHitPct : null;
+  const cacheStatus = telemetry.cacheUsageStatus
+    ?? (cachePct != null ? "available" : "unknown");
+  const cacheLabel = cachePct != null ? `${Math.round(cachePct)}%`
+    : cacheStatus === "no_input" ? "Unavailable · no input" : "Unknown";
+  const row = (label, value, id) => metricRow(label, value, t, id);
+  const sent = sourceSnapshot === undefined ? v.contextSourceSnapshot?.(member?.id) : sourceSnapshot;
+  const sources = contextSources(v, sent);
+  const usageLabel = `${used == null ? "Not reported" : `${formatCount(used)} tokens`}${window == null ? "" : ` / ${formatCount(window)} tokens`}${percent == null ? "" : ` · ${Math.floor(percent)}% used`}`;
+  const cacheInputs = `${typeof telemetry.cacheReadTokens === "number" ? formatCount(telemetry.cacheReadTokens) : "Not reported"} / ${typeof telemetry.effectiveInputTokens === "number" ? formatCount(telemetry.effectiveInputTokens) : "Not reported"} tokens`;
+  let panel = surface(t).id("context-details").p(10).gap(7).max_w(340).max_h(380).overflow_y_scroll()
+    .child(h_flex().items_center().justify_between().child(div().text_size(13).font_medium().text_color(t.foreground)
+      .child(member ? `${member.label} · context details` : "Context details")))
+    .child(row("Model", state.model?.name ?? state.model?.id ?? "Not reported"))
+    .child(row("Context used", usageLabel))
+    .child(row("Remaining", remaining == null ? "Not reported" : `${formatCount(remaining)} tokens`))
+    .child(row("Context scope", member ? `${member.label} · Provider Runtime session` : "Current Provider Runtime session"))
+    .child(row("Context usage source", contextSource))
+    .child(row("Output speed", rate == null ? "Not reported" : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`))
+    .child(div().h(1).my(2).bg(t.border))
+    .child(div().text_size(12).font_medium().text_color(t.foreground).child("Cache hit rate"))
+    .child(row("Rate", cacheLabel))
+    .child(row("Cache read / effective input", cacheInputs))
+    .child(row("Cache write", typeof telemetry.cacheWriteTokens === "number" ? `${formatCount(telemetry.cacheWriteTokens)} tokens` : "Not reported"))
+    .child(row("Range / source", `${telemetry.cacheScope ?? (cachePct != null ? "This execution" : "Not reported")} · ${telemetry.cacheSource ?? "Provider Runtime telemetry"}`))
+    .child(div().h(1).my(2).bg(t.border))
+    .child(div().text_size(12).font_medium().text_color(t.foreground).child("Sources in this execution"));
+  if (sources.length) {
+    for (const source of sources) panel = panel.child(contextSourceRow(v, t, source));
+  } else {
+    panel = panel.child(div().text_size(11.5).text_color(t.dim).child("Confirmed input sources are not available for this execution."));
+  }
+  if ((contextCap?.options?.length ?? 0) > 1) {
+    panel = panel.child(div().id("context-detail-switch").cursor_pointer().px(6).py(4).rounded(5).text_size(11.5)
+      .text_color(t.accent ?? t.foreground).hover((s) => s.bg(t.hover))
+      .on_click((_event, cx) => v.control("chip:context", cx)).child("Change context window ›"));
+  }
+  panel = panel.child(div().text_size(10.5).text_color(t.dim)
+    .child("Source records do not describe what the model still retains."));
+  return panel;
+}
+
 // The composer footer's controls, left to right. `v` is the view (main.js).
 // `width`: the room left of the send button. Narrow columns get narrower
 // chips, never an overlap with the button (the row also clips):
@@ -163,45 +367,57 @@ export function footerControls(v, t, { width }) {
   const contextPct = rawPercent == null ? null : Math.max(0, Math.min(100, rawPercent));
   const telemetry = s.telemetry ?? null;
   const rate = typeof telemetry?.rate === "number" && Number.isFinite(telemetry.rate) ? telemetry.rate : null;
-  const rateLabel = rate == null ? null : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
-  const hasContext = contextPct != null || cost != null;
+  const rateLabel = rate == null ? "Not reported" : `${telemetry.rateEstimated === true ? "~" : ""}${Math.round(rate)} tok/s`;
+  const cachePct = typeof telemetry?.cacheHitPct === "number" && Number.isFinite(telemetry.cacheHitPct) ? telemetry.cacheHitPct : null;
+  const cacheStatus = telemetry?.cacheUsageStatus ?? (cachePct == null ? "unknown" : "available");
+  const cacheLabel = cachePct != null ? `Cache ${Math.round(cachePct)}%`
+    : cacheStatus === "no_input" ? "Cache —" : "Cache unknown";
+  const compactCacheLabel = cachePct != null ? `C${Math.round(cachePct)}%`
+    : cacheStatus === "no_input" ? "C—" : "C?";
   const summaryW = summary.reduce((sum, seg) => sum + 15 + Math.min(seg.text.length * 6.5, seg.maxW ?? 200), 0);
   const modelPillW = tiny ? 30 : 16 + 14 + 5 + Math.min(modelLabel.length * 6.8, modelMaxW) + summaryW + (small ? 0 : 16);
   const permW = modes.length ? (small ? 30 : tier === "md" ? 80 : 100) : 0;
   const autoW = auto ? (tiny ? 30 : 84) : 0;
-  const contextW = hasContext ? (contextPct != null ? (small ? 26 : 50) : 0) + (cost != null ? 40 : 0) : 0;
+  const contextText = contextPct == null ? "—" : `${Math.floor(contextPct)}%`;
+  const contextLabel = `${contextText} ${small ? rate == null ? "—/s" : `${Math.round(rate)}${telemetry?.rateEstimated === true ? "~" : ""}/s` : rateLabel} ${small ? compactCacheLabel : cacheLabel}`;
+  const contextW = 20 + contextLabel.length * (small ? 4.8 : 5.8) + (cost != null ? 40 : 0);
   const baseLeftW = modelPillW + permW + autoW + contextW + (left.length * 6);
-  const rateSpace = rateLabel ? rateLabel.length * 6.3 + (hasContext ? 6 : 18) : 0;
-  const showRate = Boolean(rateLabel) && !small && width >= baseLeftW + rateSpace + 40;
-  if (hasContext || showRate) {
-    const tip = [
-      contextPct != null ? `${Math.round(contextPct)}% of the context window` : null,
-      used != null ? `${count(used)}${win ? ` / ${count(win)}` : ""} tokens` : win != null ? `${count(win)} token window` : null,
-      windowSelectable ? "/context-window: choose another window" : null,
-      rateLabel,
-      telemetry?.streaming === true ? "Streaming" : null,
-      typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? `TTFT ${Math.round(telemetry.ttftMs)} ms` : null,
-      typeof telemetry?.cacheHitPct === "number" && Number.isFinite(telemetry.cacheHitPct) ? `Cache ${Math.round(telemetry.cacheHitPct)}%` : null,
-      typeof telemetry?.outputTokens === "number" && Number.isFinite(telemetry.outputTokens) ? `Output ${count(telemetry.outputTokens)} tokens` : null,
-      contextPct >= 85 ? "High context (85%+): use /compact to free space" : null,
-      (caps?.cost === false ? null : u?.cost ?? null) != null ? `${money(u.cost)} this session` : null,
-    ].filter(Boolean).join(" · ");
-    let chip = chipEl("chip-context", t, {
-      tip,
-      onClick: windowSelectable ? (_e, cx) => v.control("chip:context", cx) : undefined,
-      active: v.switchingControl?.kind === "contextWindow",
-    }).when(tiny, (e) => e.px(6));
-    chip = chip.when(contextPct != null, (e) => e.child(ring(contextPct, t))
-      .when(!small, (x) => x.child(div().text_size(11.5).text_color(contextPct >= 85 ? t.ansi1 : t.muted).child(`${Math.round(contextPct)}%`))))
-      .when(showRate, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(rateLabel)))
-      .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost))));
-    left.push(chip);
-    drawn.push("context", ...(cost != null ? ["cost"] : []));
-  }
+  const tip = [
+    contextPct != null ? `${Math.floor(contextPct)}% of the context window` : "Context usage not reported",
+    used != null ? `${count(used)}${win ? ` / ${count(win)}` : ""} tokens` : win != null ? `${count(win)} token window` : null,
+    windowSelectable ? "/context-window: choose another window" : null,
+    `Output speed ${rateLabel}`,
+    telemetry?.streaming === true ? "Streaming" : null,
+    typeof telemetry?.ttftMs === "number" && Number.isFinite(telemetry.ttftMs) ? `TTFT ${Math.round(telemetry.ttftMs)} ms` : null,
+    cachePct != null ? `Cache hit rate ${Math.round(cachePct)}%` : cacheStatus === "no_input" ? "Cache rate unavailable (no input)" : "Cache rate unknown",
+    typeof telemetry?.outputTokens === "number" && Number.isFinite(telemetry.outputTokens) ? `Output ${count(telemetry.outputTokens)} tokens` : null,
+    contextPct != null && contextPct >= 85 ? "High context (85%+): use /compact to free space" : null,
+    cost != null ? `${money(cost)} this session` : null,
+  ].filter(Boolean).join(" · ");
+  const contextChip = chipEl("chip-context", t, { tip, active: Boolean(v.contextDetailsOpen) })
+    .when(tiny, (e) => e.px(5))
+    .when(contextPct != null, (e) => e.child(ring(contextPct, t)))
+    .child(div().text_size(11.5).text_color(contextPct != null && contextPct >= 85 ? t.ansi1 : t.muted).child(contextText));
+  const speedChip = chipEl("chip-speed", t, { tip: `Output speed ${rateLabel}` })
+    .when(tiny, (e) => e.px(5))
+    .child(div().text_size(10.5).text_color(t.dim).child(small
+      ? (rate == null ? "—/s" : `${telemetry?.rateEstimated === true ? "~" : ""}${Math.round(rate)}/s`)
+      : rateLabel));
+  const cacheChip = chipEl("chip-cache", t, { tip: tip })
+    .when(tiny, (e) => e.px(5))
+    .child(div().text_size(10.5).text_color(t.dim).child(small ? compactCacheLabel : cacheLabel));
+  const usageTrigger = h_flex().id("usage-summary").gap(2).items_center().cursor_pointer()
+    .hover((element) => element.bg(t.hover)).children([contextChip, speedChip, cacheChip])
+    .when(cost != null, (element) => element.child(chipEl("chip-cost", t, { tip: `${money(cost)} this session` })
+      .child(div().text_size(11).text_color(t.dim).child(money(cost)))));
+  left.push(Popover.new("usage-details").anchor("bottom_left").open(Boolean(v.contextDetailsOpen))
+    .on_open_change((open, cx) => v.setContextDetailsOpen(open, cx))
+    .trigger(usageTrigger)
+    .content(v.contextDetailsOpen ? contextDetails(v, t) : div()));
+  drawn.push("context", "speed", "cache", ...(cost != null ? ["cost"] : []));
   v.footerChips = drawn;
   // Statuses: as many chips as fit, then "+N".
-  const rateW = showRate ? rateLabel.length * 6.3 + 4 : 0;
-  const leftW = baseLeftW + rateW;
+  const leftW = baseLeftW;
   let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40);
   const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
   const shown = [];
@@ -374,6 +590,64 @@ export function queueLabels(s) {
 // opens for editing on a click, and has ⇄ (to the other lane) and ×.
 // A report's row says who sent it.
 export function queueChips(v, s, t) {
+  const pending = v.pendingQueueRows?.() ?? [];
+  const groups = [];
+  for (const row of pending) {
+    let group = groups.find((entry) => entry.recipientId === row.recipientId);
+    if (!group) {
+      group = { recipientId: row.recipientId, label: row.label ?? "Recipient", paused: row.paused, waiting: false, rows: [] };
+      groups.push(group);
+    }
+    group.rows.push(row);
+    group.paused ??= row.paused;
+    group.waiting ||= row.waiting === true;
+  }
+  const queueRows = groups.map((group) => {
+    const paused = group.paused;
+    const canContinue = Boolean(paused && paused.status !== "uncertain" && !group.waiting);
+    const statuses = [paused ? `Paused · ${paused.status ?? "Stopped"}` : null, group.waiting ? "Waiting for confirmation" : null].filter(Boolean);
+    const firstId = group.rows.find((row) => !row.locked)?.item?.id ?? group.rows[0]?.item?.id;
+    const header = h_flex().id(`pending-queue-header-${group.recipientId}`).min_h(28).px(10).py(5).gap(7).items_center().flex_wrap().text_size(11.5)
+      .child(icon(paused ? "clock" : "list-checks", 12).text_color(paused ? t.blocked : t.accent))
+      .child(div().flex_none().font_medium().text_color(t.foreground).child(group.label))
+      .child(div().flex_none().text_color(group.waiting || paused ? t.blocked : t.dim).child(statuses.join(" · ") || "Pending"))
+      .child(div().flex_none().text_color(t.dim).child(`${group.rows.length} ${group.rows.length === 1 ? "message" : "messages"}`));
+    if (canContinue && firstId) header.child(div().id(`pending-continue-${firstId}`).flex_none().cursor_pointer().rounded(5).px(6).py(3).text_color(t.accent)
+      .hover((st) => st.bg(t.hover)).tooltip("Continue this recipient’s queue")
+      .on_click((_e, cx) => { cx.stop_propagation(); v.control(`pending:continue:${firstId}`, cx); })
+      .child("Continue queue"));
+    const rows = group.rows.map(({ item, locked, active, waiting, canSteer }, index) => {
+      const attachments = (item.images ?? []).map((image) => typeof image === "string" ? image : image?.path).filter(Boolean);
+      const quotes = item.quotes ?? [];
+      const sendState = locked ? (active?.phase === "uncertain" ? "Delivery unconfirmed" : active?.phase === "waiting" || waiting ? "Waiting" : "Sending") : null;
+      const body = String(item.rawText ?? item.text ?? "");
+      const canSendNow = canSteer && !waiting && !paused;
+      const action = (name, label, tip) => h_flex().id(`pending-${name}-${item.id}`).flex_none().px(6).py(4).rounded(5).cursor_pointer().text_size(11)
+        .text_color(name === "remove" ? t.dim : t.accent).hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+        .on_click((_e, cx) => { cx.stop_propagation(); v.control(`pending:${name}:${item.id}`, cx); })
+        .child(label);
+      const meta = [];
+      if (attachments.length) meta.push(`${attachments.length} ${attachments.length === 1 ? "attachment" : "attachments"}`);
+      if (quotes.length) meta.push(`${quotes.length} ${quotes.length === 1 ? "reference" : "references"}`);
+      return v_flex().id(`pending-queue-item-${item.id}`).w_full().min_w(0).px(10).py(7).gap(4)
+        .when(locked, (e) => e.bg(alpha(t.accent, 0.08)))
+        .when(index > 0, (e) => e.border_t_1().border_color(alpha(t.border, 0.5)))
+        .child(h_flex().w_full().min_w(0).gap(7).items_start().flex_wrap()
+          .child(div().flex_none().min_w(28).text_size(11).text_color(t.dim).child(`#${index + 1}`))
+          .child(div().flex_1().min_w(100).truncate().text_size(12).line_height("17px").text_color(t.foreground).tooltip(body).child(body))
+          .when(Boolean(sendState), (e) => e.child(div().flex_none().rounded(4).px(5).py(2).text_size(10.5).text_color(t.blocked).child(sendState)))
+          .when(!locked, (e) => e.child(h_flex().flex_none().gap(3).items_center().children([
+            action("edit", "Edit", "Edit this pending message"),
+            action(canSendNow ? "now" : "front", canSendNow ? "Send now" : "Move to front", canSendNow ? "Attempt to send this message during the current turn" : "Move this message to the front of this recipient’s queue"),
+            action("remove", "Remove", "Remove this pending message"),
+          ]))))
+        .when(meta.length > 0, (e) => e.child(div().pl(35).text_size(10.5).text_color(t.dim).child(meta.join(" · "))))
+        .when(attachments.length > 0, (e) => e.child(h_flex().pl(35).gap(4).flex_wrap().children(attachments.map((path, i) => div().id(`pending-image-${item.id}-${i}`).flex_none().max_w(180).truncate().rounded(4).px(5).py(2).bg(t.raised).text_size(10.5).text_color(t.muted).child(path.split(/[\\/]/).pop())))))
+        .when(quotes.length > 0, (e) => e.child(h_flex().pl(35).gap(4).flex_wrap().children(quotes.map((quote, i) => div().id(`pending-quote-${item.id}-${i}`).flex_none().max_w(220).truncate().rounded(4).px(5).py(2).bg(alpha(t.accent, 0.1)).text_size(10.5).text_color(t.accent).child(quote.label ?? quote.source ?? "Quote")))));
+    });
+    return v_flex().id(`pending-queue-${group.recipientId}`).w_full().rounded(10).border_1().border_color(alpha(paused ? t.blocked : t.accent, 0.3)).bg(alpha(paused ? t.blocked : t.accent, 0.045)).overflow_hidden()
+      .child(header).children(rows);
+  });
   const q = s.queue ?? {};
   const lane = (kind, texts, ids, removable, from, color, iconName, title) => {
     if (!texts?.length) return null;
@@ -406,8 +680,10 @@ export function queueChips(v, s, t) {
   };
   const steer = lane("steer", q.steering, q.steeringIds, q.steeringRemovable, q.steeringFrom, t.ansi4, "corner-up-right", "Steer: next turn");
   const follow = lane("followUp", q.followUp, q.followUpIds, q.followUpRemovable, q.followUpFrom, t.ansi3, "clock", "Follow-up: after this run");
-  if (!steer && !follow) return null;
-  return v_flex().w_full().gap(6).children([steer, follow].filter(Boolean));
+  const host = steer || follow ? v_flex().w_full().gap(6).children([steer, follow].filter(Boolean)) : null;
+  if (!queueRows.length && !host) return null;
+  const pendingList = queueRows.length ? div().id("pending-queue-list").w_full().max_h(220).overflow_y_scroll().flex_none().children(queueRows) : null;
+  return v_flex().w_full().gap(6).children([pendingList, host].filter(Boolean));
 }
 
 // The plan strip, right above the composer: "2/5", a progress bar and the
@@ -461,7 +737,7 @@ const CHIP_W = (label) => 34 + [...String(label ?? "")].length * 6.4;
 export function footerMembers(members = [], { width = 600 } = {}) {
   const list = (members ?? []).filter((entry) => entry.status === "open" && !entry.promoted)
     .slice().sort(byRecentActivity);
-  const room = Math.max(0, width - 56); // the +N trigger and the gaps
+  const room = Math.max(0, width - 116); // the context detail and Members triggers with gaps
   const chips = [];
   let used = 0;
   for (const entry of list) {
@@ -516,10 +792,14 @@ export function groupEmptyStateText({ cwd = "", members = [] } = {}) {
   return [GROUP_TITLE, names, where].filter(Boolean).join(" · ");
 }
 
-// The Group Chat's footer row: the member bar and its popover trigger. Every
-// chip inserts or swaps the leading @pill; nothing here sends.
+// The Group Chat's footer row: the member bar, the selected member's context,
+// and the Members popover. Member chips still only address; nothing here sends.
 export function groupFooter(v, t, { width }) {
   const roster = v.group?.roster?.() ?? [];
+  const active = roster.filter((entry) => entry.status === "open" && !entry.promoted).slice().sort(byRecentActivity);
+  const targetId = v.composer?.delegationTarget?.()?.sessionId ?? null;
+  const selected = active.find((entry) => entry.id === targetId) ?? active[0] ?? null;
+  const sourceSnapshot = selected && v.contextDetailsOpen ? v.contextSourceSnapshot?.(selected.id) : null;
   const { chips, overflow } = footerMembers(roster, { width });
   const shown = chips.map((chip) => chipEl(`member-chip-${chip.id}`, t, {
     tip: `${chip.label} · ${MEMBER_WORD[chip.state] ?? "Cold"}${chip.model ? ` · ${chip.model}` : ""}${chip.usage?.percent != null ? ` · ${Math.round(chip.usage.percent)}% context` : ""} · click to address`,
@@ -529,10 +809,29 @@ export function groupFooter(v, t, { width }) {
   v.footerChips = chips.map((chip) => chip.id);
   const open = Boolean(v.membersOpen);
   v.footerStatuses = { shown: [], extra: overflow };
+  const contextPct = typeof selected?.usage?.percent === "number" && Number.isFinite(selected.usage.percent)
+    ? Math.max(0, Math.min(100, selected.usage.percent)) : null;
+  const cachePct = typeof selected?.telemetry?.cacheHitPct === "number" && Number.isFinite(selected.telemetry.cacheHitPct)
+    ? selected.telemetry.cacheHitPct : null;
+  const contextMarker = contextPct == null
+    ? width < 260 ? icon("circle-half", 12) : div().text_size(11).text_color(t.dim).child("—")
+    : ring(contextPct, t);
+  const contextTrigger = selected ? chipEl("group-context", t, {
+    tip: `${selected.label} context and cache details`,
+    active: Boolean(v.contextDetailsOpen),
+  }).child(contextMarker)
+    .when(width >= 260, (element) => element.child(div().text_size(11).child(contextPct == null ? "Context" : `${Math.floor(contextPct)}%`)))
+    .when(width >= 360, (element) => element.child(div().text_size(10.5).text_color(t.dim)
+      .child(cachePct == null ? "Cache ?" : `Cache ${Math.round(cachePct)}%`))) : null;
+  const contextPopover = selected ? Popover.new("group-context-details").anchor("bottom_left").open(Boolean(v.contextDetailsOpen))
+    .on_open_change((next, cx) => v.setContextDetailsOpen(next, cx))
+    .trigger(contextTrigger)
+    .content(v.contextDetailsOpen ? contextDetails(v, t, { member: selected, sourceSnapshot }) : div()) : null;
   const trigger = chipEl("members", t, { tip: "Group Members: Peek, ↗ Tab, Close, Stop, or add one", active: open })
-    .child(icon("bot", 12)).child(open ? "Members" : overflow > 0 ? `+${overflow}` : "+");
+    .child(icon("bot", 12)).when(width >= 260, (element) => element.child(open ? "Members" : overflow > 0 ? `+${overflow}` : "+"));
   return h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden()
     .children(shown)
+    .children([contextPopover].filter(Boolean))
     .child(Popover.new("members").anchor("bottom_left").open(open)
       .on_open_change((next, cx) => v.groupControl(`members:${next ? "open" : "close"}`, cx))
       .trigger(trigger)

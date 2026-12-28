@@ -135,6 +135,8 @@ function normalizeTurn(entry, memberById) {
     status: TURN_STATUS.has(entry.status) ? entry.status : "stopped",
     result: typeof entry.result === "string" ? entry.result : null,
     error: errorText(entry.error),
+    ...(entry.noFinalReply === true ? { noFinalReply: true } : {}),
+    ...(typeof entry.partial === "string" ? { partial: entry.partial } : {}),
     userBodySeq: seq(entry.userBodySeq),
     replyBodySeq: seq(entry.replyBodySeq),
   };
@@ -434,6 +436,14 @@ export class GroupStore {
         if (TURN_STATUS.has(patch.status)) turn.status = patch.status;
         if ("result" in patch) turn.result = typeof patch.result === "string" ? patch.result : null;
         if ("error" in patch) turn.error = errorText(patch.error);
+        if ("noFinalReply" in patch) {
+          if (patch.noFinalReply === true) turn.noFinalReply = true;
+          else delete turn.noFinalReply;
+        }
+        if ("partial" in patch) {
+          if (typeof patch.partial === "string") turn.partial = patch.partial;
+          else delete turn.partial;
+        }
         if (patch.steered === true) turn.steered = true;
         if (patch.external === true) turn.external = true;
         if ("model" in patch) {

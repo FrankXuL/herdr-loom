@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { DelegationController, normalizeQuoteChip, quoteChipLabel } from "../mods/chat/delegation.js";
+import { DelegationController, composeOutgoingMessage, normalizeQuoteChip, quoteChipLabel } from "../mods/chat/delegation.js";
+import { delegatedRecipientId, primaryRecipientId } from "../mods/chat/send-queue.js";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
 const menusSource = await readFile(new URL("../mods/chat/menus.js", import.meta.url), "utf8");
@@ -98,7 +99,9 @@ function edit(composer, start, end, text) {
 function extractMethod(source, signature, bindings = {}) {
   const start = source.indexOf(signature);
   assert.ok(start >= 0, `could not find method ${signature}`);
-  const open = source.indexOf("{", start);
+  const signatureEnd = source.indexOf(") {", start);
+  const open = signatureEnd < 0 ? -1 : signatureEnd + 2;
+  assert.ok(open >= start, `could not find the method body for ${signature}`);
   let depth = 0, quote = null, escaped = false, lineComment = false, blockComment = false;
   let end = -1;
   for (let i = open; i < source.length; i++) {
@@ -123,6 +126,13 @@ function extractMethod(source, signature, bindings = {}) {
   assert.ok(name, `could not parse method name from ${signature}`);
   return new Function(...Object.keys(bindings), `return ({ ${method} }).${name};`)(...Object.values(bindings));
 }
+
+const getSendDelegation = () => extractMethod(mainSource, '  sendDelegation(cx, mode = "auto", options = {}) {', {
+  message: (error) => error?.message ?? String(error), composeOutgoingMessage, delegatedRecipientId,
+});
+const getSendPrimary = () => extractMethod(mainSource, '  send(cx, mode = "auto", options = {}) {', {
+  NotTaken: class NotTaken extends Error {}, message: (error) => error?.message ?? String(error), primaryRecipientId,
+});
 
 test("a leading @ menu ranks matching new-task providers before workspace files", () => {
   assert.match(menusSource, /export function mentionItems\(/, "menus should expose the combined, ranked mention list");
@@ -304,33 +314,34 @@ test("composer view keeps Primary Stop for a target pill and uses its dismiss ca
   assert.deepEqual(dismissed, [[recovery.id, cx]]);
 });
 
-test("a failed concurrent delegation keeps its real composer target, skill pill, and images in a separate draft", async () => {
+test("a rejected Delegated Session resolution keeps its target, skill pill, and images in a separate draft", async () => {
   assert.match(mainSource, /sendDelegation\(cx, mode/, "delegation sends should have their own async path and carry the queue mode");
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
-  const called = [];
+  const sendDelegation = getSendDelegation();
+  const admitted = [];
   const detached = [];
   const composer = makeComposer({ skills: [{ command: "skill:review", name: "Review" }] });
   composer.set("@claude /skill:review inspect @src/main.ts", { provider: "claude", label: "Claude" });
   const image = composer.addChip("/app/data/attached/screenshot.png", { size: { w: 640, h: 480 } });
   const draft = composer.draft();
   let rejectDispatch;
+  let rejectResolve;
   const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation: { dispatch(payload) { called.push(payload); return new Promise((_resolve, reject) => { rejectDispatch = reject; }); } },
+    delegation: { resolveRecipient() { return new Promise((_resolve, reject) => { rejectResolve = reject; }); } },
+    admitSend(payload) { admitted.push(payload); },
     req(op, args) { detached.push([op, args]); return Promise.resolve({}); },
     flash(text) { this.lastFlash = text; },
     debug: { mark() {} },
   };
-  const sending = sendDelegation.call(main, cx);
+  sendDelegation.call(main, cx);
   await Promise.resolve();
   composer.set("@pi compare these", { provider: "pi", label: "Pi" });
-  rejectDispatch(new Error("child start failed"));
-  await sending;
+  rejectResolve(new Error("child start failed"));
   await cx.task;
 
-  assert.deepEqual(called, [{ kind: "provider", provider: "claude", label: "Claude", text: "/skill:review inspect @src/main.ts", images: [image.path], mode: "auto" }]);
+  assert.deepEqual(admitted, [], "a route rejected before admission never enters a recipient queue");
   assert.equal(composer.recoveries.length, 1, "a failed target must remain explicit when another draft exists");
   assert.equal(composer.recoveries[0].provider, "claude");
   assert.equal(composer.recoveries[0].label, "Claude");
@@ -342,8 +353,8 @@ test("a failed concurrent delegation keeps its real composer target, skill pill,
   assert.equal(composer.pendingDrafts.size, 0, "failed dispatch releases its in-flight ownership lock");
 });
 
-test("a failed dispatch after optimistic working restores the real target, skill pill, and image without detaching", async () => {
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
+test("a rejected Delegated Session resolution restores target, skill pill, and image while an attach finishes", async () => {
+  const sendDelegation = getSendDelegation();
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const composer = makeComposer({ skills: [{ command: "skill:review", name: "Review" }] });
   composer.set("@codex /skill:review inspect @src/main.ts", { provider: "codex", label: "Codex" });
@@ -351,21 +362,11 @@ test("a failed dispatch after optimistic working restores the real target, skill
   const pendingImage = composer.addChip("/tmp/pending-primary.png", { pending: true });
   const detach = [];
   let resolveAttach;
-  const delegation = new DelegationController({
-    installedProviders: async () => ["codex"],
-    startHost: async ({ onUpdate }) => ({
-      async send() {
-        onUpdate({ status: "running" });
-        throw new Error("child exited after working");
-      },
-      async stop() {},
-      close() {},
-    }),
-  });
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation,
+    delegation: { async resolveRecipient() { throw new Error("session route unavailable"); } },
+    admitSend() { assert.fail("a rejected route must not enter the queue"); },
     req(op, args) {
       if (op === "attach_image") return new Promise((resolve) => { resolveAttach = resolve; });
       if (op === "detach_image") detach.push(args.path);
@@ -382,7 +383,7 @@ test("a failed dispatch after optimistic working restores the real target, skill
   sendDelegation.call(main, cx);
   await cx.task;
 
-  assert.equal(delegation.runs[0].status, "failed", "the child reports working before its send rejects");
+  assert.match(main.lastFlash, /session route unavailable/);
   assert.equal(composer.value, "@codex /skill:review inspect @src/main.ts");
   assert.deepEqual(composer.tokens().map((token) => token.token.id), ["delegation:codex", "skill:skill:review"]);
   assert.deepEqual(composer.chips, [image, pendingImage]);
@@ -398,10 +399,11 @@ test("a failed dispatch after optimistic working restores the real target, skill
   assert.deepEqual(detach, [], "the restored draft still owns the late attached copy");
 });
 
-test("a successful delegation releases attached primary copies and leaves a pending attach to its late callback", async () => {
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
+test("a queued delegation retains attached primary copies while a pending attach resolves separately", async () => {
+  const sendDelegation = getSendDelegation();
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const calls = [];
+  const admitted = [];
   const attached = { path: "/app/data/attached/ready.png", size: { w: 640, h: 480 }, pending: false };
   const pending = { path: "/tmp/pending.png", size: null, pending: true };
   const draft = { provider: "codex", label: "New task · Codex", text: "@codex inspect", message: "inspect", images: [attached, pending] };
@@ -420,7 +422,8 @@ test("a successful delegation releases attached primary copies and leaves a pend
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation: { dispatch: async () => ({ status: "running" }) },
+    delegation: { resolveRecipient: async (draft) => ({ recipientId: "delegated:s-codex", target: draft }) },
+    admitSend(payload) { admitted.push(payload); },
     req(op, args) {
       calls.push([op, args]);
       if (op === "attach_image") return new Promise((resolve) => { resolveAttach = resolve; });
@@ -432,9 +435,10 @@ test("a successful delegation releases attached primary copies and leaves a pend
 
   sendDelegation.call(main, cx);
   await cx.task;
-  assert.deepEqual(calls.filter(([op]) => op === "detach_image"), [
-    ["detach_image", { path: attached.path }],
-  ], "only a primary host copy should be released after a successful dispatch");
+  assert.equal(admitted.length, 1);
+  assert.deepEqual(admitted[0].images, [attached, pending], "the FIFO keeps full attachment references with the queued item");
+  assert.equal(admitted[0].target.provider, "codex");
+  assert.equal(admitted[0].mode, "auto");
 
   const attachCx = { spawn(fn) { this.task = fn(this); }, notify() {} };
   attachImage.call(main, pending, attachCx);
@@ -442,13 +446,12 @@ test("a successful delegation releases attached primary copies and leaves a pend
   resolveAttach({ path: "/app/data/attached/late.png", size: { w: 320, h: 240 } });
   await attachCx.task;
   assert.deepEqual(calls.filter(([op]) => op === "detach_image"), [
-    ["detach_image", { path: attached.path }],
     ["detach_image", { path: "/app/data/attached/late.png" }],
-  ], "a late attach should release its new copy exactly once");
+  ], "the still-unowned late attach copy is released exactly once");
 });
 
 test("successful delegation retains a primary image still owned by a separate recovery draft", async () => {
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
+  const sendDelegation = getSendDelegation();
   const composer = makeComposer();
   composer.set("@codex inspect", { provider: "codex", label: "Codex" });
   const image = composer.addChip("/app/data/attached/shared.png");
@@ -458,7 +461,8 @@ test("successful delegation retains a primary image still owned by a separate re
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation: { dispatch: async () => ({ status: "running" }) },
+    delegation: { resolveRecipient: async (target) => ({ recipientId: "delegated:s-codex", target }) },
+    admitSend() { return true; },
     req(op, args) { if (op === "detach_image") detached.push(args.path); return Promise.resolve({}); },
     debug: { mark() {} },
   };
@@ -472,8 +476,8 @@ test("successful delegation retains a primary image still owned by a separate re
   assert.deepEqual(detached, [], "a second draft owner keeps the primary cached image");
 });
 
-test("stopping while the delegated host starts releases ready images and lets late pending images self-release", async () => {
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
+test("canceling before recipient resolution silently restores ready and pending images", async () => {
+  const sendDelegation = getSendDelegation();
   const attachImage = extractMethod(mainSource, "  attachImage(chip, cx) {");
   const composer = makeComposer();
   composer.set("@codex inspect", { provider: "codex", label: "Codex" });
@@ -482,11 +486,12 @@ test("stopping while the delegated host starts releases ready images and lets la
   const detached = [];
   const flashes = [];
   let resolveAttach;
-  let rejectDispatch;
+  let rejectResolve;
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation: { dispatch() { return new Promise((_resolve, reject) => { rejectDispatch = reject; }); } },
+    delegation: { resolveRecipient() { return new Promise((_resolve, reject) => { rejectResolve = reject; }); } },
+    admitSend() { assert.fail("a rejected route must not be admitted"); },
     req(op, args) {
       if (op === "attach_image") return new Promise((resolve) => { resolveAttach = resolve; });
       if (op === "detach_image") detached.push(args.path);
@@ -504,20 +509,20 @@ test("stopping while the delegated host starts releases ready images and lets la
 
   const stopped = new Error("Delegation stopped before sending");
   stopped.name = "AbortError";
-  rejectDispatch(stopped);
+  rejectResolve(stopped);
   await sendCx.task;
 
-  assert.equal(composer.hasDraft(), false, "a user stop should not restore the cancelled task");
+  assert.equal(composer.hasDraft(), true, "a canceled unresolved route restores its draft for another attempt");
   assert.deepEqual(composer.recoveries, [], "a stop is not a failed task recovery");
   assert.deepEqual(flashes, [], "a stop should not show a failure message");
-  assert.deepEqual(detached, [ready.path], "release the ready primary cache after cancellation");
+  assert.deepEqual(composer.chips, [ready, pending]);
+  assert.deepEqual(detached, [], "ready images stay attached to the restored draft");
   assert.equal(composer.pendingDrafts.size, 0, "the stopped send releases its temporary draft lock");
-  assert.equal(composer.ownsChip(pending), false, "the late attach no longer belongs to the composer");
+  assert.equal(composer.ownsChip(pending), true, "the late attach remains owned by the restored draft");
 
   resolveAttach({ path: "/app/data/attached/late.png", size: { w: 320, h: 240 } });
   await attachCx.task;
-  assert.deepEqual(detached, [ready.path, "/app/data/attached/late.png"],
-    "the late primary cache is released by its callback exactly once");
+  assert.deepEqual(detached, [], "the late primary cache stays with the restored draft");
 });
 
 test("dismissing recovery releases only unshared ready images and preserves current and other drafts", async () => {
@@ -590,11 +595,8 @@ test("child chats keep file mentions and normal sends without delegation provide
   assert.deepEqual(seen.providers, [],
     "peek/sub chats should retain workspace file completion without provider choices");
 
-  const send = extractMethod(mainSource, '  send(cx, mode = "auto") {', {
-    NotTaken: class NotTaken extends Error {},
-    message: (error) => error?.message ?? String(error),
-  });
-  const sent = [];
+  const send = getSendPrimary();
+  const admitted = [];
   const childComposer = makeComposer();
   childComposer.set("@codex inspect this", { provider: "codex", label: "Codex" });
   child.composer = childComposer;
@@ -604,18 +606,21 @@ test("child chats keep file mentions and normal sends without delegation provide
     updater: { canRestart: () => false },
     commandList: () => [],
     timeline: { toBottom() {} },
-    req(op, args) { sent.push([op, args]); return Promise.resolve({}); },
+    chat: "child-chat",
+    admitSend(payload) { admitted.push(payload); return true; },
     delegation: null,
     sendDelegation() { assert.fail("a child chat must not dispatch a provider pill"); },
   });
   send.call(child, sendCx);
-  await sendCx.task;
-  assert.deepEqual(sent, [["send", { text: "@codex inspect this", mode: "auto" }]],
-    "a no-controller pill should be treated as ordinary text with its visible @provider prefix intact");
+  assert.equal(admitted.length, 1);
+  assert.equal(admitted[0].recipientId, primaryRecipientId("child-chat"));
+  assert.equal(admitted[0].text, "@codex inspect this");
+  assert.equal(admitted[0].mode, "auto");
+  assert.equal(admitted[0].route, "primary", "a no-controller pill is ordinary text in the child recipient queue");
 });
 
 test("sending a provider-target draft uses delegation dispatch before the primary send path", () => {
-  const send = extractMethod(mainSource, '  send(cx, mode = "auto") {');
+  const send = getSendPrimary();
   const calls = [];
   const main = {
     composer: { delegationTarget: () => ({ provider: "codex", label: "New task · Codex" }) },
@@ -669,7 +674,7 @@ test("the @ menu filters existing Delegated Sessions alongside new providers", (
     "existing sessions and the matching new provider share one ranked list");
 });
 
-test("picking an existing Delegated Session inserts @codex #1 and dispatches with its session id", async () => {
+test("picking an existing Delegated Session queues for its session id and preserves follow-up mode", async () => {
   const composer = makeComposer();
   composer.set("@co");
   composer.menu = { kind: "mentions", query: "co", start: 0 };
@@ -685,24 +690,31 @@ test("picking an existing Delegated Session inserts @codex #1 and dispatches wit
   assert.ok(text.includes("codex #1"), "the pill shows the same Delegated Session label");
   assert.equal(text.some((value) => String(value).startsWith("New task")), false);
 
-  const sendDelegation = extractMethod(mainSource, '  sendDelegation(cx, mode = "auto") {', { message: (error) => error?.message ?? String(error) });
-  const called = [];
+  const sendDelegation = getSendDelegation();
+  const admitted = [];
   const cx = { spawn(fn) { this.task = fn(this); }, notify() {} };
   const main = {
     composer,
     timeline: { toBottom() {} },
-    delegation: { dispatch(payload) { called.push(payload); return Promise.resolve({ status: "running" }); } },
-    req() { return Promise.resolve({}); },
+    delegation: { async resolveRecipient(draft) { return {
+      recipientId: delegatedRecipientId(draft.sessionId),
+      target: { kind: "session", sessionId: draft.sessionId, provider: draft.provider, label: draft.label },
+    }; } },
+    admitSend(payload) { admitted.push(payload); return true; },
     flash() {},
     debug: { mark() {} },
   };
   sendDelegation.call(main, cx, "followUp");
   await cx.task;
 
-  assert.deepEqual(called, [{
-    kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1",
-    text: "inspect this", images: [], mode: "followUp",
-  }], "an Alt+Enter send to an existing session forwards followUp and keeps its session id");
+  assert.equal(admitted.length, 1);
+  assert.deepEqual(admitted[0], {
+    recipientId: delegatedRecipientId("s-1"), route: "delegated",
+    target: { kind: "session", sessionId: "s-1", provider: "codex", label: "codex #1" },
+    text: "inspect this", rawText: "inspect this", images: [], quotes: [], mode: "followUp",
+    sendNow: false, editing: null, cx,
+    composerCleared: true,
+  }, "Alt+Enter preserves the Delegated Session identity and queues a follow-up for it");
 });
 
 test("a failed recovery keeps its target route, shows Failed text, and restores the session", () => {

@@ -33,20 +33,26 @@ test("active, failed, and cancelled agent cards sit outside folded work while co
 
   assert.deepEqual(rows.map(({ id, kind }) => [id, kind]), [
     ["user", "item"],
-    ["before", "item"],
+    ["g-before", "group"],
     ["ap-active", "group"],
     ["dispatch", "delegation-prompt"],
     ["reply-dispatch", "delegation-reply"],
     ["g-after", "group"],
-    ["answer", "item"],
     ["activity", "activity"],
   ]);
+  assert.deepEqual(rows.find((row) => row.id === "g-before").items.map(({ id }) => id), ["before"],
+    "the pre-agent tool remains in its chronological execution record");
   const phase = rows.find((row) => row.id === "ap-active");
   assert.equal(phase.agentPhase, true, "active and failed agent cards form a dedicated visible phase");
   assert.deepEqual(phase.items.map(({ id }) => id), ["active", "cancelled"]);
   assert.equal(rows.children.get("active")[0].id, "step", "nested host events stay attached to the agent card");
-  assert.deepEqual(rows.find((row) => row.id === "g-after").items.map(({ id }) => id), ["after", "completed"],
-    "successful completed agents remain in the ordinary folded work group");
+  const completedWork = rows.find((row) => row.id === "g-after");
+  assert.deepEqual(completedWork.items.map(({ id }) => id), ["after", "completed", "answer"],
+    "the completed agent and its final in-flight progress stay in the ordinary folded work group");
+  assert.deepEqual(groupCards(completedWork, false, rows.children).map(({ id }) => id), ["answer"],
+    "the latest progress remains visible while the earlier successful agent stays folded");
+  assert.equal(rows.flatMap((row) => row.kind === "group" ? row.items : row.kind === "item" ? [row.item] : [])
+    .filter((item) => item.id === "answer").length, 1, "the answer is rendered once inside its execution group");
   const match = findMatches("search parser", items, rows).find((hit) => hit.itemId === "step");
   assert.equal(match.rowId, "ap-active", "chat.find keeps the nested match anchored to the visible phase row");
   assert.deepEqual(match.expandKeys, ["ap-active", "kids:active"]);

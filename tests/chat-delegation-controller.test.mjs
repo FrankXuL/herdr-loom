@@ -336,6 +336,30 @@ test("controller close during startup closes the arriving Delegation Run client 
   assert.deepEqual({ sends, closed }, { sends: 0, closed: 1 });
 });
 
+test("a queued reserved run keeps its Delegated Session available after first host startup fails", async () => {
+  const failure = new Error("host unavailable");
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => { throw failure; },
+  });
+
+  await assert.rejects(controller.dispatch({ provider: "codex", text: "first queued item", runId: "qrun-start-fail" }), failure);
+
+  const run = controller.runById.get("qrun-start-fail");
+  const session = controller.sessions.get(run.sessionId);
+  assert.equal(run.status, "failed");
+  assert.equal(session.status, "open", "a queue-owned reservation keeps its stable recipient after startup failure");
+  assert.equal(controller.resolveRecipient({ target: { kind: "session", id: session.id } })?.recipientId, `delegated:${session.id}`,
+    "retry resolves to the same session instead of creating a new one");
+
+  const ordinary = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => { throw failure; },
+  });
+  await assert.rejects(ordinary.dispatch({ provider: "codex", text: "unreserved prompt" }), failure);
+  assert.equal(ordinary.sessions.values().next().value.status, "closed", "the legacy direct path still reaps an unusable first session");
+});
+
 test("stopping during host startup records stopped and rejects with AbortError if startup fails", async () => {
   const start = deferred();
   const controller = new DelegationController({
@@ -362,6 +386,192 @@ function deferred() {
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
 }
+
+test("caller run ids, recipient state, and terminal callbacks follow one Delegated Session turn", async () => {
+  const settled = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        store: { state: { phase: "working", capabilities: { steer: true } } },
+        async send() { return { disposition: "queued" }; },
+        async stop() {}, close() {},
+      };
+    },
+  });
+
+  const run = await controller.dispatch({ provider: "codex", text: "Finish", images: [], runId: "qrun-delegated" });
+  const recipientId = `delegated:${run.sessionId}`;
+  assert.equal(run.id, "qrun-delegated");
+  assert.equal(run.status, "starting", "a host-queued disposition is not a terminal boundary");
+  assert.deepEqual(controller.recipientState("delegated:missing"), {
+    busy: false, waiting: false, capabilities: { steer: false },
+  });
+  assert.deepEqual(controller.recipientState(recipientId), {
+    busy: true,
+    waiting: false,
+    capabilities: { steer: true },
+  });
+
+  update({ dialog: { id: "question-1", method: "questions", title: "Choose" } }, null);
+  assert.equal(controller.recipientState(recipientId).waiting, true);
+  assert.deepEqual(settled, [], "interactive confirmation does not settle a queue run");
+  update({ status: "completed", result: null, noFinalReply: true, partial: "last readable output" }, run.id);
+  update({ status: "completed", result: "late duplicate" }, run.id);
+  assert.deepEqual(settled, [{ recipientId, runId: run.id, status: "completed" }]);
+  assert.equal(run.noFinalReply, true);
+  assert.equal(run.partial, "last readable output");
+  assert.equal(run.result, null, "partial output is not promoted to a successful result");
+});
+
+test("a rejected steer does not settle the older Delegation Run as stopped", async () => {
+  const settled = [];
+  let update;
+  let sends = 0;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        async send() {
+          sends++;
+          if (sends === 2) throw new Error("steer rejected");
+          return { disposition: "started" };
+        },
+        async stop() {}, close() {},
+      };
+    },
+  });
+
+  const first = await controller.dispatch({ provider: "codex", text: "first", images: [] });
+  update({ status: "running" }, first.id);
+  await assert.rejects(controller.dispatch({ sessionId: first.sessionId, text: "second", images: [], runId: "qrun-rejected-steer" }), /steer rejected/);
+  assert.equal(first.status, "running");
+  assert.deepEqual(settled, [{ recipientId: `delegated:${first.sessionId}`, runId: "qrun-rejected-steer", status: "failed" }],
+    "only the rejected new run settles; the older run stays active");
+  assert.equal(first.status, "running");
+});
+
+test("overlapping Delegated Session sends supersede only prior runs after the accepted steer", async () => {
+  const firstAck = deferred();
+  const secondAck = deferred();
+  const sendStarted = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    startHost: async () => {
+      const acknowledgements = [firstAck, secondAck];
+      return {
+        send() {
+          const gate = acknowledgements.shift();
+          sendStarted.push(gate);
+          return gate.promise;
+        },
+        async stop() {}, close() {},
+      };
+    },
+  });
+  const resolved = controller.resolveRecipient({ provider: "codex" }, { create: true });
+  const firstDispatch = controller.dispatch({ target: resolved.target, text: "first", images: [], runId: "qrun-overlap-1" });
+  while (sendStarted.length < 1) await new Promise((resolve) => setImmediate(resolve));
+  const secondDispatch = controller.dispatch({ target: resolved.target, text: "second", images: [], runId: "qrun-overlap-2" });
+  while (sendStarted.length < 2) await new Promise((resolve) => setImmediate(resolve));
+
+  secondAck.resolve({ disposition: "started" });
+  const second = await secondDispatch;
+  firstAck.resolve({ disposition: "started" });
+  const first = await firstDispatch;
+  assert.equal(first.status, "stopped");
+  assert.equal(first.steered, true);
+  assert.equal(second.status, "running", "the first ACK cannot supersede the newer run");
+});
+
+test("a Delegated Session terminal can arrive before dispatch acknowledgement", async () => {
+  const accepted = deferred();
+  const sendStarted = deferred();
+  const settled = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        send() { sendStarted.resolve(); return accepted.promise; },
+        async stop() {}, close() {},
+      };
+    },
+  });
+
+  const resolved = controller.resolveRecipient({ provider: "codex" }, { create: true });
+  const repeated = controller.resolveRecipient(resolved.target);
+  assert.equal(repeated.recipientId, resolved.recipientId, "Peek and Primary Chat entry paths resolve the same session id");
+  const dispatching = controller.dispatch({ target: resolved.target, text: "fast answer", images: [], runId: "qrun-delegation-fast" });
+  await sendStarted.promise;
+  update({ status: "completed", result: "done" }, "qrun-delegation-fast");
+  assert.deepEqual(settled, [{ recipientId: resolved.recipientId, runId: "qrun-delegation-fast", status: "completed" }]);
+  accepted.resolve({ disposition: "started" });
+  const run = await dispatching;
+  assert.equal(run.id, "qrun-delegation-fast");
+  assert.equal(run.status, "completed", "the later ack does not revive a completed run");
+  assert.equal(settled.length, 1);
+});
+
+test("stopping a Delegation Run notifies its queue once", async () => {
+  const settled = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return { async send() { return { disposition: "started" }; }, async stop() {}, close() {} };
+    },
+  });
+  const run = await controller.dispatch({ provider: "codex", text: "stop me", images: [], runId: "qrun-stop" });
+  update({ streamText: "last readable text" }, run.id);
+  await controller.stop(run.id);
+  await controller.stop(run.id);
+  assert.equal(run.status, "stopped");
+  assert.equal(run.result, "last readable text");
+  assert.deepEqual(settled, [{ recipientId: `delegated:${run.sessionId}`, runId: run.id, status: "stopped" }]);
+});
+
+test("a rejected cold Delegated Session start keeps the reserved recipient id for continuation", async () => {
+  const settled = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async () => { throw new Error("host unavailable"); },
+  });
+  const resolved = controller.resolveRecipient({ kind: "provider", provider: "codex" }, { create: true });
+  await assert.rejects(controller.dispatch({ target: resolved.target, text: "first prompt", images: [], runId: "qrun-cold-rejected" }), /host unavailable/);
+  assert.equal(controller.sessionState(resolved.sessionId).status, "open");
+  assert.deepEqual(settled, [{ recipientId: resolved.recipientId, runId: "qrun-cold-rejected", status: "failed" }]);
+});
+
+test("a Peek external Delegation Run settlement is marked for the active recipient ticket", async () => {
+  const settled = [];
+  let update;
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    onRecipientSettled: (event) => settled.push(event),
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return { async send() { return { disposition: "started" }; }, async stop() {}, close() {} };
+    },
+  });
+  const first = await controller.dispatch({ provider: "codex", text: "primary dispatch", images: [] });
+  update({ status: "completed", result: "done" }, first.id);
+  update({ externalTurn: "start", runId: "peek-qrun-9", text: "Peek prompt" }, null);
+  update({ status: "stopped", result: "Peek partial" }, "peek-qrun-9");
+  assert.deepEqual(settled.at(-1), {
+    recipientId: `delegated:${first.sessionId}`, runId: "peek-qrun-9", status: "stopped", external: true,
+  });
+});
 
 function warmHost() {
   const host = {

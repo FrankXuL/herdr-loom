@@ -130,13 +130,34 @@ export function getProviderModelMetadata(provider, model, options = {}) {
   return { model: resolvedModel, contextWindow };
 }
 
-function reading(provider, tokens, model, contextWindow, options = {}, contextWindowExplicit = false) {
+function cacheReading(inputTokens, cacheReadTokens, cacheWriteTokens, effectiveInputTokens = null) {
+  const reported = cacheReadTokens != null || cacheWriteTokens != null;
+  const effective = effectiveInputTokens ?? (inputTokens != null && cacheReadTokens != null && cacheWriteTokens != null
+    ? inputTokens + cacheReadTokens + cacheWriteTokens
+    : null);
+  const status = !reported ? "not_provided"
+    : cacheReadTokens == null || effective == null ? "unknown"
+      : effective === 0 ? "no_input" : "available";
+  return {
+    cacheUsageStatus: status,
+    cacheScope: "most recent request",
+    cacheSource: "Agent session transcript",
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    effectiveInputTokens: effective,
+    cacheHitPct: status === "available" ? cacheReadTokens * 100 / effective : null,
+  };
+}
+
+function reading(provider, tokens, model, contextWindow, options = {}, contextWindowExplicit = false, cache = null) {
   const metadata = getProviderModelMetadata(provider, model, options);
   return {
     tokens,
     model: metadata.model,
     contextWindow: firstNumber(contextWindow, metadata.contextWindow),
     ...(contextWindowExplicit ? { contextWindowExplicit: true } : {}),
+    ...(cache ?? {}),
   };
 }
 
@@ -210,7 +231,15 @@ function parseClaudeLine(entry, options) {
     const cacheCreationTokens = number(usage.cache_creation_input_tokens);
     if (inputTokens == null && cacheReadTokens == null && cacheCreationTokens == null) return null;
     const tokens = (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheCreationTokens ?? 0);
-    const result = reading("claude", tokens, modelId(message.model), null, options);
+    const cache = cacheReading(
+      inputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
+      inputTokens != null && cacheReadTokens != null && cacheCreationTokens != null
+        ? inputTokens + cacheReadTokens + cacheCreationTokens
+        : null,
+    );
+    const result = reading("claude", tokens, modelId(message.model), null, options, false, cache);
     if (tokens > DEFAULT_CONTEXT_WINDOW && result.contextWindow <= DEFAULT_CONTEXT_WINDOW) {
       result.contextWindow = ONE_MILLION_CONTEXT_WINDOW;
     }
@@ -246,7 +275,13 @@ function parseCodexLine(entry, options) {
   const tokens = firstNumber(totalTokens, inputTokens);
   if (tokens == null) return null;
   const window = number(info?.model_context_window);
-  return reading("codex", tokens, modelId(payload.model), window, options, window != null);
+  const cacheReadTokens = number(usage.cached_input_tokens);
+  const effectiveInputTokens = inputTokens != null && cacheReadTokens != null ? inputTokens : null;
+  const uncachedInputTokens = inputTokens != null && cacheReadTokens != null
+    ? Math.max(0, inputTokens - cacheReadTokens)
+    : inputTokens;
+  const cache = cacheReading(uncachedInputTokens, cacheReadTokens, null, effectiveInputTokens);
+  return reading("codex", tokens, modelId(payload.model), window, options, window != null, cache);
 }
 
 function parseAntigravityLine(entry, options) {
@@ -255,7 +290,13 @@ function parseAntigravityLine(entry, options) {
   const cacheReadTokens = number(entry.cache_read_tokens);
   if (inputTokens == null && cacheReadTokens == null) return null;
   const tokens = (inputTokens ?? 0) + (cacheReadTokens ?? 0);
-  const result = reading("antigravity", tokens, modelId(entry.model), null, options);
+  const cache = cacheReading(
+    inputTokens,
+    cacheReadTokens,
+    null,
+    inputTokens != null && cacheReadTokens != null ? inputTokens + cacheReadTokens : null,
+  );
+  const result = reading("antigravity", tokens, modelId(entry.model), null, options, false, cache);
   if (tokens > DEFAULT_CONTEXT_WINDOW && result.contextWindow <= DEFAULT_CONTEXT_WINDOW) {
     result.contextWindow = ONE_MILLION_CONTEXT_WINDOW;
   }

@@ -54,6 +54,7 @@ import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFoote
 import { openFile as openInExternalEditor } from "./files.js";
 import { isLoomLayout, openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
+import { SendQueueCoordinator, SEND_QUEUES_SHARED_KEY, delegatedRecipientId, groupRecipientId, planSendAdmission, primaryRecipientId, primaryRoundSettlement } from "./send-queue.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
@@ -329,6 +330,7 @@ export default class HerdrChat extends View {
       return;
     }
     this.chat = p.chat ?? "c-unknown";
+    this.sendQueue = new SendQueueCoordinator({ read: () => shared(SEND_QUEUES_SHARED_KEY), write: (value) => setShared(SEND_QUEUES_SHARED_KEY, value) });
     this.contextPublisher = new ContextPublisher({
       chatId: this.chat,
       readShared: (key) => shared(key),
@@ -340,9 +342,20 @@ export default class HerdrChat extends View {
     // layout writes); `subagent`: the chat in a tab of its own (Open as tab), the host left paneless.
     this.sub = p.peek || p.subagent || null;
     this.peekMode = Boolean(p.peek);
+    this.peekRecipientId = p.queueRecipientId ?? (p.subagent || p.peek ? delegatedRecipientId(this.chat) : null);
+    this.peekRecipientTarget = p.queueRecipientTarget ?? (p.subagent || p.peek
+      ? { kind: "session", sessionId: this.chat, provider: p.provider ?? this.provider, label: p.label ?? p.provider ?? this.provider }
+      : null);
+    this.peekGroupId = p.queueGroupId ?? null;
+    this.queueOwnerChatId = p.queueOwnerChatId ?? this.chat;
+    this.primaryQueueAttempt = null;
+    this.primaryStopRequested = false;
     this.provider = p.provider ?? null; // an id of PROVIDERS; null: the registry's, else DEFAULT_PROVIDER
     this.cwd = p.cwd || null;
     this.store = new Store();
+    this.contextDetailsOpen = false;
+    this.lastSentContext = null;
+    this.contextSourceOpen = new Set();
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
     this.expanded = new Set();
     this.chatFind = { open: false, input: null, matches: [], at: -1, pending: null };
@@ -448,6 +461,7 @@ export default class HerdrChat extends View {
           },
         },
         onChange: () => { this.publishGroups(); this.debug?.mark(); cx.notify(); },
+        onRecipientSettled: (settled) => this.recipientSettled(settled, cx),
         log: (m) => this.log(m),
       });
       cx.spawn(async (cx) => {
@@ -500,6 +514,7 @@ export default class HerdrChat extends View {
         latestAnchor: () => this.latestPrimaryItemId(),
         openTab: (target) => this.openDelegationTab(target),
         onChange: () => { this.autonomous?.syncRuns(this.delegation?.runs); this.syncAgentScrolls(); this.debug.mark(); cx.notify(); },
+        onRecipientSettled: (settled) => this.recipientSettled(settled, cx),
       });
       this.autonomous = new AutonomousDelegation({
         chatId: this.chat,
@@ -1251,6 +1266,7 @@ export default class HerdrChat extends View {
 
   afterState(cx) {
     const s = this.store.state;
+    this.observePrimaryQueue(cx);
     // The Primary Agent's native session file scopes its delegations: `/new`
     // and a `/resume` pick move the timeline to the arriving scope and save the
     // leaving one, so two primary conversations never see each other's cards.
@@ -1286,8 +1302,12 @@ export default class HerdrChat extends View {
       // The host piles up text until it is acknowledged: only what this view hasn't added yet goes in.
       const added = this.editorAcked && s.editorText.startsWith(`${this.editorAcked}\n\n`) ? s.editorText.slice(this.editorAcked.length + 2) : s.editorText;
       this.editorAcked = s.editorText;
-      const remaining = this.asyncQuestions?.restoreEditorText(added) ?? added;
-      if (remaining) this.toComposer(remaining);
+      const returnedToQueue = this.primaryRejectEditorText === s.editorText;
+      this.primaryRejectEditorText = null;
+      if (!returnedToQueue) {
+        const remaining = this.asyncQuestions?.restoreEditorText(added) ?? added;
+        if (remaining) this.toComposer(remaining);
+      }
       this.req("ack_editor_text", {}, cx);
     } else if (!this.editorScopePending && s.editorText == null) this.editorAcked = null;
     if (this.composer.menu?.kind === "slash") this.updateMenu(cx);
@@ -1370,14 +1390,18 @@ export default class HerdrChat extends View {
     });
   }
 
-  // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
+  // `mode`: "auto" (Enter: normal send or queue admission) or "followUp" (Alt+Enter: after this run).
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
-  send(cx, mode = "auto") {
-    if (this.groupMode) return this.sendMember(cx, mode);
+  send(cx, mode = "auto", options = {}) {
+    if (this.editingSendQueue && !this.queueEditTargetMatches(this.composer.delegationTarget())) {
+      this.flash("Cancel this edit before changing its recipient", cx);
+      return false;
+    }
+    if (this.groupMode) return this.sendMember(cx, mode, options);
     // A leading provider pill sends a separate delegated task. It never enters
     // the primary agent's queue or transcript.
     if (this.composer.delegationTarget()) {
-      if (this.delegation) return this.sendDelegation(cx, mode);
+      if (this.delegation) return this.sendDelegation(cx, mode, options);
       // A child/peek view can never route a pill. Preserve its visible text as
       // an ordinary prompt if a stale or externally restored pill reaches it.
       this.composer.demoteDelegation();
@@ -1416,13 +1440,20 @@ export default class HerdrChat extends View {
     // the directive after the body, preserving the host's leading `/skill`
     // parser, and restore it when the send is definitively not taken.
     const hostBuiltin = Boolean(m && !images.length && cmd?.source === "builtin");
-    let envelopeSnapshot = null;
-    if (this.autonomous && !hostBuiltin) {
-      this.autonomous.syncRuns(this.delegation?.runs);
-      envelopeSnapshot = this.autonomous.checkpointEnvelope();
-      const envelope = this.autonomous.takeTurnEnvelope();
-      if (envelope) text = `${text}\n\n${envelope}`;
-    }
+    if (!hostBuiltin) return this.admitSend({
+      recipientId: this.sub && this.peekRecipientId ? this.peekRecipientId : primaryRecipientId(this.chat),
+      route: this.sub && this.peekRecipientId?.startsWith("group:") ? "group"
+        : this.sub && this.peekRecipientId ? "delegated" : "primary",
+      target: this.sub ? this.peekRecipientTarget : null,
+      text,
+      rawText: instruction,
+      images: draft.images,
+      quotes: draft.quotes,
+      mode,
+      sendNow: options.sendNow === true,
+      editing: this.editingSendQueue ?? null,
+      cx,
+    });
     this.composer.clear();
     this.timeline.toBottom();
     // A failed send's draft goes back to the composer (a rejection after the host answered `pending`
@@ -1433,7 +1464,6 @@ export default class HerdrChat extends View {
       try {
         await this.req("send", { text, ...(images.length ? { images } : {}), mode }, cx, { timeout: sendTimeout });
       } catch (e) {
-        if (e instanceof NotTaken) this.autonomous?.restoreEnvelope(envelopeSnapshot);
         this.toComposer(draft.text, draft.images, draft.quotes);
         this.editingQueued ??= editing;
         this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
@@ -1442,9 +1472,9 @@ export default class HerdrChat extends View {
     });
   }
 
-  // `mode`: "auto" (Enter: steers or queues a new task) or "followUp" (Alt+Enter:
+  // `mode`: "auto" (Enter: normal send or queue admission) or "followUp" (Alt+Enter:
   // after this run). A leading target pill dispatches to a Delegated Session.
-  sendDelegation(cx, mode = "auto") {
+  sendDelegation(cx, mode = "auto", options = {}) {
     if (!this.delegation) return;
     const draft = this.composer.draft();
     const instruction = (draft.message ?? "").replace(/\s+$/, "");
@@ -1453,49 +1483,33 @@ export default class HerdrChat extends View {
     const text = (draft.quotes?.length ? composeOutgoingMessage(instruction, draft.quotes) : instruction).replace(/\s+$/, "");
     const images = draft.images.map((image) => image.path);
     if (!text.trim() && !images.length) return;
-    // The Primary Agent's newest top-level message: the item a restored
-    // timeline puts this run right behind, whatever the clocks did.
-    const anchorItemId = (() => {
-      const items = this.store?.items ?? [];
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i];
-        if (!it.parent && it.kind !== "notice") return it.id;
-      }
-      return null;
-    })();
-    const payload = draft.kind === "session"
-      ? { kind: "session", sessionId: draft.sessionId, provider: draft.provider, label: draft.label, text, images, mode, ...(anchorItemId ? { anchorItemId } : {}) }
-      : { kind: "provider", provider: draft.provider, label: draft.label, text, images, mode, ...(anchorItemId ? { anchorItemId } : {}) };
-    this.editingQueued = null;
     const pendingDraft = this.composer.holdDraft(draft);
     this.composer.clear();
     this.timeline.toBottom();
     cx.spawn(async (cx) => {
-      let releasePrimary = false;
       try {
-        await this.delegation.dispatch(payload);
-        releasePrimary = true;
+        const resolved = this.editingSendQueue?.route === "delegated"
+          ? { recipientId: this.editingSendQueue.recipientId, target: this.editingSendQueue.target }
+          : await this.delegation.resolveRecipient(draft, { create: true });
+        if (!resolved) throw new Error("That Delegated Session is no longer available");
+        const target = resolved.target ?? draft;
+        this.admitSend({
+          recipientId: resolved.recipientId ?? delegatedRecipientId(target.sessionId), route: "delegated",
+          target, text, rawText: instruction, images: draft.images, quotes: draft.quotes,
+          mode, sendNow: options.sendNow === true, editing: this.editingSendQueue ?? null,
+          cx, composerCleared: true,
+        });
       } catch (e) {
         if (e?.name === "AbortError") {
-          // Stop during host startup means the task was not handed off. The primary copy can go
-          // once this in-flight draft lock is released; a pending attach releases its late copy.
-          releasePrimary = true;
-        } else {
-          // If the person has started another draft, keep both routes separate:
-          // a failed @target pill must never be prepended to different work.
-          if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
+          if (this.composer.hasDraft()) this.composer.addRecovery(draft, "saved");
           else this.composer.restoreDraft(draft);
-          this.flash(`${draft.kind === "session" ? "Session" : "New task"} · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+          return;
         }
+        if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
+        else this.composer.restoreDraft(draft);
+        this.flash(`${draft.kind === "session" ? "Session" : "New task"} · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
       } finally {
         this.composer.releaseDraft(pendingDraft);
-      }
-      // The child has its copies after success; a stop never sent them. Either way, release only
-      // ready primary copies no other current/saved draft still owns.
-      if (releasePrimary) {
-        for (const image of draft.images) {
-          if (!image.pending && !this.composer.ownsChip(image)) this.req("detach_image", { path: image.path }).catch(() => {});
-        }
       }
       this.debug.mark();
       cx.notify();
@@ -1620,7 +1634,7 @@ export default class HerdrChat extends View {
   // With text and no pill the draft stays and the member menu opens; a pill on
   // its own is a silent no-op. `mode` is the send's own ("auto" | "followUp"),
   // never the tab's shape.
-  sendMember(cx, mode = "auto") {
+  sendMember(cx, mode = "auto", options = {}) {
     const target = this.composer.delegationTarget();
     const body = this.composer.message().replace(/\s+$/, "");
     const images = this.composer.chips.map((chip) => ({ path: chip.path, size: chip.size }));
@@ -1628,13 +1642,21 @@ export default class HerdrChat extends View {
     if (plan.kind === "noop") return;
     if (plan.kind === "menu") return this.openMemberMenu(cx, plan.query);
     const draft = this.composer.draft();
-    this.editingQueued = null;
     const pendingDraft = this.composer.holdDraft(draft);
     this.composer.clear();
     this.timeline.toBottom();
     cx.spawn(async (cx) => {
       try {
-        await this.group.dispatch({ target, text: body, images: images.map((image) => image.path), mode });
+        const resolved = this.editingSendQueue?.route === "group"
+          ? { recipientId: this.editingSendQueue.recipientId, target: this.editingSendQueue.target }
+          : await this.group.resolveRecipient(target, { create: true });
+        if (!resolved) throw new Error("That Group Member is no longer available");
+        this.admitSend({
+          recipientId: resolved.recipientId ?? groupRecipientId(this.groupId, resolved.memberId), route: "group",
+          target: resolved.target ?? target, text: body, rawText: body, images, quotes: [], mode,
+          sendNow: options.sendNow === true, editing: this.editingSendQueue ?? null,
+          cx, composerCleared: true,
+        });
       } catch (error) {
         // The draft comes back, each failed member on its own recovery row: a
         // blocked member never swallows another member's prompt.
@@ -1737,7 +1759,12 @@ export default class HerdrChat extends View {
         // The Peek is a separate view: register the member it is attached to so
         // its `Open as tab` routes back to this Group Chat's promote.
         this.syncGroupMemberOwners();
-        openOverlay({ mod: MOD, kind: "dialog", width: 0.85, height: 0.85, props: { chat: id, peek: host.address ?? null } });
+        const memberTarget = this.group.pill(id);
+        openOverlay({ mod: MOD, kind: "dialog", width: 0.85, height: 0.85, props: {
+          chat: id, peek: host.address ?? null,
+          queueRecipientId: groupRecipientId(this.chat, id), queueRecipientTarget: memberTarget,
+          queueGroupId: this.groupId, queueOwnerChatId: this.chat,
+        } });
       } catch (error) {
         this.flash(`@${member.label}: ${message(error)}`, cx);
       }
@@ -1911,6 +1938,13 @@ export default class HerdrChat extends View {
   }
 
   abort(cx) {
+    if (!this.groupMode && !this.sub) {
+      this.observePrimaryQueue(cx);
+      if (this.sendQueue.active(primaryRecipientId(this.chat))) {
+        this.primaryStopRequested = true;
+        if (this.primaryQueueAttempt) this.primaryQueueAttempt.stopRequested = true;
+      }
+    }
     this.fire("abort", {}, cx, (d, cx) => {
       const restored = (d?.restored ?? []).filter(Boolean);
       if (restored.length) {
@@ -2334,6 +2368,338 @@ export default class HerdrChat extends View {
     this.fire("set_thinking", { level: next }, cx);
   }
 
+  queueRuntime(recipientId) {
+    const unavailable = { busy: false, waiting: false, capabilities: { steer: false } };
+    const hostState = () => ({
+      busy: this.store.working(),
+      waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
+      capabilities: this.store.state.capabilities ?? {},
+    });
+    if (this.groupMode) return this.group?.recipientState?.(recipientId) ?? hostState();
+    if (this.sub && this.peekRecipientId === recipientId) return hostState();
+    if (recipientId === primaryRecipientId(this.chat)) return hostState();
+    if (recipientId.startsWith("delegated:")) return this.delegation?.recipientState?.(recipientId) ?? unavailable;
+    return unavailable;
+  }
+
+  pendingQueueRows() {
+    return this.sendQueue.all().filter(({ item }) => {
+      if (this.peekRecipientId) return item.recipientId === this.peekRecipientId;
+      if (this.groupMode) return item.groupId === this.groupId;
+      return item.ownerChatId === this.queueOwnerChatId;
+    }).map(({ recipientId, item, active, paused }) => {
+      const runtime = this.queueRuntime(recipientId);
+      const targetLabel = item.label ?? item.target?.label ?? item.target?.provider ?? null;
+      const label = recipientId.startsWith("primary:") ? "Primary Chat"
+        : recipientId.startsWith("group:") ? (targetLabel ? `@${targetLabel}` : "Group Member")
+          : (targetLabel ? `@${targetLabel}` : "Delegated Session");
+      return {
+        recipientId, item, active, paused, label,
+        locked: active?.itemId === item.id && ["dispatching", "waiting", "uncertain"].includes(active.phase),
+        canSteer: runtime.capabilities?.steer === true,
+        busy: runtime.busy === true,
+        waiting: runtime.waiting === true,
+      };
+    });
+  }
+
+  composerQueueState() {
+    const target = this.composer.delegationTarget();
+    let recipientId = this.peekRecipientId;
+    if (this.groupMode && target?.sessionId) recipientId = groupRecipientId(this.groupId, target.sessionId);
+    else if (target?.kind === "session") recipientId = delegatedRecipientId(target.sessionId);
+    else if (!this.groupMode && !this.sub) recipientId = primaryRecipientId(this.chat);
+    if (!recipientId) return { busy: false, waiting: false, hasPending: false, canSteer: false };
+    const state = this.sendQueue.stateFor(recipientId);
+    const runtime = this.queueRuntime(recipientId);
+    return {
+      recipientId,
+      busy: runtime.busy === true,
+      waiting: runtime.waiting === true,
+      hasPending: state.items.length > 0,
+      active: Boolean(state.active),
+      canSteer: runtime.capabilities?.steer === true,
+    };
+  }
+
+  queueEditTargetMatches(target) {
+    const editing = this.editingSendQueue;
+    if (!editing) return true;
+    const key = (value) => value?.sessionId ? `session:${value.sessionId}`
+      : value?.memberId ? `member:${value.memberId}`
+        : value?.provider ? `provider:${value.provider}` : null;
+    if (editing.route === "primary") return !target;
+    if (this.sub && this.peekRecipientId === editing.recipientId) return !target || key(target) === key(editing.target);
+    return Boolean(target && editing.target && key(target) === key(editing.target));
+  }
+
+  recipientSettled({ recipientId, runId, status, external = false } = {}, cx) {
+    if (!recipientId || !runId) return;
+    const active = this.sendQueue.active(recipientId);
+    if (!active) {
+      if (status === "completed") this.drainRecipient(recipientId, cx);
+      else if (status === "stopped" || status === "failed") this.sendQueue.pause(recipientId, status);
+      cx?.notify();
+      return;
+    }
+    if (active.runId !== runId && !(external && active.observed)) return;
+    if (!this.sendQueue.settle({ recipientId, runId: external ? active.runId : runId, status })) return;
+    this.debug.mark();
+    cx?.notify();
+    if (status === "completed") this.drainRecipient(recipientId, cx);
+  }
+
+  observePrimaryQueue(cx) {
+    if (this.groupMode) return;
+    const recipientId = this.sub && this.peekRecipientId ? this.peekRecipientId : primaryRecipientId(this.chat);
+    let attempt = this.primaryQueueAttempt;
+    if (!attempt && (this.store.working() || this.store.state.dialog || this.store.state.dialogsPending) && this.sendQueue.hasPending(recipientId)) {
+      const runId = this.sendQueue.observeRound(recipientId);
+      if (!runId) return;
+      attempt = this.primaryQueueAttempt = {
+        runId, item: null, accepted: true, busySeen: this.store.working(), ambient: true,
+        baseItemIds: new Set(this.store.items.map((it) => it.id)),
+        baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
+      };
+    }
+    if (!attempt) return;
+    const active = this.sendQueue.active(recipientId);
+    if (!active || active.runId !== attempt.runId) return;
+    const prevPhase = this.primaryObservedPhase;
+    this.primaryObservedPhase = this.store.state.phase;
+    if (this.store.working() && attempt.accepted && (!attempt.ignoreAborted || (prevPhase === "idle" && this.store.working()))) {
+      attempt.busySeen = true;
+      if (attempt.ignoreAborted) attempt.ignoreAborted = false;
+    }
+
+    const freshPrompt = attempt.item && this.store.items.find((item) => item.kind === "user" && !attempt.baseItemIds.has(item.id)
+      && ["composer", "queued"].includes(item.source));
+    const finalEvidence = this.store.items.some((item) => item.kind === "assistant" && !item.streaming
+      && (!attempt.baseItemIds.has(item.id) || attempt.baseStreamingIds?.has(item.id)));
+    if ((freshPrompt || finalEvidence) && !attempt.accepted) {
+      this.sendQueue.confirm(recipientId, attempt.runId, {
+        waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
+        reason: "approval",
+      });
+      attempt.accepted = true;
+    }
+    if (freshPrompt && attempt.item && !attempt.contextSaved) {
+      this.lastSentContext = {
+        text: attempt.item.rawText ?? attempt.item.text,
+        itemId: freshPrompt.id,
+        quotes: [...(attempt.item.quotes ?? [])],
+        images: [...(attempt.item.images ?? [])],
+        at: Date.now(),
+      };
+      attempt.contextSaved = true;
+    }
+    if (!attempt.accepted) {
+      const editorText = this.store.state.editorText;
+      const itemText = attempt.sentText ?? attempt.item.text;
+      if (typeof editorText === "string" && editorText.includes(itemText)) {
+        this.sendQueue.rejectPending(recipientId, attempt.runId, "The host returned this prompt without accepting it");
+        this.primaryQueueAttempt = null;
+        this.primaryRejectEditorText = editorText;
+      }
+      return;
+    }
+    const status = primaryRoundSettlement({
+      phase: this.store.state.phase,
+      busySeen: attempt.busySeen,
+      waiting: Boolean(this.store.state.dialog || this.store.state.dialogsPending),
+      stopRequested: attempt.stopRequested || this.primaryStopRequested,
+      ignoreAborted: attempt.ignoreAborted === true,
+      error: this.store.state.phase === "error" ? this.store.state.error : null,
+      baseItemIds: attempt.baseItemIds,
+      baseStreamingIds: attempt.baseStreamingIds ?? [],
+      items: this.store.items,
+    });
+    if (!status || !this.sendQueue.settle({ recipientId, runId: attempt.runId, status })) return;
+    this.primaryQueueAttempt = null;
+    this.primaryStopRequested = false;
+    if (status === "completed") this.drainRecipient(recipientId, cx);
+  }
+
+  drainRecipient(recipientId, cx) {
+    const runtime = this.queueRuntime(recipientId);
+    if (runtime.busy || runtime.waiting) return false;
+    const ticket = this.sendQueue.beginNext(recipientId);
+    if (!ticket) return false;
+    this.submitQueueTicket(recipientId, ticket, cx);
+    return true;
+  }
+
+  submitQueueTicket(recipientId, ticket, cx, { steer = false } = {}) {
+    const { item, runId } = ticket;
+    const route = item.route ?? (recipientId.startsWith("group:") ? "group" : recipientId.startsWith("delegated:") ? "delegated" : "primary");
+    const attachedPeek = this.sub && this.peekRecipientId === recipientId;
+    if (route === "primary" || attachedPeek) {
+      const attempt = {
+        runId, item, accepted: false, busySeen: false, stopRequested: false, contextSaved: false,
+        ignoreAborted: steer, previousAttempt: this.primaryQueueAttempt,
+        baseItemIds: new Set(this.store.items.map((it) => it.id)),
+        baseStreamingIds: new Set(this.store.items.filter((it) => it.kind === "assistant" && it.streaming).map((it) => it.id)),
+      };
+      this.primaryObservedPhase = this.store.state.phase;
+      this.primaryQueueAttempt = attempt;
+      cx.spawn(async (cx) => {
+        this.autonomous?.syncRuns(this.delegation?.runs);
+        const envelopeSnapshot = route === "primary" && this.autonomous ? this.autonomous.checkpointEnvelope() : null;
+        const envelope = route === "primary" ? this.autonomous?.takeTurnEnvelope() : null;
+        const sentText = envelope ? `${item.text}\n\n${envelope}` : item.text;
+        attempt.sentText = sentText;
+        try {
+          const data = await this.req("send", { text: sentText, ...(item.images?.length ? { images: item.images.map((image) => image.path) } : {}), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
+          const disposition = data?.disposition ?? "started";
+          this.sendQueue.accept(recipientId, runId, { disposition });
+          attempt.accepted = disposition !== "pending";
+          if (disposition === "handled") {
+            this.sendQueue.settle({ recipientId, runId, status: "completed" });
+            this.primaryQueueAttempt = null;
+          } else this.observePrimaryQueue(cx);
+          this.debug.mark();
+          cx.notify();
+        } catch (error) {
+          const notTaken = error instanceof NotTaken;
+          this.sendQueue.fail(recipientId, runId, {
+            status: notTaken ? "notTaken" : "failed",
+            uncertain: !notTaken,
+            reason: message(error),
+          });
+          if (notTaken && envelopeSnapshot) this.autonomous?.restoreEnvelope(envelopeSnapshot);
+          if (notTaken) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
+          this.flash(`Queue paused · ${message(error)}${notTaken ? "" : " (delivery needs confirmation)"}`, cx);
+          this.debug.mark();
+          cx.notify();
+        }
+      });
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        let result;
+        if (route === "delegated") {
+          if (!this.delegation) {
+            if (!attachedPeek) throw new Error("That Delegated Session is no longer attached");
+            result = await this.req("send", { text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
+          } else {
+          result = await this.delegation.dispatch({
+            target: item.target, text: item.text, images: item.images.map((image) => image.path),
+            mode: steer ? "auto" : "followUp", runId, anchorItemId: this.latestPrimaryItemId(),
+          });
+          }
+        } else {
+          if (!this.group) {
+            if (!attachedPeek) throw new Error("That Group Member is no longer attached");
+            result = await this.req("send", { text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp" }, cx, { timeout: 90_000 });
+          } else {
+          result = await this.group.dispatch({
+            target: item.target, memberId: item.target?.memberId ?? item.target?.sessionId ?? null,
+            text: item.text, images: item.images.map((image) => image.path), mode: steer ? "auto" : "followUp", runId,
+          });
+          }
+        }
+        const disposition = result?.status === "starting" || result?.disposition === "queued" ? "queued" : result?.disposition === "pending" ? "pending" : "started";
+        this.sendQueue.accept(recipientId, runId, { disposition });
+      } catch (error) {
+        this.sendQueue.fail(recipientId, runId, { status: "notTaken", reason: message(error) });
+        this.flash(`Queue paused · ${message(error)}`, cx);
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  admitSend({ recipientId, route, target = null, text, rawText = text, images = [], quotes = [], mode = "auto", sendNow = false, editing = null, cx, composerCleared = false }) {
+    const current = this.sendQueue.stateFor(recipientId);
+    const runtime = this.queueRuntime(recipientId);
+    const admission = planSendAdmission({
+      busy: runtime.busy === true, waiting: runtime.waiting === true,
+      hasPending: current.items.length > 0, active: Boolean(current.active), sendNow,
+      canSteer: runtime.capabilities?.steer === true,
+    });
+    const payload = {
+      route, target, text, rawText, images, quotes, mode,
+      ownerChatId: this.queueOwnerChatId,
+      ...(this.groupMode || this.peekGroupId ? { groupId: this.groupMode ? this.groupId : this.peekGroupId } : {}),
+      label: target?.label ?? target?.provider ?? (route === "primary" ? this.providerName() : null),
+    };
+    const key = editing?.recipientId ?? recipientId;
+    const item = editing?.id ? this.sendQueue.edit(key, editing.id, payload) : this.sendQueue.enqueue(key, payload);
+    if (!item) {
+      this.flash("That queued message is already being submitted", cx);
+      return false;
+    }
+    this.editingSendQueue = null;
+    if (!composerCleared) this.composer.clear();
+    this.timeline.toBottom();
+    if ((key.startsWith("primary:") || (this.sub && this.peekRecipientId === key)) && !current.active && (runtime.busy || runtime.waiting)) this.observePrimaryQueue(cx);
+    if (admission === "steer") {
+      const ticket = this.sendQueue.beginSteer(key, item.id, { allowUntracked: runtime.busy === true });
+      if (ticket) this.submitQueueTicket(key, ticket, cx, { steer: true });
+      else this.sendQueue.moveToFront(key, item.id);
+    } else if (admission === "moveToFront") {
+      this.sendQueue.moveToFront(key, item.id);
+      this.drainRecipient(key, cx);
+    } else this.drainRecipient(key, cx);
+    this.debug.mark();
+    cx.notify();
+    return true;
+  }
+
+  pendingQueueControl(op, itemId, cx) {
+    const row = this.sendQueue.all().find((entry) => entry.item.id === itemId);
+    if (!row) return;
+    const { recipientId, item, active } = row;
+    if (op === "remove") {
+      this.sendQueue.remove(recipientId, item.id);
+    } else if (op === "front") {
+      this.sendQueue.moveToFront(recipientId, item.id);
+      this.drainRecipient(recipientId, cx);
+    } else if (op === "now") {
+      const runtime = this.queueRuntime(recipientId);
+      if (runtime.busy && !runtime.waiting && runtime.capabilities?.steer === true) {
+        const ticket = this.sendQueue.beginSteer(recipientId, item.id, { allowUntracked: runtime.busy === true });
+        if (ticket) this.submitQueueTicket(recipientId, ticket, cx, { steer: true });
+        else this.sendQueue.moveToFront(recipientId, item.id);
+      } else {
+        this.sendQueue.moveToFront(recipientId, item.id);
+        this.drainRecipient(recipientId, cx);
+      }
+    } else if (op === "edit") {
+      if (this.editingSendQueue) {
+        this.flash("Save or cancel the current queued edit first", cx);
+        return;
+      }
+      const editing = this.sendQueue.beginEdit(recipientId, item.id);
+      if (!editing) return;
+      this.toComposer(item.rawText ?? item.text, item.images, item.quotes ?? []);
+      if (item.target && !this.sub) {
+        const tokenText = `@${item.target.label ?? item.target.provider}`;
+        this.composer.set(`${tokenText} ${this.composer.value}`, item.target);
+      }
+      this.editingSendQueue = { recipientId, id: item.id, target: item.target ?? null, route: item.route ?? "primary" };
+      this.composer.focus();
+      this.debug.mark();
+    } else if (op === "cancelEdit") {
+      this.cancelSendQueueEdit(cx);
+    } else if (op === "continue") {
+      if (this.sendQueue.resume(recipientId)) this.drainRecipient(recipientId, cx);
+    }
+    cx.notify();
+  }
+
+  cancelSendQueueEdit(cx) {
+    const editing = this.editingSendQueue;
+    if (!editing) return false;
+    if (!this.sendQueue.cancelEdit(editing.recipientId, editing.id)) return false;
+    this.editingSendQueue = null;
+    this.composer.clear();
+    this.drainRecipient(editing.recipientId, cx);
+    this.debug.mark();
+    return true;
+  }
+
   // A queued row (chrome.js queueChips): × removes it, ⇄ moves it to the other
   // lane, a click takes it back into the composer (sending re-queues it).
   queueRow(op, id, cx) {
@@ -2350,7 +2716,7 @@ export default class HerdrChat extends View {
         this.toComposer(d?.text ?? "", (d?.images ?? []).map((path) => ({ path })));
         this.editingQueued = { lane };
         const k = chordOf("steer") === "enter" || !chordOf("steer") ? "Enter" : keyHint("steer");
-        this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
+        this.flash(`Editing a queued message · ${k} saves with the normal send rules`, cx);
         this.debug.mark();
       });
     }
@@ -3333,9 +3699,10 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_enter") this.send(cx);
     else if (a === "herdrchat_stop") { if (!this.groupMode) this.abort(cx); }
     else if (a === "herdrchat_escape") {
+      if (this.editingSendQueue) this.cancelSendQueueEdit(cx);
       // A Group Chat's Esc closes what is open (the menu, the Members popover,
       // Peek); it never bulk-stops the members working.
-      if (m) this.composer.menu = null;
+      else if (m) this.composer.menu = null;
       else if (this.groupMode) {
         if (this.membersOpen) this.membersOpen = false;
         else if (this.peekMode) return this.closePeek();
@@ -3478,6 +3845,81 @@ export default class HerdrChat extends View {
     this.statusesOpen = open;
     this.debug.mark();
     cx.notify();
+  }
+
+  setContextDetailsOpen(open, cx) {
+    this.contextDetailsOpen = Boolean(open);
+    this.debug.mark();
+    cx?.notify();
+  }
+
+  openContextSource(source, cx) {
+    if (source?.kind === "file" && typeof source.path === "string") return this.openFile(source.path, null, cx);
+    if (typeof source?.rowId !== "string") return;
+    const rows = this.rows ?? this.chatRows();
+    const parent = rows.find((row) => row.kind === "group" && row.id.startsWith("g-")
+      && row.items.some((item) => item.id === source.rowId));
+    if (parent) {
+      // A tool inside a folded work group is not a top-level timeline row. Open
+      // its existing parent first, then jump to that parent so the source is in
+      // view and the group card is highlighted.
+      this.groups.set(parent.id, true);
+      this.groupAnims.delete(parent.id);
+      this.rows = this.chatRows();
+      return this.jumpToTurn(parent.id, cx);
+    }
+    return this.jumpToTurn(source.rowId, cx);
+  }
+
+  contextSourceExpanded(key) {
+    return this.contextSourceOpen.has(key);
+  }
+
+  toggleContextSource(key, cx) {
+    if (this.contextSourceOpen.has(key)) this.contextSourceOpen.delete(key);
+    else this.contextSourceOpen.add(key);
+    this.debug.mark();
+    cx?.notify();
+  }
+
+  contextSourceSnapshot(memberId = null) {
+    if (this.groupMode) return memberId ? this.group?.contextSourceSnapshot(memberId) ?? null : null;
+    const items = this.store.items ?? [];
+    let index = -1;
+    for (let at = items.length - 1; at >= 0; at--) {
+      const item = items[at];
+      if (item.kind === "user" && (item.source === "composer" || item.source === "queued")) {
+        index = at;
+        break;
+      }
+    }
+    if (index < 0) return null;
+    const item = items[index];
+    // The host timeline only writes source="queued" from onUserEcho after its
+    // held prompt is actually drained and submitted. Client-side pending items
+    // live outside Store.items, so the same snapshot rule safely excludes them.
+    const current = this.lastSentContext?.itemId === item.id ? this.lastSentContext : null;
+    const visible = readableRunText(typedText(item));
+    const parsed = visible.includes(QUOTE_HEADER) ? parseQuotedMessage(visible) : null;
+    const quotes = current?.quotes ?? parsed?.quotes ?? [];
+    const imageRows = current?.images ?? (Array.isArray(item.images) ? item.images : []);
+    let end = items.length;
+    for (let at = index + 1; at < items.length; at++) {
+      if (items[at].kind === "user") { end = at; break; }
+    }
+    const runItems = items.slice(index + 1, end);
+    const tools = runItems.filter((entry) => entry.kind === "tool");
+    const completedTools = tools.filter((entry) => entry.status === "done" || entry.status === "completed");
+    const pendingTools = tools.filter((entry) => entry.status === "running" || entry.status === "pending");
+    return {
+      status: "sent",
+      itemId: item.id,
+      text: current?.text ?? parsed?.instruction ?? visible,
+      quotes,
+      images: imageRows,
+      tools: completedTools,
+      pendingToolCount: pendingTools.length,
+    };
   }
 
   // Text selected in a code block (codeview.js), on ⌘C.
@@ -3632,6 +4074,9 @@ export default class HerdrChat extends View {
         openOverlay({ mod: MOD, kind: "dialog", width: 0.8, height: 0.8, props: {
           chat: target.chat,
           peek: target.terminal,
+          queueRecipientId: delegatedRecipientId(sessionId),
+          queueRecipientTarget: { kind: "session", sessionId, provider: target.provider, label: target.label ?? state?.label ?? target.provider },
+          queueOwnerChatId: this.chat,
           ...(target.provider ? { provider: target.provider } : {}),
           ...(cwd ? { cwd } : {}),
         } });
@@ -3994,6 +4439,10 @@ export default class HerdrChat extends View {
           const [, op, id] = what.split(":");
           return this.queueRow(op, id, cx);
         }
+        if (what.startsWith("pending:")) {
+          const [, op, id] = what.split(":");
+          return this.pendingQueueControl(op, id, cx);
+        }
         if (what.startsWith("widget:")) {
           const k = what.slice(7);
           this.prefs.widgetsOpen[k] = !this.prefs.widgetsOpen[k];
@@ -4168,7 +4617,8 @@ export default class HerdrChat extends View {
       if (rows.some((row) => row.kind === "group" && row.id === key)) {
         this.groups.set(key, true);
         this.groupAnims.delete(key);
-      } else this.expanded.add(key);
+      } else if (key.startsWith("reply-folded:")) this.expanded.delete(key);
+      else this.expanded.add(key);
     }
     // A hit that is already a whole row scrolls to that row: a Delegation Run's
     // prompt and reply are two rows, so a reply never lands on its prompt.
@@ -4454,6 +4904,10 @@ export default class HerdrChat extends View {
 
   close() {
     if (this.viewer || this.termbar) return;
+    if (this.editingSendQueue) {
+      this.sendQueue?.cancelEdit(this.editingSendQueue.recipientId, this.editingSendQueue.id);
+      this.editingSendQueue = null;
+    }
     this.asyncQuestions?.release();
     if (this.groupMode) {
       // Closing the tab hibernates every unpromoted member (their host ends, the
@@ -4802,7 +5256,8 @@ export default class HerdrChat extends View {
       if (row.kind !== "group") continue;
       groupIds.add(row.id);
       const active = row.items.some((it) => it.kind === "thinking" ? it.streaming
-        : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
+        : it.kind === "assistant" ? Boolean(it.streaming)
+          : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
       const open = row.agentPhase || (this.groups.get(row.id) ?? defaultOpen(row));
       if (open) groups.set(row.id, active);
     }
@@ -5027,14 +5482,27 @@ export default class HerdrChat extends View {
     const keyName = (a, plain) => (chordOf(a) === "enter" ? plain : keyHint(a));
     const sendKey = keyName("steer", "Enter");
     const followKey = keyName("followUp", null);
+    const queue = this.composerQueueState();
+    const queueBusy = queue.busy || queue.waiting || queue.active;
+    const queueHasWork = queueBusy || queue.hasPending;
+    const enterAction = queueHasWork ? "queues" : "sends";
     const groupHint = this.flashText?.text ?? (this.composer.focused && !this.composer.value
       ? [sendKey && `${sendKey} sends to the @member`, "⌥↩ after this turn", "@ a Group Member", "/ commands in Peek", "Esc closes"].filter(Boolean).join(" · ")
-      : this.composer.delegationTarget() ? [sendKey && `${sendKey} sends`, followKey && `${followKey} follows up`, "Esc closes the menu"].filter(Boolean).join(" · ") : "Enter opens @Group Members");
+      : this.composer.delegationTarget() ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} follows up`, "Esc closes the menu"].filter(Boolean).join(" · ") : "Enter opens @Group Members");
     const hintText = this.groupMode ? groupHint : this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
-      ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
-      : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} sends`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
+      ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
+      : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} ${enterAction}`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
+    const showSendNow = queueBusy || queue.hasPending;
+    const sendNowLabel = queue.busy && !queue.waiting && queue.canSteer ? "Send now" : "Move to front";
     const composer = Popup.new("composer-anchor", this.composer.view(t, {
       ...c, working, footer, action: (a, cx) => this.action(a, cx),
+      queueEditId: this.editingSendQueue?.id ?? null,
+      cancelQueueEdit: (cx) => this.cancelSendQueueEdit(cx),
+      queueBusy,
+      queueHasPending: queue.hasPending,
+      showSendNow,
+      sendNowLabel,
+      sendNow: (cx) => this.send(cx, "auto", { sendNow: true }),
       restoreRecovery: (id, cx) => this.restoreDelegationRecovery(id, cx),
       dismissRecovery: (id, cx) => this.dismissDelegationRecovery(id, cx),
     }))

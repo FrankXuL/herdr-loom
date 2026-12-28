@@ -26,10 +26,11 @@ test("find matches case-insensitively across message, thinking, tool title, and 
     ["tool-1", "output", 5],
   ]);
   assert.deepEqual(matches.map(({ rowId }) => rowId), [
-    "u-1", "u-1", "a-1", "g-th-1", "g-th-1", "g-th-1",
+    "u-1", "u-1", "g-a-1", "g-a-1", "g-a-1", "g-a-1",
   ]);
-  assert.deepEqual(matches[3].expandKeys, ["g-th-1", "th-1"], "thinking text is inside its collapsed card");
-  assert.deepEqual(matches[5].expandKeys, ["g-th-1", "tool-1"], "tool output is inside its collapsed card");
+  assert.deepEqual(matches[2].expandKeys, ["g-a-1"], "assistant progress before tools is inside the same execution history");
+  assert.deepEqual(matches[3].expandKeys, ["g-a-1", "th-1"], "thinking text is inside its collapsed card");
+  assert.deepEqual(matches[5].expandKeys, ["g-a-1", "tool-1"], "tool output is inside its collapsed card");
 });
 
 test("find maps nested agent results to their top-level group and opens the ancestor cards", () => {
@@ -56,6 +57,21 @@ test("find maps nested agent results to their top-level group and opens the ance
   assert.deepEqual(matches[0].expandKeys, ["g-agent-root"]);
   assert.deepEqual(matches[1].expandKeys, ["g-agent-root", "kids:agent-root", "agent-child"]);
   assert.deepEqual(matches[2].expandKeys, ["g-agent-root", "kids:agent-root", "kids:agent-child", "agent-grandchild"]);
+});
+
+test("find takes an assistant progress hit to its execution group so the history can be expanded", () => {
+  const items = [
+    { id: "u", kind: "user", text: "ship" },
+    { id: "progress", kind: "assistant", text: "Needle progress before the tool" },
+    { id: "tool", kind: "tool", title: "Read", status: "completed" },
+    { id: "answer", kind: "assistant", text: "Needle final answer", stopReason: "end_turn" },
+  ];
+  const rows = rowsFor(items);
+  const matches = findMatches("needle", items, rows);
+  assert.deepEqual(matches.map(({ itemId, rowId, expandKeys }) => [itemId, rowId, expandKeys]), [
+    ["progress", "g-progress", ["g-progress"]],
+    ["answer", "answer", []],
+  ]);
 });
 
 
@@ -107,8 +123,17 @@ test("find searches every Delegation Run's prompt, reply and error at its own tu
     ["reply-run-a", 2],
     ["reply-run-b", 4],
   ], "a hit lands on the prompt bubble or the reply block it was drawn in");
-  assert.ok(matches.every(({ expandKeys }) => Array.isArray(expandKeys) && !expandKeys.length),
-    "a Delegation Run's turns are already whole rows");
+  assert.deepEqual(matches.map(({ expandKeys }) => expandKeys), [
+    [], ["reply-folded:run-a"], [],
+  ], "a reply search hit opens its manually folded body; prompts and errors are whole rows");
+});
+
+test("find reaches the separate partial body on a completed turn with no final reply", () => {
+  const runs = [{ id: "run-partial", sessionId: "s-1", ts: 20, provider: "codex", label: "codex #1",
+    status: "completed", noFinalReply: true, result: null, partial: "Needle progress before the final tool" }];
+  const rows = buildRows([{ id: "u-1", kind: "user", text: "Start", ts: 10 }], { phase: "idle", dialog: null }, runs);
+  const matches = findMatches("needle", [], rows, runs);
+  assert.deepEqual(matches.map(({ itemId, rowId, field }) => [itemId, rowId, field]), [["run-partial", "reply-run-partial", "reply"]]);
 });
 
 test("find leaves a Delegation Run's activity pulse and unfinalized text unsearched", () => {

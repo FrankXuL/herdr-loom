@@ -59,7 +59,7 @@ const links = await readFile(new URL("../mods/ide-editor/links.js", import.meta.
 const { resolveLink, findHeading } = new Function(`${links.replace(/^export /gm, "")}\nreturn { resolveLink, findHeading };`)();
 
 let cx;
-async function loadView({ props = {}, values = new Map(), checking = true, readTextFile = async () => "", writeTextFile = async () => {}, exec = async () => ({ code: 0, stdout: "", stderr: "" }), openHtmlPreview = async () => ({ ok: true }), openInDefaultBrowser = async () => ({ ok: true }), prepareMarkdown = async (source, key) => ({ source, key }), markdownBody = ({ id, text, prepared }) => fakeElement().id(id).child(prepared?.source ?? text), paneList = () => [], focusedPane = () => null, currentSpace = () => ({ id: "space-1", tabs: [] }) } = {}) {
+async function loadView({ props = {}, values = new Map(), checking = true, readTextFile = async () => "", writeTextFile = async () => {}, exec = async () => ({ code: 0, stdout: "", stderr: "" }), openHtmlPreview = async () => ({ ok: true }), openInDefaultBrowser = async () => ({ ok: true }), openOverlay = () => {}, prepareMarkdown = async (source, key) => ({ source, key }), markdownBody = ({ id, text, prepared }) => fakeElement().id(id).child(prepared?.source ?? text), hasMarkdownImages = () => false, paneList = () => [], focusedPane = () => null, currentSpace = () => ({ id: "space-1", tabs: [] }) } = {}) {
   const created = [];
   const tasks = [];
   cx = {
@@ -92,13 +92,13 @@ async function loadView({ props = {}, values = new Map(), checking = true, readT
   const code = source.replace(/^import .*;\s*$/gm, "").replace("export default class FilePreview", "class FilePreview");
   const FilePreview = new Function(
     "IdeEditor", "div", "props", "checking", "panes", "focused", "theme", "openInEditor", "project", "relTo", "activeSpace", "resolveLink",
-    "openHtmlPreview", "openInDefaultBrowser", "prepareMarkdown", "markdownBody",
+    "openHtmlPreview", "openInDefaultBrowser", "openOverlay", "prepareMarkdown", "markdownBody", "hasMarkdownImages",
     `${code}\nreturn FilePreview;`,
   )(
     IdeEditor, fakeElement, () => props, () => checking, paneList, focusedPane, () => theme,
     (what) => values.set("ide.open", { space: props.space ?? "space-1", ...what }),
     () => ({ path: props.root ?? "/repo" }), (root, path) => path.slice((root ?? "/repo").length + 1), currentSpace, resolveLink,
-    openHtmlPreview, openInDefaultBrowser, prepareMarkdown, markdownBody,
+    openHtmlPreview, openInDefaultBrowser, openOverlay, prepareMarkdown, markdownBody, hasMarkdownImages,
   );
   return { FilePreview, IdeEditor, created, tasks, values, cx };
 }
@@ -450,6 +450,62 @@ test("ordinary Markdown avoids rescanning its buffer on every editor tick", asyn
 
   assert.equal(view.b.code.reads, readsAfterFirstCheck);
   assert.deepEqual(requests, []);
+});
+
+test("Markdown image preparation resolves relative paths inside the current project only", async () => {
+  let options;
+  const { FilePreview, cx, tasks } = await loadView({
+    props: { uid: "md-images", path: "/repo/docs/readme.md", root: "/repo" },
+    hasMarkdownImages: () => true,
+    prepareMarkdown: async (_source, _key, next) => { options = next; return null; },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "![chart](images/chart.svg)");
+  view.b.state = "ready";
+  view.tick(cx);
+  await tasks.at(-1)(cx);
+  assert.equal(options.resolveImage("images/chart.svg"), "/repo/docs/images/chart.svg");
+  assert.equal(options.resolveImage("../../../outside.svg"), null);
+  assert.equal(options.resolveImage("https://example.test/chart.svg"), null);
+});
+
+test("remote Markdown image paths never enter the local image copier", async () => {
+  let options;
+  const { FilePreview, cx, tasks } = await loadView({
+    props: { uid: "md-remote-images", path: "/srv/project/docs/readme.md", root: "/srv/project", on: "ssh://host" },
+    hasMarkdownImages: () => true,
+    prepareMarkdown: async (_source, _key, next) => { options = next; return null; },
+  });
+  const view = new FilePreview();
+  init(view, cx);
+  view.show(view.b, "![chart](images/chart.svg)");
+  view.b.state = "ready";
+  view.tick(cx);
+  await tasks.at(-1)(cx);
+  assert.equal(options.projectRoot, null);
+  assert.equal(options.resolveImage("images/chart.svg"), null);
+});
+
+test("local image previews can open the shared zoom viewer", async () => {
+  const opened = [];
+  const { FilePreview, cx } = await loadView({ openOverlay: (overlay) => opened.push(overlay) });
+  const view = new FilePreview();
+  init(view, cx);
+  view.b.path = "/repo/assets/diagram.svg";
+  view.b.name = "diagram.svg";
+  view.b.viewer = "image";
+  view.b.on = null;
+  view.b.pages = [];
+  assert.equal(allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-enlarge"), undefined);
+  view.b.pages = [{ src: "data/ide-preview/diagram.svg", w: 640, h: 320 }];
+  const button = allNodeWithId(view.breadcrumb(view.b, theme), "file-preview-enlarge");
+  assert.ok(button);
+  button.onClick({}, cx);
+  assert.deepEqual(opened, [{
+    mod: "chat", kind: "dialog", width: 0.85, height: 0.85,
+    props: { viewer: { path: "data/ide-preview/diagram.svg", w: 640, h: 320 } },
+  }]);
 });
 
 test("Markdown keeps web and anchor links and sends local file links to the workbench", async () => {

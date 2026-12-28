@@ -23,7 +23,25 @@ function storeHarness() {
 
 function textIn(node) {
   if (typeof node === "string") return node;
-  return node?.nodes?.map(textIn).join("") ?? "";
+  return [
+    ...(node?.nodes ?? []),
+    ...(node?.triggerNode ? [node.triggerNode] : []),
+    ...(node?.contentNode ? [node.contentNode] : []),
+  ].map(textIn).join("");
+}
+
+function findNode(node, id) {
+  if (node?.idValue === id) return node;
+  const children = [
+    ...(node?.nodes ?? []),
+    ...(node?.triggerNode ? [node.triggerNode] : []),
+    ...(node?.contentNode ? [node.contentNode] : []),
+  ];
+  for (const child of children) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
 }
 
 class FakeElement {
@@ -38,6 +56,7 @@ class FakeElement {
   px(value) { this.paddingX = value; return this; }
   py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
+  size(value) { this.sizeValue = value; return this; }
   items_center() { return this; }
   flex_wrap() { this.wraps = true; return this; }
   border_1() { this.bordered = true; return this; }
@@ -64,21 +83,23 @@ class FakeElement {
 }
 
 function footerHarness() {
-  const statusWidth = block(chromeSource, "const STATUS_MAX = 28;", "function ring(");
+  const ringAndStatusHelpers = block(chromeSource, "const STATUS_MAX = 28;", "function chipEl(");
   const chipHelpers = block(chromeSource, "function chipEl(", "function surface(");
   const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
     .replaceAll("export function", "function");
   const makeElement = (kind) => () => new FakeElement(kind);
+  const svg = (path) => Object.assign(new FakeElement("svg"), { path });
   const icon = (name, size) => Object.assign(new FakeElement("icon"), { iconName: name, iconSize: size });
   const providerIcon = (providerId, size) => Object.assign(new FakeElement("provider"), { providerId, size });
   const built = new Function(
     "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money",
     "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "statusesPopover",
-    `${statusWidth}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
+    `${ringAndStatusHelpers}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
   )(
-    makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
+    makeElement("div"), svg, makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
-        anchor() { return this; }, open() { return this; }, on_open_change() { return this; }, trigger() { return this; }, content() { return this; },
+        anchor() { return this; }, open() { return this; }, on_open_change() { return this; },
+        trigger(value) { this.triggerNode = value; return this; }, content(value) { this.contentNode = value; return this; },
       }),
     }, "chat",
     () => "alpha", () => "", icon, () => "", providerIcon, () => "", () => "", () => ({}),
@@ -156,6 +177,7 @@ test("footer shows active service tier inside unified chip-model and hides it wh
     };
     const rendered = footerControls(view, theme, { width });
     assert.equal(footerTier(width), expected);
+    assert.equal(rendered.wraps, true, `${expected} footer wraps its chips around the send control`);
     assert.equal(rendered.nodes.some((child) => child?.idValue === "chip-service-tier"), false, "no separate service tier chip");
     const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
     assert.ok(modelChip, `${expected} renders unified chip-model trigger`);
@@ -181,6 +203,36 @@ test("footer shows active service tier inside unified chip-model and hides it wh
   const modelChip = rendered.nodes.find((child) => child?.idValue === "chip-model");
   assert.doesNotMatch(textIn(modelChip), /Fast/);
   assert.equal(rendered.nodes.some((child) => child?.idValue === "chip-service-tier"), false);
+});
+
+test("unknown context usage omits the ring while a measured zero keeps the zero-percent ring", () => {
+  assert.match(chromeSource, /import \{ div, svg \} from "gpui-kit";/);
+  assert.match(chromeSource, /svg\(`mods\/\$\{MOD\}\/icons\/ring\/\$\{p\}\.svg`\)/);
+
+  const { footerControls } = footerHarness();
+  const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", raised: "raised", accent: "accent" };
+  const view = (usage) => ({
+    store: { state: { model: { name: "Codex" }, capabilities: {}, usage, telemetry: { cacheUsageStatus: "unknown" } } },
+    providerId: () => "codex",
+    providerName: () => "Codex",
+    control() {},
+    visibleStatuses: () => [],
+    hiddenStatuses: () => [],
+  });
+
+  const unknownRendered = footerControls(view(null), theme, { width: 180 });
+  const unknownContext = findNode(unknownRendered, "chip-context");
+  assert.ok(unknownContext);
+  assert.equal(unknownContext.nodes.some((child) => child?.kind === "svg"), false, "missing usage does not draw the 0% asset");
+  assert.equal(textIn(unknownContext), "—");
+  assert.match(textIn(unknownRendered), /C\?/);
+  assert.equal(unknownRendered.wraps, true, "the narrow footer wraps its summary instead of covering the send control");
+
+  const zeroRendered = footerControls(view({ percent: 0, contextTokens: 0, contextWindow: 200_000 }), theme, { width: 600 });
+  const zeroContext = findNode(zeroRendered, "chip-context");
+  const ring = zeroContext.nodes.find((child) => child?.kind === "svg");
+  assert.equal(ring?.path, "mods/chat/icons/ring/0.svg", "a measured 0% remains distinguishable from unavailable usage");
+  assert.match(textIn(zeroContext), /0%/);
 });
 
 test("an empty service tier description falls back to a useful tooltip label", () => {
@@ -215,7 +267,7 @@ test("active service tier summary reserves footer status space at the same width
       visibleStatuses: () => statuses,
       hiddenStatuses: () => [],
     };
-    footerControls(view, theme, { width: 540 });
+    footerControls(view, theme, { width: 710 });
     return view;
   };
   const base = render([], "default");

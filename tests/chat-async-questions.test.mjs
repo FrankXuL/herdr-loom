@@ -178,6 +178,7 @@ test("session changes release old forms before editorText is returned to the com
   const view = {
     store: new Store(), asyncQuestions: manager, full: new Map(), dialog: { sync() {} },
     composer: { menu: null }, debug: { mark() {} }, syncCode() {}, syncAgentScrolls() {}, publishContext() {},
+    observePrimaryQueue() {},
     onRecord, afterState, req: (op) => { ops.push(op); return Promise.resolve(); }, toComposer: (text) => returned.push(text),
   };
   const cx = makeCx();

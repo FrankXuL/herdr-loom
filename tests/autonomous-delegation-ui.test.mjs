@@ -10,6 +10,7 @@ import {
   stripClientEnvelopes,
 } from "../mods/chat/autonomous-delegation.js";
 import { QUOTE_HEADER, composeOutgoingMessage, parseQuotedMessage } from "../mods/chat/delegation.js";
+import { primaryRecipientId } from "../mods/chat/send-queue.js";
 import { createAutonomousFixture, enable, ROOT } from "./autonomous-test-fixture.mjs";
 
 const source = (file) => readFile(new URL(`mods/chat/${file}`, `file://${ROOT}/`), "utf8");
@@ -27,11 +28,13 @@ function block(text, startMarker, endMarker) {
 function boundMethod(text, signature, bindings) {
   const start = text.indexOf(signature);
   assert.ok(start >= 0, `expected method: ${signature}`);
+  const bodyStart = text.indexOf(") {", start) + 2;
+  assert.ok(bodyStart > start, `expected method body: ${signature}`);
   let depth = 0;
   let quote = null;
   let escaped = false;
   let end = -1;
-  for (let i = text.indexOf("{", start); i < text.length; i++) {
+  for (let i = bodyStart; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
       if (escaped) escaped = false;
@@ -98,7 +101,8 @@ function footerFixture() {
   )(
     makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
-        anchor() { return this; }, open() { return this; }, on_open_change() { return this; }, trigger() { return this; }, content() { return this; },
+        anchor() { return this; }, open() { return this; }, on_open_change() { return this; },
+        trigger(value) { this.nodes.push(value); return this; }, content(value) { this.nodes.push(value); return this; },
       }),
     }, "chat",
     () => "alpha", () => "", icon, () => "", providerIcon, () => "", () => "", () => ({}),
@@ -109,6 +113,13 @@ function footerFixture() {
 function textIn(node) {
   if (typeof node === "string") return node;
   return node?.nodes?.map(textIn).join("") ?? "";
+}
+
+function allElements(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  out.push(node);
+  for (const child of node.nodes ?? []) allElements(child, out);
+  return out;
 }
 
 function chatFixture({ commands = [], autonomous = null, capabilities = null } = {}) {
@@ -146,8 +157,9 @@ test("the footer chip really renders for a top-level Chat and disappears on Peek
     assert.equal(chip.bordered, undefined, "Auto toggle uses lightweight borderless dsh-acp-pro styling");
     assert.match(chip.tooltipText, /Autonomous delegation on/);
     assert.match(chip.tooltipText, /7\/10 runs left in this Chat/);
-    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-model"), "unified model pill survives");
-    assert.ok(rendered.nodes.some((node) => node?.idValue === "chip-context"), "the context telemetry survives");
+    const elements = allElements(rendered);
+    assert.ok(elements.some((node) => node?.idValue === "chip-model"), "unified model pill survives");
+    assert.ok(elements.some((node) => node?.idValue === "chip-context"), "the context telemetry survives inside the usage summary popover");
     assert.equal(textIn(chip).includes("Auto 7"), width >= 250, "tiny tiers collapse to an icon");
   }
 
@@ -227,22 +239,43 @@ function envelopeStub() {
 
 function sendFixture({ commands = [], autonomous, reject }) {
   const NotTaken = class NotTaken extends Error {};
-  const send = boundMethod(mainSource, "  send(cx, mode = \"auto\") {", {
+  const send = boundMethod(mainSource, "  send(cx, mode = \"auto\", options = {}) {", {
     NotTaken,
     message: (error) => error?.message ?? String(error),
     composeOutgoingMessage,
+    primaryRecipientId,
+  });
+  const submitQueueTicket = boundMethod(mainSource, "  submitQueueTicket(recipientId, ticket, cx, { steer = false } = {}) {", {
+    NotTaken,
+    message: (error) => error?.message ?? String(error),
   });
   const sent = [];
+  const admitted = [];
   let tasks = [];
   const chat = chatFixture({ autonomous, commands });
+  chat.chat = "test-chat";
+  chat.store.items = [];
+  chat.store.state.phase = "idle";
+  chat.sendQueue = {
+    accepted: [], failed: [],
+    accept(recipientId, runId, disposition) { this.accepted.push({ recipientId, runId, disposition }); },
+    fail(recipientId, runId, details) { this.failed.push({ recipientId, runId, details }); },
+  };
+  chat.observePrimaryQueue = () => {};
   chat.commandList = () => commands;
   chat.flash = () => {};
   chat.toComposer = () => {};
+  const cx = { spawn(fn) { tasks.push(fn({ notify() {} })); }, notify() {} };
+  chat.admitSend = (payload) => {
+    admitted.push(payload);
+    const item = { ...payload, id: `queued-${admitted.length}` };
+    submitQueueTicket.call(chat, payload.recipientId, { item, runId: `run-${admitted.length}` }, cx);
+    return true;
+  };
   chat.req = async (op, args) => {
     if (reject) throw new NotTaken("not taken");
     sent.push([op, args]);
   };
-  const cx = { spawn(fn) { tasks.push(fn({ notify() {} })); }, notify() {} };
   return { chat, sent, run: async (value) => {
     chat.composer.value = value;
     send.call(chat, cx);

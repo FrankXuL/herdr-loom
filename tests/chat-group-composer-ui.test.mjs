@@ -6,6 +6,7 @@ import { memberTarget, planMemberSend } from "../mods/chat/group-controller.js";
 import { QUOTE_HEADER, parseQuotedMessage } from "../mods/chat/delegation.js";
 import { stripClientEnvelopes } from "../mods/chat/autonomous-delegation.js";
 import { stripGroupContext } from "../mods/chat/group-context.js";
+import { SendQueueCoordinator, planSendAdmission } from "../mods/chat/send-queue.js";
 
 const composerSource = await readFile(new URL("../mods/chat/composer.js", import.meta.url), "utf8");
 
@@ -214,6 +215,14 @@ function bodyOf(signature) {
 // Bind the production module-level helpers the extracted body reaches for.
 const method = (signature, { names = [], values = [], params = "" } = {}) =>
   new Function(...names, `return function(${params}) {${bodyOf(signature)}};`)(...values);
+const sendMemberMethod = () => method('sendMember(cx, mode = "auto", options = {})', {
+  names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode, options = {}",
+});
+const admitSendMethod = () => method("admitSend({ recipientId, route, target = null, text, rawText = text, images = [], quotes = [], mode = \"auto\", sendNow = false, editing = null, cx, composerCleared = false }) {", {
+  names: ["planSendAdmission"], values: [planSendAdmission],
+  params: "{ recipientId, route, target = null, text, rawText = text, images = [], quotes = [], mode = \"auto\", sendNow = false, editing = null, cx, composerCleared = false }",
+});
+const drainRecipientMethod = () => method("drainRecipient(recipientId, cx) {", { params: "recipientId, cx" });
 const readableRunText = new Function("stripGroupContext", "stripClientEnvelopes",
   `return function(text) {${bodyOf("function readableRunText(text)")}};`)(stripGroupContext, stripClientEnvelopes);
 
@@ -285,19 +294,27 @@ function fakeCx() {
   return cx;
 }
 
-function groupView({ dispatch } = {}) {
+function groupView({ resolveRecipient } = {}) {
   const composer = makeComposer();
   composer.groupMode = true;
   const dispatched = [];
+  let sharedQueue = { version: 1, recipients: {} };
+  const sendQueue = new SendQueueCoordinator({ read: () => sharedQueue, write: (next) => { sharedQueue = next; } });
   const view = {
-    composer, groupMode: true, editingQueued: null, flashText: null,
+    composer, groupMode: true, groupId: "room-1", editingQueued: null, flashText: null,
+    queueOwnerChatId: "owner-room-1", sendQueue,
     flashed: [], menuQueries: [], aborted: 0,
     timeline: { toBottom() {} }, debug: { mark() {} },
     group: {
       dispatched,
-      dispatch: async (payload) => { dispatched.push(payload); return dispatch ? dispatch(payload) : { status: "running" }; },
+      resolveRecipient: async (target, { create } = {}) => resolveRecipient
+        ? resolveRecipient(target, { create })
+        : { recipientId: "group:room-1:s-1", memberId: "s-1", target },
       sentPrompts: () => [],
     },
+    queueRuntime: () => ({ busy: true, waiting: false, capabilities: { steer: true } }),
+    admitSend: admitSendMethod(),
+    drainRecipient: drainRecipientMethod(),
     openMemberMenu(_cx, query) { view.menuQueries.push(query); },
     flash(text) { view.flashed.push(text); },
     abort() { view.aborted += 1; },
@@ -308,7 +325,7 @@ function groupView({ dispatch } = {}) {
 }
 
 test("Enter with text but no @pill keeps the draft and opens the member menu", () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
+  const sendMember = sendMemberMethod();
   const view = groupView();
   view.composer.set("please review this");
 
@@ -320,7 +337,7 @@ test("Enter with text but no @pill keeps the draft and opens the member menu", (
 });
 
 test("Enter seeds the member menu with the raw @query already typed", () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
+  const sendMember = sendMemberMethod();
   const view = groupView();
   view.composer.set("@co");
 
@@ -332,7 +349,7 @@ test("Enter seeds the member menu with the raw @query already typed", () => {
 });
 
 test("a pill with no text and no images is a silent no-op", () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
+  const sendMember = sendMemberMethod();
   const view = groupView();
   view.composer.set("@codex #1 ", target);
 
@@ -343,8 +360,8 @@ test("a pill with no text and no images is a silent no-op", () => {
   assert.equal(view.composer.delegationTarget()?.sessionId, "s-1", "the pill stays for the person to fill in");
 });
 
-test("Enter on an addressed member dispatches one turn and clears the pill", async () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
+test("a busy addressed member receives one FIFO item with its attachments and no implicit steering", async () => {
+  const sendMember = sendMemberMethod();
   const view = groupView();
   view.composer.set("@codex #1 review @src/app.ts", target);
   view.composer.addChip("/tmp/shot.png", { pending: true });
@@ -352,21 +369,21 @@ test("Enter on an addressed member dispatches one turn and clears the pill", asy
   await sendMember.call(view, view.cx, "followUp");
   await Promise.all(view.cx.spawned);
 
-  assert.equal(view.group.dispatched.length, 1);
-  const [payload] = view.group.dispatched;
+  assert.equal(view.group.dispatched.length, 0, "a busy member does not receive an implicit steering attempt");
+  const [payload] = view.sendQueue.list("group:room-1:s-1");
+  assert.equal(payload.route, "group");
   assert.equal(payload.target.sessionId, "s-1");
   assert.equal(payload.text, "review @src/app.ts");
-  assert.deepEqual(payload.images, ["/tmp/shot.png"]);
-  assert.equal(payload.mode, "followUp", "⌥↩ is a follow-up; the tab's shape never leaks into it");
-  assert.equal(view.composer.value, "", "the pill clears with the send");
+  assert.deepEqual(payload.images.map((image) => image.path), ["/tmp/shot.png"]);
+  assert.equal(view.composer.value, "", "the pill clears after the draft enters the FIFO");
   assert.equal(view.composer.chips.length, 0);
 });
 
 test("a blocked member restores the whole draft, pill included, as its own recovery", async () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
+  const sendMember = sendMemberMethod();
   let reject = null;
   const gate = new Promise((_resolve, no) => { reject = no; });
-  const view = groupView({ dispatch: () => gate });
+  const view = groupView({ resolveRecipient: () => gate });
   view.composer.set("@codex #1 ship it", target);
 
   sendMember.call(view, view.cx, "auto");
@@ -385,8 +402,8 @@ test("a blocked member restores the whole draft, pill included, as its own recov
 });
 
 test("a blocked member with an empty composer gets its draft back, pill and all", async () => {
-  const sendMember = method('sendMember(cx, mode = "auto")', { names: ["planMemberSend", "message"], values: [planMemberSend, String], params: "cx, mode" });
-  const view = groupView({ dispatch: () => { throw new Error("codex #1 needs you — approve it or answer in Peek"); } });
+  const sendMember = sendMemberMethod();
+  const view = groupView({ resolveRecipient: async () => { throw new Error("codex #1 needs you — approve it or answer in Peek"); } });
   view.composer.set("@codex #1 ship it", target);
 
   await sendMember.call(view, view.cx, "auto");

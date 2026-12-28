@@ -595,18 +595,30 @@ export class Composer {
       .bg(stop ? t.foreground : typed ? t.solid : t.raised)
       .text_color(stop ? t.background : typed ? t.solid_foreground : t.dim)
       .hover((s) => s.opacity(0.85))
-      .tooltip(stop ? `Stop (Esc${stopKey ? ` · ${stopKey}` : ""})` : working ? "Steer (Enter)" : "Send (Enter)")
+      .tooltip(stop ? `Stop (Esc${stopKey ? ` · ${stopKey}` : ""})` : (c.queueBusy || c.queueHasPending) ? "Add to queue (Enter)" : "Send (Enter)")
       .on_click((_e, cx) => c.action(stop ? "herdrchat_stop" : "herdrchat_enter", cx))
       .child(icon(stop ? "square" : "arrow-up", stop ? 11 : 15));
+    const cancelEdit = c.queueEditId ? h_flex().id("cancel-queue-edit").flex_none().min_h(30).px(8).rounded(8).items_center().justify_center().cursor_pointer()
+      .text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Return the message to the queue without saving")
+      .on_click((_e, cx) => c.cancelQueueEdit?.(cx))
+      .child("Cancel edit") : null;
+    const sendNow = c.showSendNow && typed && !c.queueEditId ? h_flex().id("send-now").flex_none().min_h(30).px(8).rounded(8).items_center().justify_center().cursor_pointer()
+      .text_size(11).font_medium().text_color(t.accent).hover((s) => s.bg(alpha(t.accent, 0.1)))
+      .tooltip(c.sendNowLabel ?? "Send now")
+      .on_click((_e, cx) => c.sendNow?.(cx))
+      .child(c.sendNowLabel ?? "Send now") : null;
     return v_flex().w_full().rounded(14).border_1().border_color(this.focused ? alpha(t.accent, 0.55) : t.input).bg(t.surface)
       .when(this.focused, (e) => e.shadow_sm())
       .when(recoveries.length > 0, (e) => e.child(v_flex().px(8).pt(8).gap(4).children(recoveries)))
       .child(wrap)
       .when(quotes.length > 0, (e) => e.child(h_flex().px(12).pt(8).pb(2).gap(6).flex_wrap().children(quotes)))
       .when(chips.length > 0, (e) => e.child(h_flex().px(12).pb(6).gap(6).flex_wrap().children(chips)))
-      .child(h_flex().min_h(40).pl(10).pr(8).py(6).gap(8).items_end()
+      .child(h_flex().min_h(40).pl(10).pr(8).py(6).gap(6).items_end().flex_wrap()
         .border_t_1().border_color(alpha(t.border, 0.45))
         .child(h_flex().flex_1().min_w(0).items_center().child(c.footer ?? div()))
+        .when(Boolean(cancelEdit), (e) => e.child(cancelEdit))
+        .when(Boolean(sendNow), (e) => e.child(sendNow))
         .child(btn));
   }
 

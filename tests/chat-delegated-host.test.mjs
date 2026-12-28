@@ -655,7 +655,7 @@ test("a provider assistant error overrides a generic host error after acceptance
     { id: "assistant-fail-detail", kind: "assistant", text: "Started", streaming: false, stopReason: "error", error: "specific provider failure" },
   ]);
   await until(() => updates.some((update) => update.status === "failed"), "the assistant error update");
-  assert.deepEqual(updates.at(-1), { status: "failed", error: "specific provider failure" });
+  assert.deepEqual(updates.at(-1), { status: "failed", error: "specific provider failure", result: "Started" });
   host.close();
 });
 
@@ -907,6 +907,81 @@ test("a warm session's later run never steals the previous run's assistant resul
 
   const finished = updates.find(([id, update]) => id === "run-2" && update.status === "completed");
   assert.equal(finished[1].result, null, "a tool-only turn must not carry the previous turn's assistant answer");
+  host.close();
+});
+
+test("a completed Delegation Run returns every assistant segment after the final tool, not earlier progress", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  const sending = host.send({ runId: "run-final-segment", text: "inspect and answer" });
+  await until(() => request(runtime.link, "send", 0), "the final-segment send");
+  runtime.link.push([
+    { t: "res", id: request(runtime.link, "send", 0).id, ok: true, data: { disposition: "started" } },
+    { t: "patch", seq: 1, state: { phase: "working" }, upsert: [
+      { id: "user-final-segment", kind: "user", source: "composer", text: "inspect and answer", ts: 1 },
+      { id: "progress-before-tool", kind: "assistant", text: "I will inspect the repository.", streaming: false, ts: 2 },
+      { id: "tool-final-segment", kind: "tool", title: "Read files", status: "completed", ts: 3 },
+    ] },
+  ]);
+  await sending;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "answer-part-1", kind: "assistant", text: "The first answer paragraph.", blocks: [{ type: "markdown", text: "The first answer paragraph." }], streaming: false, ts: 4 },
+    { id: "answer-status", kind: "notice", level: "info", text: "Request finished", ts: 5 },
+    { id: "answer-part-2", kind: "assistant", text: "  The second answer paragraph.", streaming: false, ts: 6 },
+    { id: "tool-final-segment", kind: "tool", title: "Read files", status: "completed", ts: 3 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "run-final-segment" && update.status === "completed"), "the final answer to settle");
+  const completed = updates.find(([id, update]) => id === "run-final-segment" && update.status === "completed")[1];
+  assert.equal(completed.result, "The first answer paragraph.\n\n  The second answer paragraph.",
+    "late tool status refreshes do not reset the answer and Markdown indentation stays intact");
+  assert.equal(completed.blocks, undefined, "mixed rich and plain segments fall back to the complete Markdown body");
+  assert.equal(completed.result.includes("I will inspect"), false, "pre-tool progress never enters the result sent back to the parent");
+  host.close();
+});
+
+test("a Peek completion keeps the whole answer after the last tool and omits earlier progress", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-peek-tool", kind: "user", source: "composer", text: "Inspect and explain", ts: 1 },
+    { id: "peek-progress", kind: "assistant", text: "I will inspect first.", streaming: false, ts: 2 },
+    { id: "peek-tool", kind: "tool", title: "Read files", status: "completed", ts: 3 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "peek-answer-1", kind: "assistant", text: "First complete paragraph.", streaming: false, ts: 4 },
+    { id: "peek-status", kind: "notice", level: "info", text: "Still syncing", ts: 5 },
+    { id: "peek-answer-2", kind: "assistant", text: "Second complete paragraph.", streaming: false, ts: 6 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status === "completed"), "the Peek reply to settle");
+  const result = updates.find(([id, update]) => id === runId && update.status === "completed")[1].result;
+  assert.equal(result, "First complete paragraph.\n\nSecond complete paragraph.");
+  assert.equal(result.includes("I will inspect"), false);
+  host.close();
+});
+
+test("a Peek turn with no post-tool answer reports No final reply and keeps progress separate", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-no-final", kind: "user", source: "composer", text: "Inspect" },
+    { id: "progress-no-final", kind: "assistant", text: "I found a likely cause.", streaming: false },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "tool-no-final", kind: "tool", title: "Read", status: "completed" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === runId && update.status === "completed"), "the no-final turn to settle");
+  const settled = updates.find(([id, update]) => id === runId && update.status === "completed")[1];
+  assert.equal(settled.result, null, "progress is never sent as the Auto handoff result");
+  assert.equal(settled.noFinalReply, true);
+  assert.equal(settled.partial, "I found a likely cause.", "the last readable segment stays available to the timeline");
   host.close();
 });
 
@@ -1267,8 +1342,39 @@ test("a Peek turn the person aborts settles stopped, and its aborted reply is no
 
   const settled = updates.find(([id, update]) => id === runId && update.status);
   assert.equal(settled[1].status, "stopped");
+  assert.equal(settled[1].result, "Stopped halfway", "a stopped turn keeps its last readable assistant text with the stopped status");
   assert.equal(updates.some(([id, update]) => id === runId && update.status === "completed"), false,
     "an aborted reply must never become a successful result");
+  host.close();
+});
+
+test("Connection.stop settles a Peek turn once with its last readable text", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "user-stop-peek", kind: "user", source: "composer", text: "Long task", ts: 20 },
+    { id: "assistant-stop-peek", kind: "assistant", text: "The last readable paragraph.", streaming: true, ts: 21 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === null && update.externalTurn === "start"), "the Peek turn to start");
+  const runId = updates.find(([id, update]) => id === null && update.externalTurn === "start")[1].runId;
+  await until(() => updates.some(([id, update]) => id === runId && update.streamText), "the partial Peek answer");
+
+  const stopping = host.stop();
+  await until(() => request(runtime.link, "abort"), "the Peek abort request");
+  runtime.link.respond(request(runtime.link, "abort").id, { aborted: true });
+  await stopping;
+  const stopped = updates.filter(([id, update]) => id === runId && update.status === "stopped");
+  assert.equal(stopped.length, 1, "Stop settles the external run exactly once");
+  assert.equal(stopped[0][1].result, "The last readable paragraph.");
+
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "assistant-after-stop", kind: "assistant", text: "Late answer", streaming: false, ts: 22 },
+  ]);
+  assert.equal(updates.filter(([id, update]) => id === runId && update.status === "stopped").length, 1);
+  assert.equal(updates.some(([id, update]) => id === runId && update.status === "completed"), false,
+    "a late reply cannot reopen or advance the stopped external run");
   host.close();
 });
 

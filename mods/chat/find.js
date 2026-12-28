@@ -85,7 +85,7 @@ function addRunOccurrences(matches, query, run, field, value, location) {
       itemId: run.id,
       rowId: location.row.id,
       rowIndex: location.rowIndex,
-      expandKeys: [],
+      expandKeys: field === "reply" ? [`reply-folded:${run.id}`] : [],
       field,
       offset,
     });
@@ -131,6 +131,7 @@ export function findMatches(query, items, rows, runs = [], full = null) {
     addRunOccurrences(matches, needle, run, "prompt", run.text, turn.prompt);
     const reply = turn.reply ?? null;
     addRunOccurrences(matches, needle, run, "reply", run.result, reply);
+    addRunOccurrences(matches, needle, run, "reply", run.partial, reply);
     addRunOccurrences(matches, needle, run, "error", run.error, reply);
   }
   return matches;

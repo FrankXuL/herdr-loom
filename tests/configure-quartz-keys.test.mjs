@@ -76,6 +76,7 @@ test("a fresh install adds Herdr Loom find routes and leaves terminal and global
     assert.equal(first["layout:herdr-loom"]["cmd-w"], "wb-tabs.close_tab");
     assert.equal(first["layout:herdr-loom"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
+    assert.deepEqual(first["mod:wb-file-preview"], { "cmd-f": "wb-tabs.find_in_file" });
     assert.deepEqual(first["mod:chat"], { "cmd-f": "chat.find" });
     assert.deepEqual(first["mod:new-chat"], {
       "cmd-enter": "new-chat.split-right",
@@ -224,6 +225,7 @@ test("installing the new search key preserves a user override on the old chord",
 test("the repository baseline owns mod find bindings and all of its mod chords are synchronized", async () => {
   const baseline = await readJson(join(projectRoot, "keys.json"));
   assert.deepEqual(baseline["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
+  assert.deepEqual(baseline["mod:wb-file-preview"], { "cmd-f": "wb-tabs.find_in_file" });
   assert.deepEqual(baseline["mod:chat"], { "cmd-f": "chat.find" });
   assert.deepEqual(baseline["mod:new-chat"], {
     "cmd-enter": "new-chat.split-right",

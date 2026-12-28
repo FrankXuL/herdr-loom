@@ -17,6 +17,16 @@ function find(node, id) {
   return null;
 }
 
+function filePathKey(path, on) {
+  if (on != null || typeof path !== "string" || !path.startsWith("/") || (!path.includes("/./") && !path.endsWith("/."))) return path;
+  return path.split("/").filter((part) => part !== ".").join("/") || "/";
+}
+
+function sameFilePath(a, b, on) {
+  if (a === b || on != null) return a === b;
+  return filePathKey(a, on) === filePathKey(b, on);
+}
+
 const WARN_AT = 10; // percent left
 
 // Usage reset times drift by a fraction of a second between reads, so they're rounded.
@@ -77,6 +87,7 @@ export default class Tabs extends View {
         for (;;) {
           const c = await nextCommand();
           if (c === "new_space") this.newSpace(cx);
+          else if (c === "find_in_file") this.findInActiveFile();
           else if (c === "close_tab") cx.spawn(async (cx) => { await this.closer.closeActiveTab(); cx.notify(); });
           else if (c === "close_pane") cx.spawn(async (cx) => { await this.closer.closePane(null); cx.notify(); });
           else if (c === "close_request") cx.spawn(async (cx) => { await this.closer.tick(); cx.notify(); });
@@ -266,7 +277,6 @@ export default class Tabs extends View {
       if (next) setShared(FILETABS, next);
     }
     this.syncActive();
-    if (!this.pendingFind) this.pendingFind = new Map();
     const selectedSpace = activeSpace(), selectedTab = selectedSpace?.tabs.find((tab) => tab.active)?.id;
     for (const [uid, command] of this.pendingFind) {
       const entry = (shared(FILETABS) ?? {})[uid];
@@ -274,9 +284,9 @@ export default class Tabs extends View {
         this.pendingFind.delete(uid);
       } else if (selectedSpace?.id !== entry.space || selectedTab && selectedTab !== entry.tab) {
         this.pendingFind.delete(uid);
-      } else if (shared("ide.cursor")?.uid === uid) {
+      } else if (shared(CURSOR)?.uid === uid) {
         this.pendingFind.delete(uid);
-        setShared("ide.editor.cmd", { command, id: uid, at: `${Date.now()}-${Math.random()}` });
+        editorCommand(command, uid);
       }
     }
     const launch = shared("ide.launch");
@@ -290,15 +300,16 @@ export default class Tabs extends View {
     const space = all.find((x) => x.id === req.space) ?? activeSpace();
     if (!space || !req.path) return;
     const kind = req.kind ?? "file", ref = kind === "diff" || kind === "changes" ? req.ref ?? "" : "", on = req.on ?? null;
-    const view = kind === "file" && !req.line && req.view !== "source" && /\.(md|markdown|html?)$/i.test(req.path)
+    const path = filePathKey(req.path, on);
+    const view = kind === "file" && !req.line && req.view !== "source" && /\.(md|markdown|html?)$/i.test(path)
       ? "rendered" : "source";
-    const hit = Object.entries(reg).find(([, e]) => e.space === space.id && space.tabs.some((t) => t.id === e.tab) && e.kind === kind && (e.view ?? "source") === view && e.path === req.path && (e.ref ?? "") === ref && (e.on ?? null) === on);
+    const hit = Object.entries(reg).find(([, e]) => e.space === space.id && space.tabs.some((t) => t.id === e.tab) && e.kind === kind && (e.view ?? "source") === view && sameFilePath(e.path, path, on) && (e.ref ?? "") === ref && (e.on ?? null) === on);
     const sendAfterOpenCommand = (uid, opening = false) => {
       if (!req.afterOpenCommand) return;
       if (req.afterOpenCommand === "goto_line") { run("wb-titlebar.search-line"); return; }
-      const send = () => setShared("ide.editor.cmd", { command: req.afterOpenCommand, id: uid, at: `${Date.now()}-${Math.random()}` });
+      const send = () => editorCommand(req.afterOpenCommand, uid);
       if (opening && ["find", "find_replace"].includes(req.afterOpenCommand)) {
-        (this.pendingFind ??= new Map()).set(uid, req.afterOpenCommand);
+        this.pendingFind.set(uid, req.afterOpenCommand);
       }
       else send();
     };
@@ -309,7 +320,7 @@ export default class Tabs extends View {
       const found = Object.entries(currentReg).find(([, e]) => e.tab === targetTab && e.space === space.id);
       const currentSpace = spaces().find((s) => s.id === space.id);
       if (!found || !found[1].preview || currentDirty[found[0]] || !currentSpace?.tabs.some((t) => t.id === targetTab)) return;
-      if (sameRenderedFile && (found[1].view !== "rendered" || found[1].path !== req.path || (found[1].on ?? null) !== on)) return;
+      if (sameRenderedFile && (found[1].view !== "rendered" || !sameFilePath(found[1].path, path, on) || (found[1].on ?? null) !== on)) return;
       closed.add(targetTab);
       run("tab.close", { id: targetTab, confirmed: true });
     };
@@ -326,9 +337,9 @@ export default class Tabs extends View {
     }
     const prev = req.preview ? Object.entries(reg).find(([u, e]) => e.space === space.id && e.preview && !dirty[u] && space.tabs.some((t) => t.id === e.tab)) : null;
     const uid = `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const name = req.path.split("/").pop();
+    const name = path.split("/").pop();
     const label = kind === "changes" ? pageLabel(ref) : kind !== "diff" ? name : ref.startsWith("commit:") ? `${name} @${ref.slice(7, 14)}` : ref.startsWith("base:") ? `${name} ↔ ${ref.slice(5)}` : ref.startsWith("turn:") ? `${name} (agent turn)` : `${name} (diff)`;
-    const entry = { space: space.id, kind, view, path: req.path, on, rel: req.rel ?? null, root: req.root ?? null, ref, preview: Boolean(req.preview) };
+    const entry = { space: space.id, kind, view, path, on, rel: req.rel ?? null, root: req.root ?? null, ref, preview: Boolean(req.preview) };
     this.opening = true;
     cx.spawn(async (cx) => {
       try {
@@ -346,6 +357,30 @@ export default class Tabs extends View {
         closeRequestedPreview(made.tab);
       } catch (e) { notify({ title: `Could not open ${name}`, body: String(e.message ?? e), level: "error" }); }
       finally { this.opening = false; cx.notify(); }
+    });
+  }
+
+  findInActiveFile() {
+    const space = activeSpace();
+    const tab = space?.tabs.find((item) => item.active);
+    const hit = Object.entries(shared(FILETABS) ?? {}).find(([, entry]) => entry.space === space?.id && entry.tab === tab?.id);
+    if (!hit || hit[1].kind !== "file") return;
+    const [uid, entry] = hit;
+    if ((entry.view ?? "source") !== "rendered") {
+      editorCommand("find", uid);
+      return;
+    }
+    setShared(OPEN, {
+      space: entry.space,
+      kind: "file",
+      path: entry.path,
+      on: entry.on,
+      root: entry.root,
+      rel: entry.rel,
+      view: "source",
+      closeAfterOpenTab: entry.tab,
+      afterOpenCommand: "find",
+      at: `${Date.now()}-${Math.random()}`,
     });
   }
 

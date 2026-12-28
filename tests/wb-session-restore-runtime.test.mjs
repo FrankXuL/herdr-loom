@@ -28,11 +28,11 @@ function makeSnapshot(tabSpecs, { spaceId = "saved-space", spaceName = "Repo", f
   });
 }
 
-const filePane = (key, path = `/repo/${key}.txt`, paneId = `saved-${key}`) => ({
+const filePane = (key, path = `/repo/${key}.txt`, paneId = `saved-${key}`, on = null) => ({
   key,
   kind: "file",
   path,
-  on: null,
+  on,
   paneId,
 });
 
@@ -73,7 +73,7 @@ function makeHarness(initialState, {
   let nextSpace = 1, nextTab = 1, nextPane = 1, nextTerminal = 1;
   let failKey = failSplitOnce;
   let focusedPane = null;
-  const runCalls = [], writeCalls = [], prompts = [], errors = [];
+  const runCalls = [], writeCalls = [], prompts = [], errors = [], fileTabRegistrations = [];
   let closedPrompts = 0;
 
   const terminalArgv = (args) => {
@@ -118,12 +118,13 @@ function makeHarness(initialState, {
         name: tab.name ?? "",
         panes: (tab.panes ?? []).map((pane) => {
           const provider = pane.agent ?? terminals.find((terminal) => terminal.address === pane.terminal)?.program?.key;
-          const kind = pane.mod === "ide-editor" ? "file" : pane.mod === "chat" ? "chat" : provider ? "agent" : "terminal";
+          const isFile = pane.mod === "ide-editor" || pane.mod === "wb-file-preview";
+          const kind = isFile ? "file" : pane.mod === "chat" ? "chat" : provider ? "agent" : "terminal";
           return {
             key: pane.props?.restoreKey ?? pane.content?.props?.restoreKey ?? `current:${pane.pane}`,
             kind,
             paneId: pane.pane,
-            ...(pane.mod === "ide-editor" ? { path: pane.props?.path, on: pane.props?.on ?? null } : {}),
+            ...(isFile ? { path: pane.props?.path, on: pane.props?.on ?? null } : {}),
             ...(pane.mod === "chat" ? { chat: pane.props?.chat, provider: pane.props?.provider, cwd: pane.props?.cwd } : {}),
             ...(kind === "agent" ? {
               agent: pane.agent ?? (provider === "claude-code" ? "claude" : provider),
@@ -206,6 +207,7 @@ function makeHarness(initialState, {
     spaces: () => structuredClone(spaces),
     panes: () => structuredClone(panes),
     terminals: () => structuredClone(terminals),
+    registerFileTab: (entry) => fileTabRegistrations.push(structuredClone(entry)),
     launchArgv: async (cwd, argv) => ["node", "--no-warnings", "launch-cwd.mjs", cwd, "--", ...argv],
     run: async (command, args) => {
       const call = { command, args: structuredClone(args ?? {}) };
@@ -282,6 +284,7 @@ function makeHarness(initialState, {
     writeCalls,
     prompts,
     errors,
+    fileTabRegistrations,
     localStorage,
     get durable() { return structuredClone(durable); },
     get spaces() { return structuredClone(spaces); },
@@ -310,6 +313,50 @@ test("reload leaves a live workspace quiet", async () => {
   assert.equal(result.ready, true);
   assert.equal(current.prompts.length, 0);
   assert.deepEqual(current.runCalls, []);
+});
+
+test("split restore uses wb-file-preview for inline files and carries remote identity and restoreKey", async () => {
+  const saved = makeSnapshot([{
+    id: "tab-1",
+    name: "Files",
+    panes: [
+      filePane("readme", "/repo/README.md", "saved-readme", "remote-host"),
+      filePane("plain", "/repo/plain.txt"),
+    ],
+  }]);
+  const current = makeHarness(saved);
+
+  await current.driver.start();
+  const result = await current.driver.restore();
+
+  assert.equal(result.ok, true, JSON.stringify(result.failed?.map(({ key, error }) => ({ key, message: error?.message })) ?? result));
+  const splitCalls = current.runCalls.filter(({ command }) => command === "pane.split");
+  const previewCall = splitCalls.find(({ args }) => args.props?.path === "/repo/README.md");
+  const ordinaryCall = splitCalls.find(({ args }) => args.props?.path === "/repo/plain.txt");
+  assert.ok(previewCall);
+  assert.equal(previewCall.args.mod, "wb-file-preview");
+  assert.deepEqual(previewCall.args.props, {
+    uid: previewCall.args.props.uid,
+    space: "actual-space-1",
+    kind: "file",
+    path: "/repo/README.md",
+    on: "remote-host",
+    restoreKey: "readme",
+  });
+  assert.match(previewCall.args.props.uid, /^restore-/);
+  assert.deepEqual(current.fileTabRegistrations, [{
+    uid: previewCall.args.props.uid,
+    tab: current.panes.find((pane) => pane.props?.restoreKey === "readme")?.tab,
+    space: "actual-space-1",
+    kind: "file",
+    path: "/repo/README.md",
+    on: "remote-host",
+    preview: false,
+  }]);
+  assert.ok(ordinaryCall);
+  assert.equal(ordinaryCall.args.mod, "ide-editor");
+  assert.equal(ordinaryCall.args.props.restoreKey, "plain");
+  assert.equal(current.panes.find((pane) => pane.props?.restoreKey === "readme")?.mod, "wb-file-preview");
 });
 
 test("cold split workspace restores each pane once", async () => {

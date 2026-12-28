@@ -1,5 +1,6 @@
 import {
   detectRecoveryPlan,
+  fileModForPath,
   normalizeSnapshot,
   providerForTerminal,
   providerSessionId,
@@ -11,6 +12,12 @@ const ALIASES_KEY = "wb-session-restore.ids";
 
 const string = (value) => typeof value === "string" && value.length ? value : null;
 const uniq = (values) => [...new Set((values ?? []).filter((value) => typeof value === "string" && value))];
+const isFileMod = (mod) => mod === "ide-editor" || mod === "wb-file-preview";
+
+function matchesFilePane(candidate, target) {
+  return isFileMod(candidate?.mod) && candidate?.props?.path === target.path
+    && (candidate.props?.on ?? null) === (target.on ?? null);
+}
 
 function parseJson(value, fallback = null) {
   try { return JSON.parse(value); } catch { return fallback; }
@@ -437,11 +444,11 @@ export function createSessionRestoreDriver(api = {}) {
       if (leaf.props?.restoreKey === action.key) return true;
       if (target.paneId && leaf.paneId === target.paneId) {
         if (target.kind === "chat") return leaf.mod === "chat" && leaf.props?.chat === target.chat;
-        if (target.kind === "file") return leaf.mod === "ide-editor" && leaf.props?.path === target.path && (leaf.props?.on ?? null) === (target.on ?? null);
+        if (target.kind === "file") return matchesFilePane(leaf, target);
         if (target.terminal) return leaf.terminal === target.terminal;
       }
       if (target.kind === "chat") return leaf.mod === "chat" && leaf.props?.chat === target.chat;
-      if (target.kind === "file") return leaf.mod === "ide-editor" && leaf.props?.path === target.path && (leaf.props?.on ?? null) === (target.on ?? null);
+      if (target.kind === "file") return matchesFilePane(leaf, target);
       if (target.terminal) return leaf.terminal === target.terminal;
       return false;
     });
@@ -508,11 +515,11 @@ export function createSessionRestoreDriver(api = {}) {
       if (candidate.spaceId !== expectedSpace || candidate.tabId !== expectedTab) return false;
       if (saved.pane.paneId && candidate.paneId === saved.pane.paneId) {
         if (saved.pane.kind === "chat") return candidate.mod === "chat" && candidate.props?.chat === saved.pane.chat;
-        if (saved.pane.kind === "file") return candidate.mod === "ide-editor" && candidate.props?.path === saved.pane.path && (candidate.props?.on ?? null) === (saved.pane.on ?? null);
+        if (saved.pane.kind === "file") return matchesFilePane(candidate, saved.pane);
         if (saved.pane.terminal) return candidate.terminal === saved.pane.terminal;
       }
       if (saved.pane.kind === "chat") return candidate.mod === "chat" && candidate.props?.chat === saved.pane.chat;
-      if (saved.pane.kind === "file") return candidate.mod === "ide-editor" && candidate.props?.path === saved.pane.path && (candidate.props?.on ?? null) === (saved.pane.on ?? null);
+      if (saved.pane.kind === "file") return matchesFilePane(candidate, saved.pane);
       return Boolean(saved.pane.terminal && candidate.terminal === saved.pane.terminal);
     });
     return leaf?.paneId ?? null;
@@ -537,7 +544,7 @@ export function createSessionRestoreDriver(api = {}) {
       ...common, mod: "chat", props: { ...args.props, restoreKey: action.key },
     };
     if (action.pane.kind === "file") return {
-      ...common, mod: "ide-editor", props: { ...args.props, ...(actualSpaceId ? { space: actualSpaceId } : {}), restoreKey: action.key },
+      ...common, mod: fileModForPath(action.pane.path), props: { ...args.props, ...(actualSpaceId ? { space: actualSpaceId } : {}), restoreKey: action.key },
     };
     if (["agent", "terminal"].includes(action.pane.kind)) return { ...common, argv: await terminalArgv(args.argv) };
     if (Array.isArray(args.argv)) return { ...common, argv: args.argv };
@@ -574,7 +581,7 @@ export function createSessionRestoreDriver(api = {}) {
           folder: action.pane.cwd || action.folder || sourceSpace?.folder || undefined,
           ...(Array.isArray(args.argv) ? { argv: args.argv } : {}),
           ...(action.pane.kind === "chat" ? { mod: "chat", props: { ...(args.props ?? {}), restoreKey: action.key } } : {}),
-          ...(action.pane.kind === "file" ? { mod: "ide-editor", props: { ...(args.props ?? {}), space: actualSpaceId, restoreKey: action.key } } : {}),
+          ...(action.pane.kind === "file" ? { mod: fileModForPath(action.pane.path), props: { ...(args.props ?? {}), space: actualSpaceId, restoreKey: action.key } } : {}),
           focus: false,
         },
       },
@@ -586,6 +593,24 @@ export function createSessionRestoreDriver(api = {}) {
     if (!space) return null;
     const tab = currentTab(space, targetTabId, name);
     return tab ? { space, tab } : null;
+  }
+
+  function registerFileTab(action, spaceId, tabId, paneId = null, current = inventory) {
+    if (action.pane.kind !== "file" || fileModForPath(action.pane.path) !== "wb-file-preview") return;
+    const currentLeaf = paneId ? currentLayoutLeaves(current?.currentSpaces ?? [])
+      .find((leaf) => leaf.paneId === paneId && leaf.spaceId === spaceId && leaf.tabId === tabId) : null;
+    if (currentLeaf && currentLeaf.mod !== "wb-file-preview") return;
+    const uid = string(currentLeaf?.props?.uid) ?? string(action.command?.args?.props?.uid);
+    if (!uid || !spaceId || !tabId || typeof api.registerFileTab !== "function") return;
+    api.registerFileTab({
+      uid,
+      tab: tabId,
+      space: spaceId,
+      kind: "file",
+      path: string(currentLeaf?.props?.path) ?? action.pane.path,
+      on: currentLeaf?.props?.on ?? action.pane.on ?? null,
+      preview: false,
+    });
   }
 
   async function createTab(action, actualSpaceId, sourceSnapshot = state, { remember = true } = {}) {
@@ -641,7 +666,7 @@ export function createSessionRestoreDriver(api = {}) {
       const terminals = getTerminals();
       const match = candidates.find((pane) => {
         if (action.pane.kind === "chat") return pane.mod === "chat";
-        if (action.pane.kind === "file") return pane.mod === "ide-editor";
+        if (action.pane.kind === "file") return pane.mod === fileModForPath(action.pane.path);
         if (action.pane.kind === "agent") {
           if (!pane.terminal) return false;
           const t = terminals.find((item) => item.address === pane.terminal);
@@ -787,12 +812,14 @@ export function createSessionRestoreDriver(api = {}) {
       current = await refresh(sourceSnapshot);
       const before = new Set();
       const pane = await waitAndClean(action, actualTabId, before);
+      registerFileTab(action, actualSpaceId, actualTabId);
       maps.keys.set(action.key, pane.pane);
       return { pane: pane.pane, tab: actualTabId };
     }
 
     const existing = findCurrentPaneByKey(action, current, sourceSnapshot);
     if (existing) {
+      registerFileTab(action, actualSpaceId, actualTabId, existing, current);
       maps.keys.set(action.key, existing);
       return { pane: existing, tab: actualTabId, alreadyPresent: true };
     }
@@ -818,6 +845,7 @@ export function createSessionRestoreDriver(api = {}) {
         try { await api.run("tab.close", { id: createdSpace.tab?.id, confirmed: true }); } catch {}
       }
       const pane = await waitAndClean(action, actualTabId, new Set());
+      registerFileTab(action, actualSpaceId, actualTabId);
       maps.keys.set(action.key, pane.pane);
       return { pane: pane.pane, tab: actualTabId };
     }
@@ -827,6 +855,7 @@ export function createSessionRestoreDriver(api = {}) {
     if (placeholderPane && placeholderPane.pane !== pane.pane) {
       if (await closeCreatedPlaceholder(placeholderPane, actualTabId)) forgetPlaceholder(action);
     }
+    registerFileTab(action, actualSpaceId, actualTabId);
     maps.keys.set(action.key, pane.pane);
     return { pane: pane.pane, tab: actualTabId };
   }

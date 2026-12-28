@@ -5,6 +5,7 @@ import { captureInventory } from "./inventory.js";
 import { createSessionRestoreDriver, SNAPSHOT_INTERVAL_MS } from "./runtime.mjs";
 import * as fs from "fs/promises";
 
+const FILETABS = "ide.filetabs";
 const oneLine = (value, max = 180) => {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
@@ -90,6 +91,11 @@ export default class SessionRestore extends View {
       spaces,
       panes,
       terminals,
+      registerFileTab: ({ uid, ...entry }) => {
+        if (typeof uid !== "string" || !uid) return;
+        const current = shared(FILETABS) ?? {};
+        setShared(FILETABS, { ...current, [uid]: { ...(current[uid] ?? {}), ...entry } });
+      },
       sleep: (ms) => cx.sleep(ms),
       localStorage: storage,
       onPrompt: (plan, snapshot) => {

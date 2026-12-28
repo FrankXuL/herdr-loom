@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeSnapshot, restoreCommand } from "../mods/wb-session-restore/state.js";
+import { createSnapshot, detectRecoveryPlan, normalizeSnapshot, restoreCommand } from "../mods/wb-session-restore/state.js";
 
 const providerCases = [
   {
@@ -73,4 +73,78 @@ test("Pi agents and legacy provider terminals keep using the session file when b
     sessionId: explicitId,
   };
   assert.deepEqual(restoreCommand(terminal).args.argv, ["pi", "--session", sessionFile]);
+});
+
+test("workspace snapshots capture wb-file-preview panes with local or remote file identity", () => {
+  const snapshot = createSnapshot({
+    spaces: [{
+      id: "space", name: "Repo", folder: "/repo", machine: "remote-host", active: true,
+      tabs: [{ id: "tab", name: "README" }],
+    }],
+    paneTrees: {
+      tab: {
+        type: "block",
+        id: "preview-pane",
+        content: {
+          mod: "wb-file-preview",
+          props: { uid: "preview-uid", space: "space", kind: "file", path: "/repo/README.md", on: "remote-host" },
+        },
+      },
+    },
+  });
+
+  assert.equal(snapshot.spaces[0].tabs[0].panes.length, 1);
+  assert.deepEqual(snapshot.spaces[0].tabs[0].panes[0], {
+    key: "space/tab:0",
+    kind: "file",
+    paneId: "preview-pane",
+    layoutPath: [],
+    path: "/repo/README.md",
+    on: "remote-host",
+  });
+});
+
+test("file restore commands choose inline previews for legacy and current snapshots", () => {
+  for (const path of ["/repo/README.md", "/repo/guide.markdown", "/repo/page.html", "/repo/page.htm"]) {
+    const command = restoreCommand({ key: path, kind: "file", path, on: "remote-host" }, { spaceId: "new-space" });
+    assert.equal(command.kind, "tab.new");
+    assert.equal(command.args.mod, "wb-file-preview");
+    assert.deepEqual(command.args.props, {
+      uid: command.args.props.uid,
+      space: "new-space",
+      kind: "file",
+      path,
+      on: "remote-host",
+      restoreKey: path,
+    });
+    assert.match(command.args.props.uid, /^restore-/);
+    assert.equal(restoreCommand({ key: path, kind: "file", path, on: "remote-host" }, { spaceId: "new-space" }).args.props.uid, command.args.props.uid);
+  }
+
+  const ordinary = restoreCommand({ key: "plain", kind: "file", path: "/repo/plain.txt" });
+  assert.equal(ordinary.args.mod, "ide-editor");
+  assert.equal(ordinary.args.props.restoreKey, "plain");
+});
+
+test("an open preview with the same path and remote identity is treated as already present", () => {
+  const saved = normalizeSnapshot({
+    v: 1,
+    savedAt: 1,
+    activeSpaceId: "space",
+    spaces: [{
+      id: "space", folder: "/repo", machine: "remote-host", active: true, activeTabId: "tab",
+      tabs: [{ id: "tab", panes: [{ key: "file", kind: "file", path: "/repo/README.md", on: "remote-host" }] }],
+    }],
+  });
+  const current = [{
+    id: "space", folder: "/repo", machine: "remote-host",
+    tabs: [{ id: "tab", panes: [{
+      pane: "preview-pane", mod: "wb-file-preview",
+      props: { uid: "preview-uid", kind: "file", path: "/repo/README.md", on: "remote-host" },
+    }] }],
+  }];
+
+  const plan = detectRecoveryPlan(saved, current, []);
+  assert.equal(plan.eligible, false);
+  assert.deepEqual(plan.skipped, [{ key: "file", reason: "already-present" }]);
 });

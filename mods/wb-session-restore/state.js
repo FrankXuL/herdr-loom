@@ -6,6 +6,12 @@ export const STATE_VERSION = 1;
 const object = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : null;
 const text = (value) => typeof value === "string" && value.length ? value : null;
 const positiveInt = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+const isFileMod = (mod) => mod === "ide-editor" || mod === "wb-file-preview";
+
+/** Pick the workbench mod that opens a restorable file path. */
+export function fileModForPath(path) {
+  return /\.(?:md|markdown|html?)$/i.test(text(path) ?? "") ? "wb-file-preview" : "ide-editor";
+}
 
 const registryRows = (registry) => Array.isArray(registry) ? registry : registry && typeof registry === "object" ? Object.values(registry) : [];
 
@@ -312,7 +318,8 @@ function snapshotPaneForLeaf({ node, spaceId, tabId, path, panes, terminals, cha
       ...(processes.length ? { processes } : {}),
     };
   }
-  if (content.mod === "ide-editor") {
+  const mod = text(content.mod) ?? text(meta.mod);
+  if (isFileMod(mod)) {
     const pathValue = text(props.path) ?? text(meta.path);
     return pathValue ? { key, kind: "file", paneId: text(node?.id), layoutPath: path, path: pathValue, on: text(props.on) ?? on } : null;
   }
@@ -520,7 +527,7 @@ function matchesPaneIdentity(pane, targetPane) {
   const mod = currentMod(pane);
   const props = currentProps(pane);
   if (targetPane.kind === "chat") return mod === "chat" && props.chat === targetPane.chat;
-  if (targetPane.kind === "file") return mod === "ide-editor" && props.path === targetPane.path && (props.on ?? null) === (targetPane.on ?? null);
+  if (targetPane.kind === "file") return isFileMod(mod) && props.path === targetPane.path && (props.on ?? null) === (targetPane.on ?? null);
   if (targetPane.kind === "agent" || targetPane.kind === "terminal") {
     if (mod) return false;
     const expectedAddress = text(targetPane.terminal) ?? text(targetPane.process?.terminal);
@@ -693,7 +700,7 @@ export function restoreCommand(paneValue, { spaceId = null, name = null, command
     return {
       kind: "tab.new",
       key: pane.key,
-      args: { ...common, mod: "ide-editor", props: { uid, space: spaceId, kind: "file", path: pane.path, on: pane.on ?? null, restoreKey: pane.key } },
+      args: { ...common, mod: fileModForPath(pane.path), props: { uid, space: spaceId, kind: "file", path: pane.path, on: pane.on ?? null, restoreKey: pane.key } },
     };
   }
   const cwd = pane.cwd;

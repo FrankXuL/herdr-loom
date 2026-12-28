@@ -1,4 +1,4 @@
-"""Prepare and commit Quartz layout and key changes."""
+"""Prepare and commit Herdr Loom layout and key changes."""
 
 import json
 import os
@@ -75,7 +75,7 @@ def write_stage(path, value):
 
 
 def prepare(repo, app, stage):
-    layout = read_json(repo / "layouts" / "quartz.json")
+    layout = read_json(repo / "layouts" / "herdr-loom.json")
 
     keys = read_json(app / "keys.json")
     base_keys = read_json(repo / "keys.json")
@@ -87,19 +87,18 @@ def prepare(repo, app, stage):
             keys[section] = {**bindings, **user_bindings}
 
     existing_quartz = keys.get("layout:quartz", {})
-    base_quartz = base_keys["layout:quartz"]
+    existing_loom = keys.get("layout:herdr-loom", {})
+    base_loom = base_keys["layout:herdr-loom"]
 
-    # Keep Quartz-specific user bindings while dropping obsolete defaults
-    # (including legacy herdr-nvim bindings) unless customized by the user.
-    custom = {}
-    for chord, command in existing_quartz.items():
-        if chord in LEGACY_QUARTZ_KEYS and command == LEGACY_QUARTZ_KEYS[chord]:
-            continue
-        if chord in base_quartz and command == base_quartz[chord]:
-            continue
-        custom[chord] = command
-
-    keys["layout:quartz"] = {**base_quartz, **custom}
+    old_custom = {
+        chord: command
+        for chord, command in existing_quartz.items()
+        if not (
+            chord in LEGACY_QUARTZ_KEYS and command == LEGACY_QUARTZ_KEYS[chord]
+        ) and not (chord in base_loom and command == base_loom[chord])
+    } if isinstance(existing_quartz, dict) else {}
+    new_custom = existing_loom if isinstance(existing_loom, dict) else {}
+    keys["layout:herdr-loom"] = {**base_loom, **old_custom, **new_custom}
 
     sys.path.insert(0, str(repo / "scripts"))
     from quartz_runtime import ensure_runtime
@@ -132,7 +131,7 @@ def replace_following_symlink(path, staged):
 
 
 def commit(app, stage):
-    replace_following_symlink(app / "layouts" / "quartz.json", stage / "layout.json")
+    replace_following_symlink(app / "layouts" / "herdr-loom.json", stage / "layout.json")
     replace_following_symlink(app / "keys.json", stage / "keys.json")
     replace_following_symlink(app / "programs.json", stage / "programs.json")
     # Silently clear legacy optional-integration state after both config files succeed;

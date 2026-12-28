@@ -1,5 +1,5 @@
 {
-  "layout:quartz": {
+  "layout:herdr-loom": {
     "cmd-f": "wb-titlebar.noop",
     "cmd-p": "wb-titlebar.search-files",
     "cmd-s": "ide-editor.save",

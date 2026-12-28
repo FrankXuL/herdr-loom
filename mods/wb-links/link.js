@@ -1,7 +1,7 @@
 // Quartz owns this handler so its editor path works without changing ide-editor,
 // which remains the handler for the separate ide layout.
 import { exec, setShared, shared } from "herdr";
-import { absolutePath, fileOpenRequest, localFileUriCandidates } from "./request.js";
+import { absolutePath, fileOpenRequest, isLoomLayout, localFileUriCandidates } from "./request.js";
 
 const inspectPath = async (path, on) => {
   const result = await exec("sh", ["-c", 'if [ -f "$1" ]; then printf f; elif [ -d "$1" ]; then printf d; fi', "link", path], { on }).catch(() => null);
@@ -9,7 +9,7 @@ const inspectPath = async (path, on) => {
 };
 
 export async function handleLink({ link, source }) {
-  if (shared("layout") !== "quartz" || link.kind !== "file") return "pass";
+  if (!isLoomLayout(shared("layout")) || link.kind !== "file") return "pass";
 
   let path = link.path;
   let line = link.line;

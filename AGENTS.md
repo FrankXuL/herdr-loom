@@ -1,7 +1,7 @@
 # Herdr Loom (FrankXuL/herdr-loom) — Agent Notes
 
 A multi-project workbench layout and native multi-agent Chat suite for Herdr.
-The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while the internal layout ID, theme names (`quartz-light` / `quartz-dark`), keybinding namespace (`layout:quartz`), and install scripts (`scripts/install-quartz.sh`, `scripts/configure-quartz.py`) intentionally keep the `quartz` identifier for backwards compatibility with existing Herdr installs — **do not** rename internal `quartz` IDs unless explicitly asked.
+The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), and its layout ID and keybinding namespace are `herdr-loom` (`layouts/herdr-loom.json`, `layout:herdr-loom`). Theme names (`quartz-light` / `quartz-dark`), install scripts (`scripts/install-quartz.sh`, `scripts/configure-quartz.py`), and provider/runtime storage names retain `quartz` for compatibility. **Do not rename remaining internal `quartz` IDs unless explicitly asked.**
 
 ## Domain language & ADRs
 
@@ -26,7 +26,7 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), while t
 - `mods/usage-meter/` — Adapted bottom-left provider quota meter and live routing.
 - `mods/ide-*` — Shared upstream `herdr-ide` editor, diff, branch, worktree, outline, and space mods.
 - `runtime/providers/`, `runtime/herdr-chat/` — Unified provider registry (`builtin.json`), history path resolvers, ACP adapter, and bundled host runtime.
-- `layouts/`, `themes/`, `keys.json`, `scripts/` — `quartz` layout definition, light/dark themes, keybindings, and installer/configurator scripts.
+- `layouts/`, `themes/`, `keys.json`, `scripts/` — Herdr Loom layout definition, light/dark themes, keybindings, and installer/configurator scripts.
 - `docs/`, `tests/` — ADRs, agent docs, dev notes, and Node/Python automated test suites.
 
 ## Verification & git hygiene

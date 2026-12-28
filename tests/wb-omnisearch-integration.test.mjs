@@ -148,11 +148,11 @@ test("live exact lookup resolves the requested provider and session ref", async 
   assert.equal(sessions[0].pane, "chat-pane");
 });
 
-test("Quartz layout binds Omni Search without changing other shortcuts", async () => {
+test("Herdr Loom binds Omni Search without changing other shortcuts", async () => {
   const keys = JSON.parse(await readFile(new URL("../keys.json", import.meta.url), "utf8"));
 
-  assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "wb-titlebar.search-live");
-  assert.equal(keys["layout:quartz"]["cmd-shift-f"], "wb-titlebar.search-content");
+  assert.equal(keys["layout:herdr-loom"]["ctrl-shift-f"], "wb-titlebar.search-live");
+  assert.equal(keys["layout:herdr-loom"]["cmd-shift-f"], "wb-titlebar.search-content");
   assert.deepEqual(Object.fromEntries(Object.entries(keys).filter(([key]) => key.startsWith("mod:"))), {
     "mod:ide-editor": { "cmd-f": "ide-editor.find" },
     "mod:chat": { "cmd-f": "chat.find" },
@@ -163,11 +163,12 @@ test("Quartz layout binds Omni Search without changing other shortcuts", async (
   });
 });
 
-test("Quartz installs search through the wb-search package with its CLI payload", async () => {
+test("Herdr Loom installs search through the wb-search package with its CLI payload", async () => {
   const installer = await readFile(new URL("../scripts/install-quartz.sh", import.meta.url), "utf8");
   const newModules = /^NEW="([^"]+)"/m.exec(installer)?.[1]?.split(/\s+/) ?? [];
 
   assert.ok(newModules.includes("wb-search"));
+  assert.ok(newModules.includes("wb-file-preview"));
   assert.ok(!newModules.includes("wb-omnisearch"));
 
   for (const file of ["mod.json", "main.js", "common.js", "score.js", "sessions.js", "indexer.mjs", "live.mjs", "omnisearch-cli.mjs"]) {

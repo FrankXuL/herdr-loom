@@ -1,6 +1,6 @@
 # Herdr Loom
 
-A multi-project workbench layout (installed under the `quartz` layout ID) and native multi-agent chat experience for Herdr, supporting both single-owner chats with background delegations and peer multi-agent group chats.
+A multi-project workbench layout (registered under the `herdr-loom` layout ID) and native multi-agent chat experience for Herdr, supporting both single-owner chats with background delegations and peer multi-agent group chats.
 
 ## Language
 

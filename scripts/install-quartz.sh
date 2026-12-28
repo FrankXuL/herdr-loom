@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs the Quartz layout: its wb-* mods, the shared provider registry, bundled upstream
+# Installs the Herdr Loom layout: its wb-* mods, the shared provider registry, bundled upstream
 # mods and the editor mods it builds on (both added only when missing), layout, themes and keys.
-# The frame is Quartz's own (wb-*); the other mods remain upstream-owned.
+# The frame is maintained here (`wb-*`); the other mods remain upstream-owned.
 #
 #   scripts/install-quartz.sh
 #   HERDR_APP_HOME=... scripts/install-quartz.sh
@@ -9,7 +9,7 @@ set -eu
 
 APP="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-home wb-tab-menu wb-search wb-commands wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links usage-meter"
+NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-home wb-tab-menu wb-search wb-commands wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links wb-file-preview usage-meter"
 SHARED="ide-explorer ide-editor ide-editor-menu ide-changes ide-fileops ide-outline ide-branches ide-worktrees ide-spaces"
 
 usage() {
@@ -65,6 +65,6 @@ python3 "$REPO/scripts/configure-quartz.py" commit "$APP" "$STAGE"
 rm -rf "$STAGE"
 trap - EXIT HUP INT TERM
 
-echo "installed: $(echo $NEW | wc -w | tr -d ' ') Quartz mods, $(echo $SHARED | wc -w | tr -d ' ') shared mods, layouts/quartz.json, layout:quartz keys"
-echo "switch to it:  herdr-app do layout.switch '{\"name\":\"quartz\"}'"
-echo "other layouts in Herdr are untouched; this pack only adds quartz"
+echo "installed: $(echo $NEW | wc -w | tr -d ' ') Herdr Loom mods, $(echo $SHARED | wc -w | tr -d ' ') shared mods, layouts/herdr-loom.json, layout:herdr-loom keys"
+echo "switch to it:  herdr-app do layout.switch '{\"name\":\"herdr-loom\"}'"
+echo "any existing Quartz layout remains available; other Herdr layouts are untouched"

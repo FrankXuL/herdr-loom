@@ -33,7 +33,7 @@ async function scratchConfig(initialKeys) {
   await mkdir(join(repo, "layouts"), { recursive: true });
   await mkdir(join(app, "layouts"), { recursive: true });
   await copyFile(join(projectRoot, "keys.json"), join(repo, "keys.json"));
-  await copyFile(join(projectRoot, "layouts", "quartz.json"), join(repo, "layouts", "quartz.json"));
+  await copyFile(join(projectRoot, "layouts", "herdr-loom.json"), join(repo, "layouts", "herdr-loom.json"));
   await copyFile(configure, join(repo, "scripts", "configure-quartz.py"));
   await writeFile(join(repo, "scripts", "quartz_runtime.py"), [
     "def ensure_runtime(app_home, selected, repo_root=None):",
@@ -64,7 +64,7 @@ async function dispose(fixture) {
   await rm(fixture.root, { recursive: true, force: true });
 }
 
-test("a fresh install adds Quartz find routes and leaves terminal and global bindings intact", async () => {
+test("a fresh install adds Herdr Loom find routes and leaves terminal and global bindings intact", async () => {
   const initialKeys = {
     global: { "cmd-f": "app.palette", "cmd-q": "app.quit" },
     terminal: { "cmd-f": "terminal.search", "cmd-c": "terminal.copy" },
@@ -72,9 +72,9 @@ test("a fresh install adds Quartz find routes and leaves terminal and global bin
   const fixture = await scratchConfig(initialKeys);
   try {
     const first = await installKeys(fixture);
-    assert.equal(first["layout:quartz"]["cmd-f"], "wb-titlebar.noop");
-    assert.equal(first["layout:quartz"]["cmd-w"], "wb-tabs.close_tab");
-    assert.equal(first["layout:quartz"]["cmd-shift-w"], "wb-tabs.close_pane");
+    assert.equal(first["layout:herdr-loom"]["cmd-f"], "wb-titlebar.noop");
+    assert.equal(first["layout:herdr-loom"]["cmd-w"], "wb-tabs.close_tab");
+    assert.equal(first["layout:herdr-loom"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], { "cmd-f": "ide-editor.find" });
     assert.deepEqual(first["mod:chat"], { "cmd-f": "chat.find" });
     assert.deepEqual(first["mod:new-chat"], {
@@ -91,7 +91,52 @@ test("a fresh install adds Quartz find routes and leaves terminal and global bin
   }
 });
 
-test("a legacy install preserves custom cmd-f bindings and supplements missing defaults", async () => {
+test("a fresh install uses the Herdr Loom layout key scope", async () => {
+  const fixture = await scratchConfig({
+    global: { "cmd-q": "app.quit" },
+    terminal: { "cmd-f": "terminal.search" },
+  });
+  try {
+    const keys = await installKeys(fixture);
+    assert.equal(keys["layout:herdr-loom"]["cmd-f"], "wb-titlebar.noop");
+    assert.equal(keys["layout:herdr-loom"]["cmd-i"], "mod.open:new-chat");
+    assert.equal(Object.hasOwn(keys, "layout:quartz"), false);
+  } finally {
+    await dispose(fixture);
+  }
+});
+
+test("new layout overrides win when migrating custom bindings from the old layout scope", async () => {
+  const oldBindings = {
+    "cmd-p": "user.old.search",
+    "cmd-i": "user.old.new-chat",
+    "cmd-shift-m": "user.old.mark",
+    "cmd-shift-e": "wb-tools.files",
+  };
+  const fixture = await scratchConfig({
+    "layout:quartz": oldBindings,
+    "layout:herdr-loom": {
+      "cmd-p": "user.new.search",
+      "cmd-i": "mod.open:new-chat",
+      "cmd-g": "user.new.git",
+    },
+  });
+  try {
+    const keys = await installKeys(fixture);
+    assert.deepEqual(keys["layout:quartz"], oldBindings);
+    assert.deepEqual(keys["layout:herdr-loom"], {
+      ...JSON.parse(await readFile(join(fixture.repo, "keys.json"), "utf8"))["layout:herdr-loom"],
+      "cmd-p": "user.new.search",
+      "cmd-i": "mod.open:new-chat",
+      "cmd-shift-m": "user.old.mark",
+      "cmd-g": "user.new.git",
+    });
+  } finally {
+    await dispose(fixture);
+  }
+});
+
+test("an old layout keeps its bindings and migrates custom chords to Herdr Loom", async () => {
   const initialKeys = {
     global: { "cmd-f": "user.global.find", "cmd-q": "app.quit" },
     terminal: { "cmd-f": "terminal.search", "cmd-c": "terminal.copy" },
@@ -110,11 +155,12 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
   const fixture = await scratchConfig(initialKeys);
   try {
     const first = await installKeys(fixture);
-    assert.equal(first["layout:quartz"]["cmd-f"], "terminal.search");
-    assert.equal(first["layout:quartz"]["cmd-p"], "user.quartz.files");
-    assert.equal(first["layout:quartz"]["cmd-shift-m"], "user.quartz.mark");
-    assert.equal(first["layout:quartz"]["cmd-w"], "user.quartz.close");
-    assert.equal(first["layout:quartz"]["cmd-shift-w"], "wb-tabs.close_pane");
+    assert.deepEqual(first["layout:quartz"], initialKeys["layout:quartz"]);
+    assert.equal(first["layout:herdr-loom"]["cmd-f"], "terminal.search");
+    assert.equal(first["layout:herdr-loom"]["cmd-p"], "user.quartz.files");
+    assert.equal(first["layout:herdr-loom"]["cmd-shift-m"], "user.quartz.mark");
+    assert.equal(first["layout:herdr-loom"]["cmd-w"], "user.quartz.close");
+    assert.equal(first["layout:herdr-loom"]["cmd-shift-w"], "wb-tabs.close_pane");
     assert.deepEqual(first["mod:ide-editor"], {
       "cmd-f": "terminal.search",
       "cmd-s": "user.editor.save",
@@ -139,7 +185,7 @@ test("a legacy install preserves custom cmd-f bindings and supplements missing d
   }
 });
 
-test("installing the new search key migrates the old Omni Search default", async () => {
+test("installing the new layout scope uses the current live search default", async () => {
   const initialKeys = {
     "layout:quartz": {
       "ctrl-shift-f": "mod.open:wb-omnisearch",
@@ -151,9 +197,9 @@ test("installing the new search key migrates the old Omni Search default", async
   try {
     const keys = await installKeys(fixture);
 
-    assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "wb-titlebar.search-live");
-    assert.equal(keys["layout:quartz"]["cmd-shift-f"], "wb-titlebar.search-content");
-    assert.equal(keys["layout:quartz"]["cmd-p"], "user.quartz.files");
+    assert.equal(keys["layout:herdr-loom"]["ctrl-shift-f"], "wb-titlebar.search-live");
+    assert.equal(keys["layout:herdr-loom"]["cmd-shift-f"], "wb-titlebar.search-content");
+    assert.equal(keys["layout:herdr-loom"]["cmd-p"], "user.quartz.files");
   } finally {
     await dispose(fixture);
   }
@@ -169,7 +215,7 @@ test("installing the new search key preserves a user override on the old chord",
   try {
     const keys = await installKeys(fixture);
 
-    assert.equal(keys["layout:quartz"]["ctrl-shift-f"], "user.search.command");
+    assert.equal(keys["layout:herdr-loom"]["ctrl-shift-f"], "user.search.command");
   } finally {
     await dispose(fixture);
   }
@@ -217,7 +263,7 @@ test("the repository baseline owns mod find bindings and all of its mod chords a
   }
 });
 
-test("non-object user mod scopes stay intact while Quartz defaults are installed", async () => {
+test("non-object user mod scopes stay intact while Herdr Loom defaults are installed", async () => {
   const initialKeys = {
     global: { "cmd-q": "app.quit" },
     "mod:ide-editor": "user controls this scope",
@@ -229,13 +275,13 @@ test("non-object user mod scopes stay intact while Quartz defaults are installed
     assert.equal(keys["mod:ide-editor"], "user controls this scope");
     assert.deepEqual(keys["mod:chat"], ["user-controlled"]);
     assert.deepEqual(keys.global, initialKeys.global);
-    assert.equal(keys["layout:quartz"]["cmd-f"], "wb-titlebar.noop");
+    assert.equal(keys["layout:herdr-loom"]["cmd-f"], "wb-titlebar.noop");
   } finally {
     await dispose(fixture);
   }
 });
 
-test("legacy herdr-nvim defaults and stale integration state are removed while custom overrides stay", async () => {
+test("old layout keys and stale integration state stay compatible while custom bindings migrate", async () => {
   const fixture = await scratchConfig({
     "layout:quartz": {
       "cmd-e": "mod.open:herdr-nvim",
@@ -247,12 +293,17 @@ test("legacy herdr-nvim defaults and stale integration state are removed while c
     await writeJson(join(fixture.app, "quartz-integrations.json"), { integrations: ["nvim"] });
 
     const keys = await installKeys(fixture);
-    assert.equal(keys["layout:quartz"]["cmd-e"], undefined);
-    assert.equal(keys["layout:quartz"]["cmd-o"], undefined);
-    assert.equal(keys["layout:quartz"]["cmd-f"], "terminal.search");
+    assert.deepEqual(keys["layout:quartz"], {
+      "cmd-e": "mod.open:herdr-nvim",
+      "cmd-o": "herdr-nvim.pick",
+      "cmd-f": "terminal.search",
+    });
+    assert.equal(keys["layout:herdr-loom"]["cmd-e"], undefined);
+    assert.equal(keys["layout:herdr-loom"]["cmd-o"], undefined);
+    assert.equal(keys["layout:herdr-loom"]["cmd-f"], "terminal.search");
     await assert.rejects(readFile(join(fixture.app, "quartz-integrations.json"), "utf8"), { code: "ENOENT" });
 
-    // A user-customized command on cmd-e is preserved while legacy cmd-o is dropped.
+    // A user-customized command migrates while the old default cmd-o is dropped.
     await writeJson(join(fixture.app, "keys.json"), {
       "layout:quartz": {
         "cmd-e": "user.custom.editor",
@@ -260,8 +311,8 @@ test("legacy herdr-nvim defaults and stale integration state are removed while c
       },
     });
     const updated = await installKeys(fixture);
-    assert.equal(updated["layout:quartz"]["cmd-e"], "user.custom.editor");
-    assert.equal(updated["layout:quartz"]["cmd-o"], undefined);
+    assert.equal(updated["layout:herdr-loom"]["cmd-e"], "user.custom.editor");
+    assert.equal(updated["layout:herdr-loom"]["cmd-o"], undefined);
   } finally {
     await dispose(fixture);
   }

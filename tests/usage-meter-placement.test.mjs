@@ -154,8 +154,8 @@ function renderTrigger(LiveRouting, pill, options = {}) {
   };
 }
 
-test("quartz layout places usage-meter at bottom-left of projects without context-monitor", async () => {
-  const layout = JSON.parse(await readFile(new URL("../layouts/quartz.json", import.meta.url), "utf8"));
+test("Herdr Loom layout places usage-meter at bottom-left of projects without context-monitor", async () => {
+  const layout = JSON.parse(await readFile(new URL("../layouts/herdr-loom.json", import.meta.url), "utf8"));
   assert.equal(findNode(layout, "context"), null);
 
   const projects = findNode(layout, "projects");

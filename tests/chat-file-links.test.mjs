@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   absoluteChatPath,
+  isLoomLayout,
   openChatMarkdownLink,
   quartzOpenRequest,
   resolveChatFileLink,
@@ -145,12 +146,14 @@ test("relative paths keep symlink-sensitive dot-dot traversal for the filesystem
   }
 });
 
-test("vendored Chat source wires markdown and card clicks to the Quartz router", async () => {
+test("Chat routes file links in Herdr Loom and the legacy Quartz layout", async () => {
   const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
   const rich = await readFile(new URL("../mods/chat/rich.js", import.meta.url), "utf8");
   const cards = await readFile(new URL("../mods/chat/cards.js", import.meta.url), "utf8");
   assert.match(source, /quartzOpenRequest\(path, line, column/);
-  assert.match(source, /shared\("layout"\) !== "quartz"\) return cx\.open_url\(url\)/);
+  assert.equal(isLoomLayout("herdr-loom"), true);
+  assert.equal(isLoomLayout("quartz"), true);
+  assert.equal(isLoomLayout("other-layout"), false);
   assert.match(source, /setShared\("ide\.open", request\)/);
   assert.match(rich, /on_link_click\(\(url, cx\) => openLink\(url, cx\)\)/);
   assert.match(cards, /c\.openLink\)/);

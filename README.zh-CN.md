@@ -62,6 +62,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 ![OmniSearch 搜索弹窗](docs/images/omnisearch.png)
 
 - **点路径直达编辑器：** 在 Chat 或终端里点击文件路径，直接在旁边标签页的内置编辑器跳到对应行号；顶栏带分支与 worktree 切换器。
+- **在文件侧栏预览：** 点击文件树中的文件或 Chat 普通链接即可预览。Markdown 默认渲染。带行号的文件链接会直接打开可编辑源文件并跳到对应行。若 `PATH` 中能找到 `herdr-web-browser` 命令，HTML 会以完整页面打开；否则只有点击外部浏览器按钮时，才会调用系统默认浏览器。
 
 ![工作台文件侧栏与文档预览](docs/images/workbench-files.png)
 
@@ -86,7 +87,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 ```sh
 git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
 ~/code/herdr-loom/scripts/install-quartz.sh
-herdr-app do layout.switch '{"name":"quartz"}'
+herdr-app do layout.switch '{"name":"herdr-loom"}'
 ```
 
 ### 让 Agent 自动安装（`herdr.dev/layouts`）
@@ -97,11 +98,11 @@ herdr-app do layout.switch '{"name":"quartz"}'
 Read ~/.config/herdr-app/AGENTS.md, then add this layout: herdr.dev/layouts/FrankXuL/herdr-loom
 ```
 
-为兼容既有安装与脚本，Herdr Loom 在 Herdr 内部使用 `quartz` 布局 ID（`layouts/quartz.json` / `layout:quartz`）。安装不会动你原有的其他布局（按 <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>L</kbd> 随时切回）；重装时会刷新 Loom 自有模块与离线 Chat 运行时、仅在缺失时补装共享 `ide-*` 编辑器模块，并保留你的自定义快捷键。完整配方见 [`RECIPE.md`](RECIPE.md)，上游声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+Herdr Loom 使用 `herdr-loom` 布局 ID（`layouts/herdr-loom.json` / `layout:herdr-loom`）。升级时安装器会保留已有的 `quartz` 布局和快捷键，也不会自动切换当前布局。运行上面的命令一次即可切到 Herdr Loom。旧布局可能继续出现在 Herdr 的布局列表里，直到你手动删除。其他 Herdr 布局不受影响（按 <kbd>⌃</kbd>+<kbd>⇧</kbd>+<kbd>L</kbd> 随时切换）。旧布局的自定义快捷键会迁移到新布局；`layout:herdr-loom` 中已设置的键位优先。重装会刷新 Loom 自有模块与离线 Chat 运行时，并仅在缺失时补装共享 `ide-*` 编辑器模块。完整配方见 [`RECIPE.md`](RECIPE.md)，上游声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 快捷键
 
-配置位于 [`keys.json`](keys.json)（`layout:quartz`、`mod:ide-editor`、`mod:chat`）：
+配置位于 [`keys.json`](keys.json)（`layout:herdr-loom`、`mod:ide-editor`、`mod:chat`）：
 
 | 快捷键 | 作用 |
 | --- | --- |
@@ -123,7 +124,7 @@ Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd>
 
 - **主题：** 自带跟随系统外观的 `quartz-light` 和 `quartz-dark`，切换其他 Herdr 主题也不会破坏间距与圆角。
 - **快捷启动器：** 在 `mods/wb-tabs/config.js` 里固定常用标签启动按钮（`claude`、`codex`、shell 或项目入口）。
-- **栏宽与键位：** 在 `layouts/quartz.json` 调整 `projects` / `sidebar-panel` / `center` 宽度，或在 `~/.config/herdr-app/keys.json` 覆盖任意快捷键。
+- **栏宽与键位：** 在 `layouts/herdr-loom.json` 调整 `projects` / `sidebar-panel` / `center` 宽度，或在 `~/.config/herdr-app/keys.json` 覆盖任意快捷键。
 
 ## 包含模块
 

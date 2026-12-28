@@ -6,7 +6,7 @@ Run Claude Code, Codex, Antigravity, and Pi together in one Herdr window. Keep e
 
 ## What you see
 
-Herdr Loom installs under the `quartz` layout ID (`layouts/quartz.json` / `layout:quartz`) with rounded panels and adaptive `quartz-light` and `quartz-dark` themes:
+Herdr Loom installs under the `herdr-loom` layout ID (`layouts/herdr-loom.json` / `layout:herdr-loom`) with rounded panels and adaptive `quartz-light` and `quartz-dark` themes:
 
 - **Top bar (`titlebar`, 40 px):** Window drag strip, centered OmniSearch trigger (`⌘P` / `⌘⇧F` / `⌃⇧F`), Git branch picker, and worktree picker (`wb-titlebar`).
 - **Left rail (`projects`, 240 px):** Persistent projects list (`wb-projects`), live sessions list with inline context bars (`wb-agents`), and a bottom-left quota meter (`usage-meter`).
@@ -23,12 +23,12 @@ Herdr Loom installs under the `quartz` layout ID (`layouts/quartz.json` / `layou
 
 ## Built from
 
-Install from this repository using the plain installer script rather than rebuilding mods from scratch. The script checks every mod with `herdr-app check`, refreshes Loom's `wb-*` mods, `usage-meter`, and offline bundled Chat runtime, adds missing shared `ide-*` editor mods, copies both themes, and merges `layout:quartz` keybindings without touching other layouts:
+Install from this repository using the plain installer script rather than rebuilding mods from scratch. The script checks every mod with `herdr-app check`, refreshes Loom's `wb-*` mods, `usage-meter`, and offline bundled Chat runtime, adds missing shared `ide-*` editor mods, copies both themes, and merges `layout:herdr-loom` keybindings without switching the active layout:
 
 ```sh
 git clone https://github.com/FrankXuL/herdr-loom ~/code/herdr-loom
 ~/code/herdr-loom/scripts/install-quartz.sh
-herdr-app do layout.switch '{"name":"quartz"}'
+herdr-app do layout.switch '{"name":"herdr-loom"}'
 ```
 
 Reinstalling is idempotent and preserves user-customized keybindings.
@@ -36,7 +36,7 @@ Reinstalling is idempotent and preserves user-customized keybindings.
 ## Watch out
 
 - Requires macOS, Herdr 0.1.18+, Node.js 20+, `hc`, and at least one supported CLI (`pi`, `claude`, `codex`, or `agy`) on `PATH`; `rg` is recommended for content search.
-- Registers under the `quartz` layout ID (`layouts/quartz.json` / `layout:quartz`) for backwards compatibility with existing installs; press `ctrl-shift-l` to switch layouts anytime.
+- Registers under the `herdr-loom` layout ID (`layouts/herdr-loom.json` / `layout:herdr-loom`). Upgrades leave any existing `quartz` layout and its shortcuts available; run the command above once to switch an older active layout.
 - Shared `ide-*` mods (from `herdr-ide`, MIT) are added only when missing so existing local copies are never replaced.
 - Herdr popups size to their content, so OmniSearch uses a fixed list height; Herdr's own dialogs, menus, and terminal selection keep native styling.
 - Bundled upstream mods retain their MIT notices in `THIRD_PARTY_NOTICES.md`.
@@ -44,8 +44,8 @@ Reinstalling is idempotent and preserves user-customized keybindings.
 ## Done when
 
 1. Run `~/code/herdr-loom/scripts/install-quartz.sh` and confirm it exits with status 0.
-2. Run `herdr-app do layout.switch '{"name":"quartz"}'` and verify the projects rail, live sessions list, bottom-left `usage-meter`, Files/Git/History panel, and tab strip render with `quartz-light` or `quartz-dark`.
+2. Run `herdr-app do layout.switch '{"name":"herdr-loom"}'` and verify the projects rail, live sessions list, bottom-left `usage-meter`, Files/Git/History panel, and tab strip render with `quartz-light` or `quartz-dark`.
 3. Press `⌘P` for project file search, `⌘⇧H` for unified session history, and `⌘I` to launch a **Primary Chat** or **Group Chat**.
-4. In a **Primary Chat**, verify `@agent` starts a **Delegation Run** in a **Delegated Session** and clicking a file path opens it in the built-in editor.
+4. In a **Primary Chat**, verify `@agent` starts a **Delegation Run** in a **Delegated Session**, a file link previews the file, and a path with a line number opens editable source at that line.
 5. Re-run `~/code/herdr-loom/scripts/install-quartz.sh` and confirm reinstall is idempotent and preserves custom keybindings.
 ```

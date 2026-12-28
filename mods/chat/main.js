@@ -52,7 +52,7 @@ import { buildRows, cardLive, defaultOpen, groupCards, visibleItem } from "./row
 import { space } from "./space.js";
 import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFooter, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
 import { openFile as openInExternalEditor } from "./files.js";
-import { openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
+import { isLoomLayout, openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
 import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as wheelMenu } from "./menus.js";
 import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
@@ -3830,10 +3830,10 @@ export default class HerdrChat extends View {
     });
   }
 
-  // File links in Quartz are opened by its existing Explorer/editor tabs.
+  // File links in Herdr Loom and its legacy Quartz layout use the existing editor tabs.
   // quartz-chat-file-links
   followMarkdownLink(url, cx) {
-    if (shared("layout") !== "quartz") return cx.open_url(url);
+    if (!isLoomLayout(shared("layout"))) return cx.open_url(url);
     return openChatMarkdownLink(url, { cwd: this.cwd ?? this.store.state.cwd, home: this.homeDir }, {
       openFile: (path, line, column) => this.openFile(path, line, cx, column),
       openUrl: (href) => cx.open_url(href),
@@ -3842,7 +3842,7 @@ export default class HerdrChat extends View {
 
   // A file a tool touched, in an editor (files.js outside Quartz).
   openFile(path, line, cx, column = null) {
-    if (shared("layout") === "quartz") {
+    if (isLoomLayout(shared("layout"))) {
       const spacesNow = spaces();
       const space = this.place?.space
         ? spacesNow.find((entry) => entry.id === this.place.space)

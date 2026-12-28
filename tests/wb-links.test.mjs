@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { absolutePath, fileOpenRequest, localFileUriCandidates } from "../mods/wb-links/request.js";
+import { absolutePath, fileOpenRequest, isLoomLayout, localFileUriCandidates } from "../mods/wb-links/request.js";
 
 test("Quartz link requests resolve relative terminal paths against the source cwd", () => {
   assert.equal(absolutePath("src/main.ts", "/work/project"), "/work/project/src/main.ts");
@@ -83,6 +83,12 @@ test("local file URI fallback handles line suffixes after checking the exact fil
     { path: "/work/name", line: 12, column: 4, literalSuffix: false },
   ]);
   assert.equal(localFileUriCandidates("file:///work/a/link/../file")[0].path, "/work/a/link/../file");
+});
+
+test("link routing supports Herdr Loom and the legacy Quartz layout", () => {
+  assert.equal(isLoomLayout("herdr-loom"), true);
+  assert.equal(isLoomLayout("quartz"), true);
+  assert.equal(isLoomLayout("other-layout"), false);
 });
 
 test("local file URI fallback reads #Lline anchors and rejects remote or non-file URIs", () => {

@@ -97,6 +97,8 @@ async function scratchInstall() {
   await mkdir(join(app, "themes"), { recursive: true });
   await writeJson(join(app, "keys-store.json"), initialKeys);
   await writeFile(join(layouts, "quartz-store.json"), '{"id":"previous-layout"}\n');
+  await writeFile(join(layouts, "user-layout.json"), '{"id":"user-layout"}\n');
+  await writeJson(join(app, "shared.json"), { layout: "quartz" });
   await symlink("keys-store.json", join(app, "keys.json"));
   await symlink("quartz-store.json", join(layouts, "quartz.json"));
 
@@ -151,15 +153,27 @@ async function assertConfigLinks(fixture) {
   assert.equal(await readlink(join(fixture.app, "keys.json")), "keys-store.json");
   assert.equal((await lstat(join(fixture.app, "layouts", "quartz.json"))).isSymbolicLink(), true);
   assert.equal(await readlink(join(fixture.app, "layouts", "quartz.json")), "quartz-store.json");
+  assert.equal((await lstat(join(fixture.app, "layouts", "herdr-loom.json"))).isSymbolicLink(), false);
 }
 
-async function assertInstalledState(fixture, customQuartzKeys = initialKeys["layout:quartz"]) {
-  const [layout, keys, baseKeys] = await Promise.all([
+async function assertInstalledState(
+  fixture,
+  legacyKeys = initialKeys["layout:quartz"],
+  loomOverrides = { "cmd-shift-m": "user.quartz.mark" },
+  legacyLayout = { id: "previous-layout" },
+) {
+  const [layout, oldLayout, userLayout, shared, keys, baseKeys] = await Promise.all([
+    json(join(fixture.app, "layouts", "herdr-loom.json")),
     json(join(fixture.app, "layouts", "quartz.json")),
+    json(join(fixture.app, "layouts", "user-layout.json")),
+    json(join(fixture.app, "shared.json")),
     json(join(fixture.app, "keys.json")),
     json(join(fixture.repo, "keys.json")),
   ]);
 
+  assert.deepEqual(oldLayout, legacyLayout);
+  assert.deepEqual(userLayout, { id: "user-layout" });
+  assert.deepEqual(shared, { layout: "quartz" });
   assert.equal(await exists(join(fixture.app, "quartz-integrations.json")), false);
   const sessions = findNode(layout, "sessions");
   assert.ok(sessions, "Quartz sessions block remains installed");
@@ -175,15 +189,12 @@ async function assertInstalledState(fixture, customQuartzKeys = initialKeys["lay
     && entry.align === "center"), true);
   assert.equal(floating.some((entry) => entry.id === "herdr-nvim-sync"), false);
 
-  const expectedQuartz = { ...baseKeys["layout:quartz"], ...customQuartzKeys };
-  assert.equal(expectedQuartz["cmd-i"], "mod.open:new-chat");
-  assert.equal(expectedQuartz["cmd-shift-h"], "wb-tools.history");
-  assert.equal(expectedQuartz["cmd-w"], "wb-tabs.close_tab");
-  assert.equal(expectedQuartz["cmd-shift-w"], "wb-tabs.close_pane");
-  assert.deepEqual(keys["layout:quartz"], expectedQuartz);
+  const expectedLoom = { ...baseKeys["layout:herdr-loom"], ...loomOverrides };
+  assert.deepEqual(keys["layout:quartz"], legacyKeys);
+  assert.deepEqual(keys["layout:herdr-loom"], expectedLoom);
   assert.deepEqual(keys.global, initialKeys.global);
   assert.deepEqual(keys["layout:other"], initialKeys["layout:other"]);
-  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat"]);
+  assert.deepEqual(Object.keys(keys).sort(), ["global", "layout:herdr-loom", "layout:other", "layout:quartz", "mod:chat", "mod:ide-editor", "mod:new-chat"]);
   await assertConfigLinks(fixture);
 }
 
@@ -205,7 +216,7 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
   try {
     assertInstalled(runInstaller(fixture));
     await assertInstalledState(fixture);
-    for (const mod of ["wb-history", "wb-session-restore", "wb-home", "wb-tab-menu"]) {
+    for (const mod of ["wb-history", "wb-session-restore", "wb-home", "wb-tab-menu", "wb-file-preview"]) {
       assert.deepEqual(
         await json(join(fixture.app, "mods", mod, "mod.json")),
         await json(join(fixture.repo, "mods", mod, "mod.json")),
@@ -219,7 +230,7 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
       await json(join(fixture.app, "mods", "usage-meter", "mod.json")),
       await json(join(fixture.repo, "mods", "usage-meter", "mod.json")),
     );
-    const layout = await json(join(fixture.app, "layouts", "quartz.json"));
+    const layout = await json(join(fixture.app, "layouts", "herdr-loom.json"));
     assert.equal(findNode(layout, "context"), null);
     assert.deepEqual(findNode(findNode(layout, "projects"), "usage")?.content, {
       mod: "usage-meter",
@@ -233,7 +244,7 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
   }
 });
 
-test("reinstall refreshes Quartz-owned usage-meter while preserving shared ide-* and local herdr-nvim mods", async () => {
+test("reinstall refreshes Herdr Loom-owned usage-meter while preserving shared ide-* and local herdr-nvim mods", async () => {
   const fixture = await scratchInstall();
   try {
     const existingShared = join(fixture.app, "mods", "ide-editor");
@@ -262,6 +273,18 @@ test("reinstall refreshes Quartz-owned usage-meter while preserving shared ide-*
   }
 });
 
+test("installer output uses the Herdr Loom layout name and switch command", async () => {
+  const fixture = await scratchInstall();
+  try {
+    const result = runInstaller(fixture);
+    assertInstalled(result);
+    assert.match(result.stdout, /layouts\/herdr-loom\.json, layout:herdr-loom keys/);
+    assert.match(result.stdout, /herdr-app do layout\.switch '\{"name":"herdr-loom"\}'/);
+  } finally {
+    await dispose(fixture);
+  }
+});
+
 test("obsolete --integrations flags and unexpected arguments exit 2 with updated usage", async () => {
   const fixture = await scratchInstall();
   try {
@@ -283,7 +306,7 @@ test("obsolete --integrations flags and unexpected arguments exit 2 with updated
   }
 });
 
-test("reinstalling over a legacy Nvim setup silently cleans stale state and default chords while keeping custom overrides", async () => {
+test("reinstalling over a legacy Nvim setup preserves old layout state and migrates custom chords", async () => {
   const fixture = await scratchInstall();
   try {
     const localNvim = join(fixture.app, "mods", "herdr-nvim");
@@ -305,10 +328,18 @@ test("reinstalling over a legacy Nvim setup silently cleans stale state and defa
     });
 
     assertInstalled(runInstaller(fixture));
-    await assertInstalledState(fixture, initialKeys["layout:quartz"]);
+    await assertInstalledState(
+      fixture,
+      { ...initialKeys["layout:quartz"], "cmd-e": "mod.open:herdr-nvim", "cmd-o": "herdr-nvim.pick" },
+      { "cmd-shift-m": "user.quartz.mark" },
+      {
+        id: "legacy",
+        floating: [{ id: "herdr-nvim-sync", content: { mod: "herdr-nvim", props: { role: "sync" } } }],
+      },
+    );
     assert.equal(await readFile(join(localNvim, "mod.json"), "utf8"), '{"title":"user local herdr-nvim"}\n');
 
-    // Second scenario: custom binding on cmd-e survives while legacy cmd-o is dropped.
+    // A custom old binding migrates, while the old layout stays untouched.
     await writeJson(join(fixture.app, "quartz-integrations.json"), { integrations: ["nvim"] });
     await writeJson(fixture.keyTarget, {
       ...initialKeys,
@@ -320,10 +351,15 @@ test("reinstalling over a legacy Nvim setup silently cleans stale state and defa
     });
 
     assertInstalled(runInstaller(fixture));
-    await assertInstalledState(fixture, {
-      ...initialKeys["layout:quartz"],
-      "cmd-e": "user.custom.editor",
-    });
+    await assertInstalledState(
+      fixture,
+      { ...initialKeys["layout:quartz"], "cmd-e": "user.custom.editor", "cmd-o": "herdr-nvim.pick" },
+      { "cmd-shift-m": "user.quartz.mark", "cmd-e": "user.custom.editor" },
+      {
+        id: "legacy",
+        floating: [{ id: "herdr-nvim-sync", content: { mod: "herdr-nvim", props: { role: "sync" } } }],
+      },
+    );
     assert.equal(await readFile(join(localNvim, "mod.json"), "utf8"), '{"title":"user local herdr-nvim"}\n');
   } finally {
     await dispose(fixture);
@@ -336,7 +372,7 @@ test("a runtime failure does not replace the last successful layout or keys", as
     assertInstalled(runInstaller(fixture));
     await assertInstalledState(fixture);
     const [beforeLayout, beforeKeys] = await Promise.all([
-      json(join(fixture.app, "layouts", "quartz.json")),
+      json(join(fixture.app, "layouts", "herdr-loom.json")),
       json(join(fixture.app, "keys.json")),
     ]);
 
@@ -345,7 +381,7 @@ test("a runtime failure does not replace the last successful layout or keys", as
     });
     assert.notEqual(failed.status, 0, "the fixture should fail the runtime update");
     assert.match(failed.stderr, /fixture runtime failure/);
-    assert.deepEqual(await json(join(fixture.app, "layouts", "quartz.json")), beforeLayout);
+    assert.deepEqual(await json(join(fixture.app, "layouts", "herdr-loom.json")), beforeLayout);
     assert.deepEqual(await json(join(fixture.app, "keys.json")), beforeKeys);
     assert.equal((await readdir(fixture.app)).some((name) => name.startsWith(".quartz-install.")), false);
   } finally {

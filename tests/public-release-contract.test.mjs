@@ -16,7 +16,7 @@ async function exists(rel) {
 }
 
 test("root RECIPE.md and preview screenshot satisfy the herdr.dev/layouts contract", async () => {
-  for (const rel of ["RECIPE.md", "README.md", "README.zh-CN.md", "preview.png", "layouts/quartz.json", "keys.json"]) {
+  for (const rel of ["RECIPE.md", "README.md", "README.zh-CN.md", "preview.png", "layouts/herdr-loom.json", "keys.json"]) {
     assert.equal(await exists(rel), true, `${rel} must exist`);
   }
 
@@ -63,9 +63,9 @@ test("README scene screenshots exist under docs/images/", async () => {
   }
 });
 
-test("base Quartz layout, keymap, and repo tree contain no herdr-nvim overlay or slot", async () => {
+test("base Herdr Loom layout, keymap, and repo tree contain no herdr-nvim overlay or slot", async () => {
   const [layout, baseKeys] = await Promise.all([
-    readJson("layouts/quartz.json"),
+    readJson("layouts/herdr-loom.json"),
     readJson("keys.json"),
   ]);
   const hasNvimSlot = (node) => node?.content?.mod === "herdr-nvim"
@@ -74,8 +74,8 @@ test("base Quartz layout, keymap, and repo tree contain no herdr-nvim overlay or
 
   assert.deepEqual(layout.link_handlers, ["wb-links"]);
   assert.equal(hasNvimSlot(layout), false);
-  assert.equal(baseKeys["layout:quartz"]["cmd-shift-e"], "wb-tools.files");
-  assert.equal(baseKeys["layout:quartz"]["cmd-e"], undefined);
-  assert.equal(baseKeys["layout:quartz"]["cmd-o"], undefined);
+  assert.equal(baseKeys["layout:herdr-loom"]["cmd-shift-e"], "wb-tools.files");
+  assert.equal(baseKeys["layout:herdr-loom"]["cmd-e"], undefined);
+  assert.equal(baseKeys["layout:herdr-loom"]["cmd-o"], undefined);
   assert.equal(await exists("integrations/nvim/keys.json"), false);
 });

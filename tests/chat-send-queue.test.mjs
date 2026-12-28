@@ -394,6 +394,133 @@ test("a rebuilt Primary Chat observes and drains one shared queue head exactly o
   assert.deepEqual(replacement.sendQueue.list(recipient).map((item) => item.text), ["second queued"]);
 });
 
+test("a rebuilt Primary Chat recovers a stranded stopped edit without resuming the backlog", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const owner = primaryView({ backing });
+  owner.syncPrimaryQueueScope("session-A");
+  const recipient = owner.primaryQueueRecipientId;
+  const image = { path: "/attachments/old.png", size: 73 };
+  const quote = { id: "reply:old", source: "Primary Agent", text: "old quote" };
+  const before = owner.sendQueue.enqueue(recipient, { text: "older queued", route: "primary", ownerChatId: owner.chat });
+  const editing = owner.sendQueue.enqueue(recipient, { text: "old waiting message", images: [image], quotes: [quote], route: "primary", ownerChatId: owner.chat });
+  const after = owner.sendQueue.enqueue(recipient, { text: "newer queued", route: "primary", ownerChatId: owner.chat });
+  assert.equal(owner.sendQueue.pause(recipient, "stopped"), true);
+  assert.ok(owner.sendQueue.beginEdit(recipient, editing.id));
+  owner.editingSendQueue = null;
+
+  const view = primaryView({ backing });
+  const cx = sendCx();
+  view.composer.value = "draft typed in replacement view";
+  view.syncPrimaryQueueScope("session-A");
+  assert.equal(view.primaryQueueRecipientId, recipient);
+  assert.equal(view.composer.value, "draft typed in replacement view", "binding does not overwrite a new composer draft");
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.id), [before.id, editing.id, after.id]);
+  assert.deepEqual(view.sendQueue.list(recipient)[1].images, [image]);
+  assert.deepEqual(view.sendQueue.list(recipient)[1].quotes, [quote]);
+  assert.equal(view.sendQueue.stateFor(recipient).editing, null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped");
+  assert.deepEqual(view.calls, [], "restoring the view must not submit the paused backlog");
+
+  view.composer.value = "fresh follow-up";
+  view.composer.chips = [{ ...image }];
+  view.composer.quotes = [{ ...quote }];
+  assert.equal(view.send(cx), true, "a fresh message remains sendable beside an abandoned edit");
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["fresh follow-up\n\n--- Quote · Primary Agent · reply ---\nold quote\n--- End Quote ---"]);
+  assert.deepEqual(view.calls[0].args.images, [image.path]);
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.id), [before.id, editing.id, after.id]);
+  assert.equal(view.sendQueue.stateFor(recipient).editing, null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped");
+  assert.equal(view.composer.value, "");
+
+  const freshUser = { id: "fresh-followup-user", kind: "user", source: "composer", text: "fresh follow-up" };
+  view.store.items = [freshUser];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "working";
+  view.observePrimaryQueue(cx);
+  view.store.items = [freshUser, { id: "fresh-followup-answer", kind: "assistant", streaming: false, stopReason: "settled" }];
+  view.store.state.items = view.store.items;
+  view.store.state.phase = "idle";
+  view.observePrimaryQueue(cx);
+  await cx.flush();
+  assert.equal(view.sendQueue.active(recipient), null);
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["fresh follow-up\n\n--- Quote · Primary Agent · reply ---\nold quote\n--- End Quote ---"], "settling the fresh follow-up still does not drain the stopped backlog");
+
+  view.pendingQueueControl("continue", before.id, cx);
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), [
+    "fresh follow-up\n\n--- Quote · Primary Agent · reply ---\nold quote\n--- End Quote ---",
+    "older queued",
+  ]);
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.id), [editing.id, after.id]);
+});
+
+test("a running Primary Chat can recover a shared stopped edit when its local edit handle was lost", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const view = primaryView({ backing });
+  const recipient = view.primaryQueueRecipientId;
+  const item = view.sendQueue.enqueue(recipient, { text: "stranded edit", route: "primary", ownerChatId: view.chat });
+  view.sendQueue.pause(recipient, "stopped");
+  view.sendQueue.beginEdit(recipient, item.id);
+  view.editingSendQueue = null;
+  view.composer.value = "new message";
+  const cx = sendCx();
+  assert.equal(view.send(cx), true);
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["new message"]);
+  assert.deepEqual(view.sendQueue.list(recipient).map((queued) => queued.id), [item.id]);
+  assert.equal(view.sendQueue.stateFor(recipient).editing, null);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped");
+});
+
+test("a fresh stopped follow-up does not take another recipient's active edit", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const view = primaryView({ backing });
+  const recipient = view.primaryQueueRecipientId;
+  const otherRecipient = primaryRecipientId("other-chat");
+  const pending = view.sendQueue.enqueue(otherRecipient, { text: "owned elsewhere", route: "primary", ownerChatId: "other-chat" });
+  view.sendQueue.pause(otherRecipient, "stopped");
+  assert.ok(view.sendQueue.beginEdit(otherRecipient, pending.id));
+  view.sendQueue.enqueue(recipient, { text: "old backlog", route: "primary", ownerChatId: view.chat });
+  view.sendQueue.pause(recipient, "stopped");
+  view.composer.value = "fresh message";
+  const cx = sendCx();
+  assert.equal(view.send(cx), true);
+  await cx.flush();
+  assert.deepEqual(view.calls.map((call) => call.args.text), ["fresh message"]);
+  assert.equal(view.sendQueue.stateFor(otherRecipient).editing.item.id, pending.id);
+  assert.equal(view.sendQueue.stateFor(otherRecipient).paused.status, "stopped");
+  assert.deepEqual(view.sendQueue.list(recipient).map((item) => item.text), ["old backlog"]);
+  assert.equal(view.sendQueue.stateFor(recipient).paused.status, "stopped");
+});
+
+test("a blocked stopped follow-up preserves the composer and never takes another recipient's edit", () => {
+  const view = primaryView();
+  const recipient = view.primaryQueueRecipientId;
+  const otherRecipient = delegatedRecipientId("other-session");
+  const local = view.sendQueue.enqueue(recipient, { text: "stopped primary edit", route: "primary", ownerChatId: view.chat });
+  view.sendQueue.pause(recipient, "stopped");
+  view.sendQueue.beginEdit(recipient, local.id);
+  view.editingSendQueue = { recipientId: recipient, id: local.id, route: "primary", target: null };
+  const other = view.sendQueue.enqueue(otherRecipient, { text: "delegated edit", route: "delegated", ownerChatId: view.chat });
+  view.sendQueue.pause(otherRecipient, "stopped");
+  view.sendQueue.beginEdit(otherRecipient, other.id);
+  view.composer.value = "keep this unsent draft";
+  const cx = sendCx();
+  const input = { recipientId: recipient, route: "primary", text: "keep this unsent draft", cx };
+
+  assert.equal(view.admitSend(input), false);
+  assert.equal(view.composer.value, "keep this unsent draft");
+  assert.match(view.flashes.at(-1), /queued edit/);
+  assert.equal(view.sendQueue.stateFor(recipient).editing.item.id, local.id);
+  assert.equal(view.sendQueue.stateFor(otherRecipient).editing.item.id, other.id);
+  assert.deepEqual(view.calls, []);
+  assert.throws(() => view.admitSend({ ...input, recipientId: otherRecipient, route: "delegated", composerCleared: true }), /queued edit/);
+  assert.equal(view.sendQueue.stateFor(recipient).editing.item.id, local.id);
+  assert.equal(view.sendQueue.stateFor(otherRecipient).editing.item.id, other.id);
+  assert.deepEqual(view.calls, []);
+});
+
 test("a handled primary acknowledgement drains the next prompt", async () => {
   let resolveFirst;
   const view = primaryView({ request: ({ calls }) => calls.length === 1

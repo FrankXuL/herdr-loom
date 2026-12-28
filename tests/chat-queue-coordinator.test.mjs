@@ -182,6 +182,102 @@ test("detached completion clears Stop after its old backlog is removed", () => {
   assert.equal(queue.beginNext(recipient).item.id, fresh.id);
 });
 
+test("restores an interrupted Primary edit in place without sending it or resuming the stopped queue", () => {
+  const { queue } = harness();
+  const recipient = primaryRecipientId("chat-edit-restore");
+  const original = queue.enqueue(recipient, {
+    text: "unfinished edit",
+    rawText: "@agent unfinished edit",
+    images: [{ path: "/image.png", name: "image.png" }],
+    quotes: [{ id: "quote-1", text: "quoted" }],
+    route: "primary",
+    ownerChatId: "chat-edit-restore",
+  });
+  assert.ok(queue.beginEdit(recipient, original.id));
+  queue.pause(recipient, "stopped", "existing stop");
+
+  assert.equal(queue.beginPausedFollowup(recipient, { text: "new message" }), null);
+  assert.equal(queue.stateFor(recipient).items.length, 0, "this reproduces the persisted empty-items shape");
+  assert.equal(queue.restoreInterruptedEdit(recipient, "chat-edit-restore"), true);
+
+  const restored = queue.list(recipient);
+  assert.deepEqual(restored.map(({ text }) => text), ["unfinished edit"]);
+  assert.deepEqual(restored[0], { ...original, recipientId: recipient });
+  assert.equal(queue.stateFor(recipient).editing, null);
+  assert.equal(queue.stateFor(recipient).paused.reason, "existing stop");
+  assert.equal(queue.beginNext(recipient), null, "restoration does not send or resume the stopped queue");
+  assert.equal(queue.restoreInterruptedEdit(recipient, "chat-edit-restore"), false, "restoration is idempotent");
+});
+
+test("restores an interrupted edit at its original queue index", () => {
+  const { queue } = harness();
+  const recipient = primaryRecipientId("chat-edit-order");
+  queue.enqueue(recipient, { text: "before" });
+  const editing = queue.enqueue(recipient, { text: "unfinished", ownerChatId: "chat-edit-order", route: "primary" });
+  queue.enqueue(recipient, { text: "after" });
+  queue.beginEdit(recipient, editing.id);
+  queue.restoreInterruptedEdit(recipient, "chat-edit-order");
+  assert.deepEqual(queue.list(recipient).map(({ text }) => text), ["before", "unfinished", "after"]);
+});
+
+test("interrupted edit restoration checks owner and recipient and leaves other scopes untouched", () => {
+  const context = harness();
+  const { queue } = context;
+  const recipient = primaryRecipientId("chat-owned");
+  const otherRecipient = primaryRecipientId("chat-other");
+  const delegatedRecipient = "delegated:session-owned";
+  const item = queue.enqueue(recipient, { text: "owned edit", ownerChatId: "chat-owned", route: "primary" });
+  queue.beginEdit(recipient, item.id);
+  queue.enqueue(otherRecipient, { text: "other queue" });
+  const delegatedItem = queue.enqueue(delegatedRecipient, { text: "delegated edit", ownerChatId: "chat-owned" });
+  queue.beginEdit(delegatedRecipient, delegatedItem.id);
+  assert.equal(queue.restoreInterruptedEdit(recipient, "someone-else"), false);
+  assert.equal(queue.restoreInterruptedEdit(otherRecipient, "chat-owned"), false);
+  assert.equal(queue.restoreInterruptedEdit(delegatedRecipient, "chat-owned"), false);
+  assert.equal(context.stored.recipients[recipient].editing.item.id, item.id);
+  assert.equal(context.stored.recipients[delegatedRecipient].editing.item.id, delegatedItem.id);
+  assert.deepEqual(queue.list(otherRecipient).map(({ text }) => text), ["other queue"]);
+});
+
+test("restoring an edit without a pause creates an explicit stopped pause and preserves active state", () => {
+  const { queue } = harness();
+  const recipient = primaryRecipientId("chat-active-edit");
+  const activeMessage = queue.enqueue(recipient, { text: "active" });
+  const active = queue.beginNext(recipient);
+  queue.accept(recipient, active.runId);
+  const editing = queue.enqueue(recipient, { text: "unfinished", ownerChatId: "chat-active-edit", route: "primary" });
+  queue.beginEdit(recipient, editing.id);
+
+  assert.equal(queue.restoreInterruptedEdit(recipient, "chat-active-edit"), true);
+  assert.equal(queue.active(recipient).runId, active.runId);
+  assert.equal(queue.active(recipient).itemId, activeMessage.id);
+  assert.deepEqual(queue.stateFor(recipient).paused.status, "stopped");
+  assert.equal(queue.stateFor(recipient).paused.reason, "Unfinished edit restored");
+  assert.deepEqual(queue.list(recipient).map(({ id }) => id), [editing.id]);
+  assert.equal(queue.settle({ recipientId: recipient, runId: active.runId, status: "completed" }), true);
+  assert.equal(queue.beginNext(recipient), null, "the restored pause survives completion of the prior active run");
+  assert.equal(queue.resume(recipient), true);
+  assert.equal(queue.beginNext(recipient).item.id, editing.id, "only explicit Continue releases the restored edit");
+});
+
+test("restoring an edit during uncertain delivery keeps uncertainty and prevents backlog drain after resolution", () => {
+  const { queue } = harness();
+  const recipient = primaryRecipientId("chat-uncertain-edit");
+  const possiblySent = queue.enqueue(recipient, { text: "possibly sent" });
+  const active = queue.beginNext(recipient);
+  queue.fail(recipient, active.runId, { uncertain: true });
+  const edit = queue.enqueue(recipient, { text: "unfinished", ownerChatId: "chat-uncertain-edit", route: "primary" });
+  queue.beginEdit(recipient, edit.id);
+
+  assert.equal(queue.restoreInterruptedEdit(recipient, "chat-uncertain-edit"), true);
+  assert.equal(queue.active(recipient).runId, active.runId);
+  assert.equal(queue.active(recipient).phase, "uncertain");
+  assert.equal(queue.stateFor(recipient).paused.status, "uncertain");
+  assert.equal(queue.markSent(recipient, possiblySent.id, active.runId), true);
+  assert.equal(queue.stateFor(recipient).paused.status, "stopped");
+  assert.equal(queue.beginNext(recipient), null, "resolved delivery does not auto-send the restored edit");
+});
+
 test("Primary round settlement ignores nested assistant children", () => {
   assert.equal(primaryRoundSettlement({
     phase: "idle",

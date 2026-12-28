@@ -12,6 +12,13 @@ const primaryUnboundRecipientId = (chatId, generation) => `primary:${String(chat
 const copy = (value) => value == null ? value : JSON.parse(JSON.stringify(value));
 const emptyRecipient = () => ({ items: [], active: null, paused: null });
 const newId = (prefix) => `${prefix}-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+const restoreEditingItem = (entry) => {
+  const { item, index } = entry.editing;
+  const at = Math.max(0, Math.min(Number(index) || 0, entry.items.length));
+  entry.items = [...entry.items.slice(0, at), item, ...entry.items.slice(at)];
+  entry.editing = null;
+  return item;
+};
 
 /**
  * Decide whether a composer action starts a turn, waits in the FIFO, or is an
@@ -424,6 +431,7 @@ export class SendQueueCoordinator {
     const entry = copy(this.#entry(state, key));
     if (!entry.paused || entry.active?.phase === "uncertain") return false;
     entry.paused = null;
+    if (entry.active?.pausedBefore?.status === "stopped") entry.active.pausedBefore = null;
     this.#save(key, entry, state);
     return true;
   }
@@ -566,14 +574,30 @@ export class SendQueueCoordinator {
     return copy(item);
   }
 
+  restoreInterruptedEdit(recipientId, ownerChatId) {
+    const key = this.#key(recipientId);
+    const owner = String(ownerChatId ?? "");
+    const primaryChatId = /^primary:([^:]+)/.exec(key)?.[1];
+    if (!primaryChatId || primaryChatId !== owner) return false;
+    const state = this.#state();
+    const current = this.#entry(state, key);
+    const editing = current.editing;
+    if (!editing?.item || editing.item.ownerChatId !== owner || editing.item.recipientId !== key) return false;
+    const entry = copy(current);
+    restoreEditingItem(entry);
+    const restoredPause = { status: "stopped", reason: "Unfinished edit restored", at: this.now() };
+    entry.paused ??= restoredPause;
+    if (entry.active && ["uncertain", "stopped"].includes(entry.paused.status)) entry.active.pausedBefore ??= copy(entry.paused.status === "uncertain" ? restoredPause : entry.paused);
+    this.#save(key, entry, state);
+    return true;
+  }
+
   cancelEdit(recipientId, itemId) {
     const key = this.#key(recipientId);
     const state = this.#state();
     const entry = copy(this.#entry(state, key));
     if (entry.editing?.item?.id !== itemId) return false;
-    const { item, index } = entry.editing;
-    entry.items = [...entry.items.slice(0, index), item, ...entry.items.slice(index)];
-    entry.editing = null;
+    restoreEditingItem(entry);
     this.#save(key, entry, state);
     return true;
   }
@@ -585,9 +609,7 @@ export class SendQueueCoordinator {
     for (const [key, raw] of Object.entries(state.recipients)) {
       const entry = copy(raw ?? emptyRecipient());
       if (!entry.editing || entry.editing.item.ownerChatId !== ownerChatId) continue;
-      const { item, index } = entry.editing;
-      entry.items = [...entry.items.slice(0, index), item, ...entry.items.slice(index)];
-      entry.editing = null;
+      restoreEditingItem(entry);
       if (!entry.items.length && !entry.active && !entry.paused) delete recipients[key];
       else recipients[key] = entry;
       changed = true;

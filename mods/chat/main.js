@@ -2407,6 +2407,9 @@ export default class HerdrChat extends View {
       this.primaryQueueAttempt = null;
       this.primaryStopRequested = false;
     }
+    if (file && !(this.editingSendQueue?.id && this.editingSendQueue.recipientId === recipientId)) {
+      this.sendQueue.restoreInterruptedEdit(recipientId, this.queueOwnerChatId);
+    }
     return recipientId;
   }
 
@@ -2712,7 +2715,13 @@ export default class HerdrChat extends View {
   }
 
   admitSend({ recipientId, route, target = null, text, rawText = text, images = [], quotes = [], mode = "auto", sendNow = false, editing = null, cx, composerCleared = false }) {
-    const current = this.sendQueue.stateFor(recipientId);
+    let current = this.sendQueue.stateFor(recipientId);
+    if (!this.groupMode && !this.sub && route === "primary" && recipientId === this.primaryQueueRecipientId
+      && current.editing
+      && !(this.editingSendQueue?.id && this.editingSendQueue.recipientId === recipientId)
+      && this.sendQueue.restoreInterruptedEdit(recipientId, this.queueOwnerChatId)) {
+      current = this.sendQueue.stateFor(recipientId);
+    }
     const runtime = this.queueRuntime(recipientId);
     const admission = planSendAdmission({
       busy: runtime.busy === true, waiting: runtime.waiting === true,
@@ -2727,7 +2736,12 @@ export default class HerdrChat extends View {
     };
     if (!runtime.busy && !runtime.waiting && current.paused?.status === "stopped" && !current.active && !editing?.id) {
       const ticket = this.sendQueue.beginPausedFollowup(recipientId, payload);
-      if (!ticket) return false;
+      if (!ticket) {
+        const reason = "Finish or cancel the queued edit before sending";
+        if (composerCleared) throw new Error(reason);
+        this.flash(reason, cx);
+        return false;
+      }
       if (!composerCleared) this.composer.clear();
       this.timeline.toBottom();
       this.submitQueueTicket(recipientId, ticket, cx);

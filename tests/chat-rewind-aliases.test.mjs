@@ -279,3 +279,92 @@ test("Claude client control strings differ from Codex only in the provider token
   assert.equal(CLAUDE_REWIND_LIST_CONTROL, "\u0000herdr-loom:claude-rewind:list:v1");
   assert.equal(CLAUDE_REWIND_CONTROL_PREFIX, "\u0000herdr-loom:claude-rewind:apply:v1:");
 });
+
+test("all alias writes rebuild their operation from the latest state after a CAS conflict", async () => {
+  const externalAlias = { sourcePath: "/other/source.jsonl", replacementPath: "/other/replacement.jsonl" };
+  const cases = [
+    {
+      name: "saveDraft",
+      initial: { version: 1, aliases: {}, drafts: {}, rewindHistory: {} },
+      run: (aliases) => aliases.saveDraft("chat-1", { text: "corrected prompt" }),
+      check: (aliases) => assert.equal(aliases.draft("chat-1").text, "corrected prompt"),
+    },
+    {
+      name: "saveRecoveryDraft",
+      initial: { version: 1, aliases: {}, drafts: {}, rewindHistory: {} },
+      run: (aliases) => aliases.saveRecoveryDraft("chat-1", "recovery-1", { text: "unsent prompt" }),
+      check: (aliases) => assert.equal(aliases.draft("chat-1").recoveries[0].text, "unsent prompt"),
+    },
+    {
+      name: "removeRecoveryDraft",
+      initial: { version: 1, aliases: {}, drafts: {
+        "chat-1": { text: "active", images: [], quotes: [], recoveries: [{ id: "recovery-1", text: "old" }] },
+      }, rewindHistory: {} },
+      run: (aliases) => aliases.removeRecoveryDraft("chat-1", "recovery-1"),
+      check: (aliases) => assert.deepEqual(aliases.draft("chat-1").recoveries, []),
+    },
+    {
+      name: "link",
+      initial: { version: 1, aliases: {}, drafts: {}, rewindHistory: {} },
+      run: (aliases, onCommit) => aliases.link("codex", "/session/source.jsonl", "/session/replacement.jsonl", null, onCommit),
+      check: (aliases) => assert.equal(aliases.resolve("codex", "/session/source.jsonl"), "/session/replacement.jsonl"),
+    },
+  ];
+
+  for (const operation of cases) {
+    const files = new Map([["/state/rewind-session-aliases.json", JSON.stringify(operation.initial)]]);
+    const aliases = new RewindSessionAliases({
+      path: "/state/rewind-session-aliases.json",
+      io: {
+        async readFile(path) { return files.get(path) ?? null; },
+        async write(path, text, expected) {
+          if ((files.get(path) ?? null) !== expected) throw Object.assign(new Error("stale alias snapshot"), { conflict: true });
+          files.set(path, text);
+        },
+      },
+    });
+    await aliases.load();
+    files.set("/state/rewind-session-aliases.json", JSON.stringify({
+      ...operation.initial,
+      aliases: { other: { [externalAlias.sourcePath]: externalAlias.replacementPath } },
+    }));
+
+    let commitCount = 0;
+    const result = await operation.run(aliases, () => { commitCount++; });
+    assert.equal(aliases.resolve("other", externalAlias.sourcePath), externalAlias.replacementPath,
+      `${operation.name} retains a concurrent alias after retry`);
+    operation.check(aliases);
+    if (operation.name === "link") assert.equal(result, "/session/replacement.jsonl");
+    assert.equal(commitCount, operation.name === "link" ? 1 : 0, `${operation.name} commits once`);
+  }
+});
+
+test("alias writes preserve no-op results, propagate other failures, and stop after five CAS conflicts", async () => {
+  let writes = 0;
+  const failure = new Error("disk unavailable");
+  const aliases = new RewindSessionAliases({
+    path: "/state/rewind-session-aliases.json",
+    io: {
+      async readFile() { return null; },
+      async write() { writes++; throw failure; },
+    },
+  });
+  assert.equal(await aliases.saveDraft("", { text: "ignored" }), false);
+  assert.equal(await aliases.saveRecoveryDraft("chat-1", "", { text: "ignored" }), false);
+  assert.equal(await aliases.removeRecoveryDraft("chat-1", "missing"), false);
+  assert.equal(writes, 0, "no-op operations do not write");
+  await assert.rejects(aliases.saveDraft("chat-1", { text: "draft" }), (error) => error === failure);
+  assert.equal(writes, 1, "a non-conflict failure is not retried");
+
+  let conflictWrites = 0;
+  const conflict = Object.assign(new Error("snapshot kept changing"), { code: "ESTALE" });
+  const conflictedAliases = new RewindSessionAliases({
+    path: "/state/rewind-session-aliases.json",
+    io: {
+      async readFile() { return null; },
+      async write() { conflictWrites++; throw conflict; },
+    },
+  });
+  await assert.rejects(conflictedAliases.saveDraft("chat-1", { text: "draft" }), (error) => error === conflict);
+  assert.equal(conflictWrites, 5, "the shared retry budget remains five writes");
+});

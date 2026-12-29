@@ -85,9 +85,33 @@ export function codexRewindTurnId(value) {
   if (typeof value !== "string") return null;
   const separator = value.indexOf("~");
   if (separator < 1 || separator === value.length - 1) return null;
+  const metadata = value.indexOf("#", separator + 1);
+  const encodedId = value.slice(separator + 1, metadata < 0 ? undefined : metadata);
   try {
-    const id = decodeURIComponent(value.slice(separator + 1));
+    const id = decodeURIComponent(encodedId);
     return id || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Local files bound to an opaque Codex point's verified native turn selection. */
+export function rewindImageDetails(value) {
+  if (typeof value !== "string") return null;
+  const separator = value.indexOf("~");
+  const metadata = separator < 1 ? -1 : value.indexOf("#", separator + 1);
+  if (metadata < 0) return null;
+  const encoded = value.slice(metadata + 1);
+  const colon = encoded.indexOf(":");
+  if (colon < 1 || !/^\d+$/.test(encoded.slice(0, colon))) return null;
+  const imageCount = Number(encoded.slice(0, colon));
+  if (!Number.isSafeInteger(imageCount) || imageCount < 1) return null;
+  try {
+    const paths = JSON.parse(decodeURIComponent(encoded.slice(colon + 1)));
+    if (!Array.isArray(paths)) return null;
+    const imageFiles = paths.slice(0, 32).filter((path) => typeof path === "string" && !path.includes("\0")
+      && (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path))).map((path) => ({ path }));
+    return { imageCount, imageFiles };
   } catch {
     return null;
   }
@@ -433,106 +457,19 @@ export class RewindSessionAliases {
     return this.state.drafts[String(chatId ?? "")] ?? null;
   }
 
-  async saveDraft(chatId, draft) {
-    const key = String(chatId ?? "");
-    if (!key) return false;
-    if (!this.loaded) await this.load();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const next = normalizeAliases(this.state);
-      const normalized = normalizeComposerDraft(draft);
-      const requiresAttachments = draft?.requiresAttachments === true;
-      const recoveries = next.drafts[key]?.recoveries ?? [];
-      if (!normalized.text && !normalized.images.length && !normalized.quotes.length && !requiresAttachments && !recoveries.length) delete next.drafts[key];
-      else next.drafts[key] = { ...normalized, requiresAttachments, updatedAt: Date.now(), recoveries };
-      const serialized = JSON.stringify(next);
-      try {
-        await this.io.write(this.file, serialized, this.expected);
-        this.state = next;
-        this.expected = serialized;
-        return true;
-      } catch (error) {
-        if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
-        this.loaded = false;
-        if (attempt === 4) throw error;
-        await this.load();
-      }
-    }
-    return false;
-  }
-
-  async saveRecoveryDraft(chatId, id, draft) {
-    const key = String(chatId ?? "");
-    if (!key || typeof id !== "string" || !id) return false;
-    if (!this.loaded) await this.load();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const next = normalizeAliases(this.state);
-      const normalized = normalizeComposerDraft(draft);
-      const recovery = { id, ...normalized, ...(draft?.requiresAttachments === true ? { requiresAttachments: true } : {}) };
-      if (!recovery.text && !recovery.images.length && !recovery.quotes.length) return false;
-      const current = next.drafts[key] ?? {
-        text: "", images: [], quotes: [], requiresAttachments: false, updatedAt: null, recoveries: [],
-      };
-      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
-      next.drafts[key] = { ...current, recoveries: [...recoveries, recovery].slice(-16), updatedAt: Date.now() };
-      const serialized = JSON.stringify(next);
-      try {
-        await this.io.write(this.file, serialized, this.expected);
-        this.state = next;
-        this.expected = serialized;
-        return true;
-      } catch (error) {
-        if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
-        this.loaded = false;
-        if (attempt === 4) throw error;
-        await this.load();
-      }
-    }
-    return false;
-  }
-
-  async removeRecoveryDraft(chatId, id) {
-    const key = String(chatId ?? "");
-    if (!key || typeof id !== "string" || !id) return false;
-    if (!this.loaded) await this.load();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const next = normalizeAliases(this.state);
-      const current = next.drafts[key];
-      if (!current?.recoveries?.some((entry) => entry.id === id)) return false;
-      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
-      if (!current.text && !current.images.length && !current.quotes.length && !current.requiresAttachments && !recoveries.length) delete next.drafts[key];
-      else next.drafts[key] = { ...current, recoveries };
-      const serialized = JSON.stringify(next);
-      try {
-        await this.io.write(this.file, serialized, this.expected);
-        this.state = next;
-        this.expected = serialized;
-        return true;
-      } catch (error) {
-        if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
-        this.loaded = false;
-        if (attempt === 4) throw error;
-        await this.load();
-      }
-    }
-    return false;
-  }
-
-  async clearDraft(chatId) {
-    return this.saveDraft(chatId, { text: "", requiresAttachments: false });
-  }
-
-  async link(provider, from, to, metadata = null, onCommit = null) {
+  async #writeUpdate(build, onCommit = null) {
     if (!this.loaded) await this.load();
     for (let attempt = 0; attempt < 5; attempt++) {
       const previousText = this.expected;
-      const next = linkRewindSession(this.state, provider, from, to, metadata);
-      const text = JSON.stringify(next);
+      const update = build(this.state);
+      if (update == null) return false;
+      const serialized = JSON.stringify(update.state);
       try {
-        await this.io.write(this.file, text, this.expected);
-        this.state = next;
-        this.expected = text;
-        if (typeof onCommit === "function") onCommit({ previousText, text });
-        return this.resolve(provider, from);
+        await this.io.write(this.file, serialized, this.expected);
+        this.state = update.state;
+        this.expected = serialized;
+        if (typeof onCommit === "function") onCommit({ previousText, text: serialized });
+        return typeof update.result === "function" ? update.result() : update.result;
       } catch (error) {
         if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
         this.loaded = false;
@@ -541,6 +478,62 @@ export class RewindSessionAliases {
       }
     }
     throw new Error("Could not save the rewind session map");
+  }
+
+  async saveDraft(chatId, draft) {
+    const key = String(chatId ?? "");
+    if (!key) return false;
+    return this.#writeUpdate((state) => {
+      const next = normalizeAliases(state);
+      const normalized = normalizeComposerDraft(draft);
+      const requiresAttachments = draft?.requiresAttachments === true;
+      const recoveries = next.drafts[key]?.recoveries ?? [];
+      if (!normalized.text && !normalized.images.length && !normalized.quotes.length && !requiresAttachments && !recoveries.length) delete next.drafts[key];
+      else next.drafts[key] = { ...normalized, requiresAttachments, updatedAt: Date.now(), recoveries };
+      return { state: next, result: true };
+    });
+  }
+
+  async saveRecoveryDraft(chatId, id, draft) {
+    const key = String(chatId ?? "");
+    if (!key || typeof id !== "string" || !id) return false;
+    return this.#writeUpdate((state) => {
+      const next = normalizeAliases(state);
+      const normalized = normalizeComposerDraft(draft);
+      const recovery = { id, ...normalized, ...(draft?.requiresAttachments === true ? { requiresAttachments: true } : {}) };
+      if (!recovery.text && !recovery.images.length && !recovery.quotes.length) return null;
+      const current = next.drafts[key] ?? {
+        text: "", images: [], quotes: [], requiresAttachments: false, updatedAt: null, recoveries: [],
+      };
+      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
+      next.drafts[key] = { ...current, recoveries: [...recoveries, recovery].slice(-16), updatedAt: Date.now() };
+      return { state: next, result: true };
+    });
+  }
+
+  async removeRecoveryDraft(chatId, id) {
+    const key = String(chatId ?? "");
+    if (!key || typeof id !== "string" || !id) return false;
+    return this.#writeUpdate((state) => {
+      const next = normalizeAliases(state);
+      const current = next.drafts[key];
+      if (!current?.recoveries?.some((entry) => entry.id === id)) return null;
+      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
+      if (!current.text && !current.images.length && !current.quotes.length && !current.requiresAttachments && !recoveries.length) delete next.drafts[key];
+      else next.drafts[key] = { ...current, recoveries };
+      return { state: next, result: true };
+    });
+  }
+
+  async clearDraft(chatId) {
+    return this.saveDraft(chatId, { text: "", requiresAttachments: false });
+  }
+
+  async link(provider, from, to, metadata = null, onCommit = null) {
+    return this.#writeUpdate((state) => ({
+      state: linkRewindSession(state, provider, from, to, metadata),
+      result: () => this.resolve(provider, from),
+    }), onCommit);
   }
 
   /** Link a replacement and return a compare-and-swap rollback for a staged provider commit. */

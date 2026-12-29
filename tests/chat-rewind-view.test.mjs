@@ -7,12 +7,15 @@ import {
   CODEX_REWIND_CONTROL_PREFIX,
   CODEX_REWIND_LIST_CONTROL,
   codexRewindTurnId,
+  rewindPointTimestampMs,
+  rewindImageMarker,
   rewindKeptAnchorIds,
   rewindDraftScopeKey,
   rewindPointRows,
   rewindPreview,
 } from "../mods/chat/rewind.js";
 import { QUOTE_HEADER, composeOutgoingMessage as composeQuotedMessage, parseQuotedMessage } from "../mods/chat/delegation.js";
+import { allNodes, loadCards } from "./helpers/chat-cards-fixture.mjs";
 
 const ROOT = new URL("../", import.meta.url);
 const mainSource = await readFile(new URL("mods/chat/main.js", ROOT), "utf8");
@@ -115,11 +118,12 @@ const hexId = () => "recovery-id";
 const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
-  "View", "Picker", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS",
-  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId",
+  "View", "Picker", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
+  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
 )(class {}, Picker, CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
-  rewindPointRows, rewindPreview, rewindKeptAnchorIds, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId);
+  { codex: "Codex", pi: "Pi", claude: "Claude Code" },
+  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId);
 
 const theme = {
   foreground: "fg", muted: "muted", dim: "dim", hover: "hover", selected: "selected",
@@ -137,7 +141,10 @@ function timeline(turns = 6) {
   }).flat();
 }
 
-function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl" } = {}) {
+function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null } = {}) {
+  const activeCapabilities = capabilities ?? (provider === "codex" ? { codexRewind: true } : {});
+  const listControl = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", `${provider}-rewind`);
+  const controlPrefix = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", `${provider}-rewind`);
   const points = Array.from({ length: 6 }, (_, index) => {
     const turn = 6 - index;
     const text = turn === 4 && quotePrompt
@@ -149,10 +156,13 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   const requests = [];
   const admissions = [];
   const flashes = [];
+  const historyReads = [];
+  const aliasLinks = [];
   const data = {
     items: timeline(initialTurns),
-    state: { provider: "codex", capabilities: { codexRewind: true }, phase: "idle", sessionFile, dialog: null, dialogsPending: 0 },
+    state: { provider, capabilities: activeCapabilities, commands, phase: "idle", sessionFile, dialog: null, dialogsPending: 0 },
     hasOlder: false,
+    get(id) { return this.items.find((item) => item.id === id) ?? null; },
     prepend(items) { this.items = [...items, ...this.items]; },
   };
   const composer = {
@@ -187,7 +197,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
       return true;
     },
     restorePause(_recipient, previous) { this.state.paused = previous; },
-    rebindPrimarySession() { return null; },
+    rebindPrimarySession() { return reboundRecipient; },
     bindPrimarySession() { return "primary:c-rewind-test"; },
     restoreInterruptedEdit() {},
   };
@@ -205,7 +215,11 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
       if (persistedDraft) persistedDraft = { ...persistedDraft, recoveries: (persistedDraft.recoveries ?? []).filter((entry) => entry.id !== id) };
     },
     async clearDraft() { persistedDraft = null; },
-    async link() {},
+    async link(...args) { aliasLinks.push(args); },
+    resolvedHistory(activeProvider, reference) {
+      historyReads.push([activeProvider, reference]);
+      return replacementHistory;
+    },
   };
   const tasks = [];
   const cx = {
@@ -219,7 +233,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   }
   const chat = Object.create(ChatView.prototype);
   Object.assign(chat, {
-    chat: "c-rewind-test", groupMode: false, sub: null, handoff: null, provider: "codex",
+    chat: "c-rewind-test", groupMode: false, sub: null, handoff: null, provider,
     store: data, composer, picker: null, sendQueue: queue, primaryQueueRecipientId: "primary:c-rewind-test",
     primaryQueueSessionFile: data.state.sessionFile, primaryQueueBindingInitialized: data.state.sessionFile !== null,
     rewindAliases: aliases, rewindPending: null, rewindDraftActive: false, rewindDraftSaving: Promise.resolve(),
@@ -231,9 +245,9 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
     admitSend(payload) { admissions.push(payload); return true; },
     async req(op, args) {
       requests.push({ op, args });
-      if (op === "send" && args?.text === CODEX_REWIND_LIST_CONTROL) return { disposition: "handled" };
-      if (op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)) {
-        const selected = String(args.text).slice(CODEX_REWIND_CONTROL_PREFIX.length);
+      if (op === "send" && args?.text === listControl) return { disposition: "handled" };
+      if (op === "send" && String(args?.text ?? "").startsWith(controlPrefix)) {
+        const selected = String(args.text).slice(controlPrefix.length);
         const index = activePoints.findIndex((point) => point.id === selected);
         if (index < 0) throw new Error("expired rewind choice");
         activePoints = activePoints.slice(index + 1);
@@ -244,12 +258,13 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
       if (op === "switch_session") {
         const kept = activePoints.length;
         data.items = timeline(kept);
+        if (nextSessionFile) data.state.sessionFile = nextSessionFile;
         return { disposition: "handled" };
       }
       throw new Error(`Unexpected Chat request: ${op}`);
     },
   });
-  return { chat, composer, queue, data, aliases, requests, admissions, flashes, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
+  return { chat, composer, queue, data, aliases, requests, admissions, flashes, historyReads, aliasLinks, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
 }
 
 async function bindReopenedSession(h) {
@@ -407,4 +422,217 @@ test("ordinary send, queued Send now, and Continue are blocked while rewind is a
   assert.equal(h.requests.length, requestsBefore, "none of the blocked actions contacts Codex");
   assert.equal(h.admissions.length, admissionsBefore, "none of the blocked actions dispatches a user prompt");
   assert.match(h.flashes.at(-1), /Wait until the Codex rewind finishes/);
+});
+
+test("the hovered duplicate prompt opens a distinguishable picker and never guesses by text or row position", async () => {
+  const h = fixture();
+  const target = h.data.items.find((item) => item.id === "u-4");
+  assert.equal(h.chat.canRewindItem(target), true);
+  assert.equal(h.chat.canRewindItem({ ...target }), false, "a detached lookalike is not a bound timeline entry");
+  assert.equal(h.chat.canRewindItem({ ...target, source: "external" }), false);
+  assert.equal(h.chat.canRewindItem({ ...target, from: "outside" }), false);
+  assert.equal(h.chat.canRewindItem({ ...target, parent: "assistant" }), false);
+
+  const { actions } = loadCards({}, ["actions"]);
+  const rendered = actions(target, null, {
+    t: theme, hover: target.id,
+    canRewindItem: (item) => h.chat.canRewindItem(item),
+    rewindItem: (item, cx) => h.chat.openRewindForItem(item, cx),
+  }, { time: false });
+  allNodes(rendered).find((node) => node.idValue === "rewind-u-4").click({}, h.cx);
+  await h.settle();
+
+  assert.equal(h.chat.picker.kind, "rewind");
+  assert.equal(h.chat.picker.title, "Choose the matching turn");
+  assert.match(h.chat.picker.hint, /Clicked: “Continue”/);
+  assert.match(h.chat.picker.hint, /Previous: “prompt 3”/);
+  assert.match(h.chat.picker.hint, /Next: “prompt 5”/);
+  assert.match(h.chat.picker.hint, /whole-turn boundary/);
+  const duplicatePrompts = h.chat.picker.all.filter((item) => item.label === "Continue");
+  assert.deepEqual(duplicatePrompts.map((item) => item.meta), ["Turn 4 of 6", "Turn 2 of 6"]);
+  assert.notEqual(duplicatePrompts[0].detail, duplicatePrompts[1].detail, "adjacent messages distinguish identical prompts");
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+    "opening the hover entry never applies a cutpoint");
+
+  const selected = h.chat.picker.all.find((item) => item.value === h.originalPoints[2].id);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(selected), h.cx, { via: "click" });
+  assert.equal(h.chat.rewindPending.row.value, h.originalPoints[2].id, "the selected choice retains its opaque stable ref");
+  h.chat.picker.choose(1, h.cx, { via: "click" });
+  await h.settle();
+  assert.equal(h.data.items.length, 12);
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+    "cancel leaves the session untouched");
+});
+
+test("a hovered message opens its preview only when native timestamp and text identify one cutpoint", async () => {
+  const h = fixture({ initialText: "" });
+  const source = h.data.items.find((item) => item.id === "u-4");
+  source.ts = 4200;
+  h.originalPoints[2].id = "native-ref:4200~turn-4";
+  const delegationCalls = [];
+  h.chat.delegation = { runs: [], async rewindPrimarySession(...args) { delegationCalls.push(args); } };
+  assert.equal(rewindPointTimestampMs(h.originalPoints[2].id), 4200);
+
+  assert.equal(h.chat.openRewindForItem(source, h.cx), true);
+  await h.settle();
+  assert.equal(h.chat.picker.kind, "rewind-confirm", "one exact native timestamp+text match can go straight to confirmation");
+  assert.match(h.chat.picker.title, /Turn 4 of 6/);
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+    "an exact hover match still waits for confirmation");
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.equal(h.data.items.length, 6);
+  assert.deepEqual(delegationCalls[0][2], { cutTimestamp: 4200 },
+    "the verified native point timestamp is passed to Delegation pruning as optional metadata");
+
+  const ambiguous = fixture({ initialText: "" });
+  const duplicateSource = ambiguous.data.items.find((item) => item.id === "u-4");
+  duplicateSource.ts = 4200;
+  ambiguous.originalPoints[2].id = "native-ref-a:4200~turn-4";
+  ambiguous.originalPoints[4].id = "native-ref-b:4200~turn-2";
+  ambiguous.chat.openRewindForItem(duplicateSource, ambiguous.cx);
+  await ambiguous.settle();
+  assert.equal(ambiguous.chat.picker.kind, "rewind", "two identical timestamp+text candidates keep manual selection");
+  assert.equal(ambiguous.chat.picker.all.filter((row) => row.label === "Continue").length, 2);
+  assert.match(ambiguous.chat.picker.hint, /Clicked: “Continue”/);
+  assert.equal(ambiguous.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false);
+});
+
+test("a same-turn supplementary timeline item stays out of native choices and does not block rewind without Delegation Runs", async () => {
+  const h = fixture({ initialText: "" });
+  const supplementary = { id: "u-4-follow-up", kind: "user", source: "composer", text: "One more detail" };
+  const assistant = h.data.items.findIndex((item) => item.id === "a-4");
+  h.data.items.splice(assistant, 0, supplementary);
+  const calls = [];
+  h.chat.delegation = {
+    runs: [],
+    async rewindPrimarySession(...args) { calls.push(args); },
+  };
+
+  assert.equal(h.chat.openRewindForItem(supplementary, h.cx), true);
+  await h.settle();
+  assert.equal(h.chat.picker.all.length, 6, "native choices remain one per independently rewindable whole turn");
+  assert.equal(h.chat.picker.all.some((row) => row.label === "One more detail"), false,
+    "a supplementary timeline message is not presented as its own native turn");
+  assert.match(h.chat.picker.hint, /whole-turn boundary/);
+
+  const turnFour = h.chat.picker.all.findIndex((row) => row.value === h.originalPoints[2].id);
+  h.chat.picker.choose(turnFour, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), true,
+    "native rewind can safely return to the beginning of the whole selected turn");
+  assert.deepEqual(h.data.items.map((item) => item.id), ["u-1", "a-1", "u-2", "a-2", "u-3", "a-3"]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][1], new Set(), "there are no Delegation anchors to map when the timeline has an extra user row");
+});
+
+test("the footer action menu and /rewind open the same turn-selection flow", async () => {
+  const menu = fixture({ initialText: "" });
+  menu.chat.control("chat-action:rewind", menu.cx);
+  await menu.settle();
+  const command = fixture({ initialText: "/rewind" });
+  command.chat.send(command.cx);
+  await command.settle();
+
+  assert.equal(menu.chat.picker.kind, "rewind");
+  assert.equal(command.chat.picker.kind, "rewind");
+  assert.deepEqual(menu.chat.picker.all.map(({ value, label, meta, detail }) => ({ value, label, meta, detail })),
+    command.chat.picker.all.map(({ value, label, meta, detail }) => ({ value, label, meta, detail })));
+  assert.equal(menu.admissions.length + command.admissions.length, 0, "both entry points stay within the Chat View");
+});
+
+test("/rewind owns a dynamic command with the same name and keeps arguments and Peek local", async () => {
+  const h = fixture({ commands: [{ name: "rewind", source: "dynamic", handler: "session", argv: ["agent-tool"] }] });
+  const command = h.chat.commandList().filter((entry) => entry.name === "rewind");
+  assert.equal(command.length, 1);
+  assert.equal(command[0].handler, "client");
+  h.composer.set("/rewind --force");
+  h.chat.send(h.cx);
+  await h.settle();
+  assert.equal(h.requests.length, 0, "arguments cannot be forwarded to the provider command");
+  assert.equal(h.admissions.length, 0);
+  assert.match(h.flashes.at(-1), /Use \/rewind on its own/);
+
+  const peek = fixture({ initialText: "/rewind" });
+  peek.chat.sub = "peek-terminal";
+  peek.chat.send(peek.cx);
+  await peek.settle();
+  assert.equal(peek.requests.length, 0, "Peek cannot dispatch a rewind request");
+  assert.match(peek.flashes.at(-1), /Primary Chat/);
+});
+
+test("Pi and Claude rewind controls require their Loom capability and use provider-specific control strings", async () => {
+  for (const [provider, capability] of [["pi", "piRewind"], ["claude", "claudeRewind"]]) {
+    const h = fixture({ provider, capabilities: { [capability]: true } });
+    assert.equal(h.chat.rewindUnavailableReason(), null, `${provider} is enabled only by its Loom wrapper capability`);
+    assert.equal(h.chat.commandList().find((command) => command.name === "rewind")?.handler, "client");
+    assert.equal(h.chat.openRewindPicker(h.cx), true);
+    await h.settle();
+    assert.equal(h.requests[0].args.text, `\u0000herdr-loom:${provider}-rewind:list:v1`);
+    assert.equal(h.chat.picker.kind, "rewind");
+    h.chat.picker.choose(2, h.cx, { via: "click" });
+    h.chat.picker.choose(0, h.cx, { via: "click" });
+    await h.settle();
+    assert.equal(h.requests.find(({ args }) => String(args?.text ?? "").includes(":apply:v1:"))?.args.text,
+      `\u0000herdr-loom:${provider}-rewind:apply:v1:${h.originalPoints[2].id}`);
+    assert.equal(h.chat.rewindDraftKey, rewindDraftScopeKey(provider, "/sessions/original.jsonl"));
+  }
+
+  const unwrapped = fixture({ provider: "pi", capabilities: { codexRewind: true } });
+  assert.match(unwrapped.chat.rewindUnavailableReason(), /Pi rewind support/);
+  unwrapped.chat.openRewindPicker(unwrapped.cx);
+  await unwrapped.settle();
+  assert.equal(unwrapped.requests.length, 0, "a Codex capability cannot enable Pi rewind");
+});
+
+test("turn rows and previews remove the active provider's attachment marker", async () => {
+  const h = fixture({ provider: "pi", capabilities: { piRewind: true }, initialText: "" });
+  h.originalPoints[2].text += rewindImageMarker("pi");
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+
+  const row = h.chat.picker.all.find((item) => item.value === h.originalPoints[2].id);
+  assert.equal(row.label, "Continue", "the provider marker is not shown as prompt text");
+  assert.equal(row.requiresAttachments, true);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(row), h.cx, { via: "click" });
+  const confirmationText = textIn(h.chat.picker.view(theme, () => {}, { width: 560 }));
+  assert.match(confirmationText, /Re-add its attachment before sending/);
+  h.chat.picker.choose(1, h.cx, { via: "click" });
+  await h.settle();
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false);
+});
+
+test("Claude uses the wrapper-committed replacement alias and saves the selected draft without rewriting metadata", async () => {
+  const replacementHistory = {
+    sourcePath: "/sessions/claude-original.jsonl",
+    sourceId: "source-session-id",
+    beforeTurnId: "native/turn-4",
+    beforeAssistantId: "assistant-turn-3",
+    replacementId: "replacement-session-id",
+    replacementPath: "/sessions/claude-replacement.jsonl",
+    pending: true,
+  };
+  const h = fixture({
+    provider: "claude",
+    capabilities: { claudeRewind: true },
+    sessionFile: replacementHistory.sourcePath,
+    nextSessionFile: replacementHistory.replacementPath,
+    replacementHistory,
+    reboundRecipient: "primary:c-rewind-test-replacement",
+  });
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.deepEqual(h.historyReads, [["claude", replacementHistory.replacementPath]],
+    "the View reads wrapper metadata after the replacement path arrives");
+  assert.deepEqual(h.aliasLinks, [], "the View preserves the wrapper's committed alias instead of rewriting it");
+  assert.equal(h.chat.rewindDraftKey, rewindDraftScopeKey("claude", replacementHistory.replacementPath));
+  assert.equal(h.savedDraft().text, "Continue", "the selected correction remains available as the active draft");
+  assert.equal(h.requests.some(({ op, args }) => op === "switch_session" && args.path === replacementHistory.sourcePath), true,
+    "the View asks the wrapper to switch from the old path and lets the adapter map the replacement");
 });

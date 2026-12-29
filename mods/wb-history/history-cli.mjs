@@ -519,13 +519,42 @@ export function parsePiTurn(row) {
   return text ? { role: message.role, text, key: typeof message.responseId === "string" ? `pi:${message.responseId}` : null } : null;
 }
 
+/** Return Pi's persisted ancestry, or null when an older transcript has no usable entry graph. */
+export function piActiveEntryIds(entries) {
+  const rows = Array.isArray(entries) ? entries : [];
+  const hasRewindMarker = rows.some((entry) => entry?.type === "custom" && entry.customType === "herdr-pi-rewind");
+  const byId = new Map();
+  for (const entry of rows) {
+    if (typeof entry?.id === "string" && entry.id) byId.set(entry.id, entry);
+    else if (entry?.type === "message" || entry?.type === "custom" && entry.customType === "herdr-pi-rewind") {
+      return hasRewindMarker ? new Set() : null;
+    }
+  }
+  const leafId = [...byId.keys()].at(-1);
+  if (!leafId) return hasRewindMarker ? new Set() : null;
+  const active = new Set();
+  let currentId = leafId;
+  while (currentId) {
+    if (active.has(currentId)) return hasRewindMarker ? new Set() : null;
+    active.add(currentId);
+    const entry = byId.get(currentId);
+    if (!entry) return hasRewindMarker ? new Set() : null;
+    currentId = typeof entry.parentId === "string" && entry.parentId ? entry.parentId : null;
+  }
+  return active;
+}
+
 async function readPi(file, retain) {
   const collector = makeTurnCollector(retain);
+  const entries = [];
+  const pendingTurns = [];
   let id = null;
   let title = null;
   let cwd = null;
   let updatedAt = null;
   for await (const row of jsonl(file)) {
+    if (typeof row.id === "string" && row.id) entries.push({ id: row.id, parentId: row.parentId, type: row.type, customType: row.customType });
+    else if (row.type === "message") entries.push({ type: "message" });
     if (row.type === "session") {
       if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
       if (!id && typeof row.id === "string") id = row.id;
@@ -534,7 +563,12 @@ async function readPi(file, retain) {
     const rowUpdatedAt = timestamp(row.timestamp);
     if (rowUpdatedAt != null) updatedAt = Math.max(updatedAt ?? 0, rowUpdatedAt);
     const turn = parsePiTurn(row);
-    if (turn) collector.add(turn.role, turn.text, turn.key);
+    if (turn) pendingTurns.push({ id: typeof row.id === "string" ? row.id : null, turn });
+  }
+  const activeIds = piActiveEntryIds(entries);
+  for (const { id: entryId, turn } of pendingTurns) {
+    if (activeIds && (entryId === null || !activeIds.has(entryId))) continue;
+    collector.add(turn.role, turn.text, turn.key);
   }
   return {
     ...collector,
@@ -1011,11 +1045,15 @@ async function listAgy(cwd, geminiRoot, {
   return sessions;
 }
 
-async function findPiSessions(sessionsRoot) {
+async function findPiSessions(sessionsRoot, includeRootFiles = false) {
   let directories;
   try { directories = await fs.readdir(sessionsRoot, { withFileTypes: true }); } catch { return []; }
   const files = [];
   for (const directory of directories) {
+    if (includeRootFiles && directory.isFile() && directory.name.endsWith(".jsonl")) {
+      files.push(path.join(sessionsRoot, directory.name));
+      continue;
+    }
     if (!directory.isDirectory() || !directory.name.startsWith("--") || !directory.name.endsWith("--")) continue;
     let entries;
     try { entries = await fs.readdir(path.join(sessionsRoot, directory.name), { withFileTypes: true }); } catch { continue; }
@@ -1026,9 +1064,9 @@ async function findPiSessions(sessionsRoot) {
   return files;
 }
 
-async function listPi(cwd, sessionsRoot, provider = "pi") {
+async function listPi(cwd, sessionsRoot, provider = "pi", includeRootFiles = false) {
   const sessions = [];
-  for (const sessionRef of await findPiSessions(sessionsRoot)) {
+  for (const sessionRef of await findPiSessions(sessionsRoot, includeRootFiles)) {
     const metadata = await readPiSessionMeta(sessionRef);
     if (!metadata.cwd || !await sameCwd(metadata.cwd, cwd)) continue;
     const data = await readPi(sessionRef, 0);
@@ -1239,7 +1277,10 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
         const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
         return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
       }
-      if (driver === "pi-jsonl") return listPi(normalizedCwd, root, record.id);
+      if (driver === "pi-jsonl") {
+        const includeRootFiles = Boolean(record.history.envRoot && typeof env[record.history.envRoot] === "string" && env[record.history.envRoot]);
+        return listPi(normalizedCwd, root, record.id, includeRootFiles);
+      }
       if (driver === "myflicker-jsonl") {
         return listMyFlicker(normalizedCwd, cwd, record.id, {
           projectsRoots: roots,

@@ -5,15 +5,36 @@ const defaultOneLine = (value) => String(value ?? "").replace(/\s+/g, " ").trim(
 export const REWIND_SESSION_ALIASES_FILE = "rewind-session-aliases.json";
 export const CODEX_REWIND_LIST_CONTROL = "\u0000herdr-loom:codex-rewind:list:v1";
 export const CODEX_REWIND_CONTROL_PREFIX = "\u0000herdr-loom:codex-rewind:apply:v1:";
+export const CLAUDE_REWIND_LIST_CONTROL = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", "claude-rewind");
+export const CLAUDE_REWIND_CONTROL_PREFIX = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", "claude-rewind");
 export const REWIND_IMAGE_MARKER = "\u0000herdr-loom:codex-rewind:image:v1";
 
-export function cleanRewindPointText(value) {
+export function rewindImageMarker(provider = "codex") {
+  const name = typeof provider === "string" && provider ? provider : "codex";
+  return REWIND_IMAGE_MARKER.replace("codex-rewind", `${name}-rewind`);
+}
+
+export function cleanRewindPointText(value, provider = "codex") {
   const raw = String(value ?? "");
-  const requiresAttachments = raw.includes(REWIND_IMAGE_MARKER);
+  const marker = rewindImageMarker(provider);
+  const requiresAttachments = raw.includes(marker);
   return {
-    text: raw.split(REWIND_IMAGE_MARKER).join("").trim(),
+    text: raw.split(marker).join("").trim(),
     requiresAttachments,
   };
+}
+
+/** Read the optional epoch-millisecond timestamp carried by a rewind picker ref. */
+export function rewindPointTimestampMs(value) {
+  if (typeof value !== "string") return null;
+  const separator = value.indexOf("~");
+  if (separator < 1) return null;
+  const colon = value.slice(0, separator).lastIndexOf(":");
+  if (colon < 1) return null;
+  const raw = value.slice(colon + 1, separator);
+  if (!/^\d+$/.test(raw)) return null;
+  const time = Number(raw);
+  return Number.isSafeInteger(time) && time >= 0 ? time : null;
 }
 
 /** Read the native Codex cutpoint from a picker ref without accepting an unbound ref. */
@@ -63,7 +84,7 @@ function normalizeComposerDraft(value) {
 
 function normalizeRecovery(value) {
   if (!isObject(value) || typeof value.id !== "string" || !value.id) return null;
-  return { id: value.id, ...normalizeComposerDraft(value) };
+  return { id: value.id, ...normalizeComposerDraft(value), ...(value.requiresAttachments === true ? { requiresAttachments: true } : {}) };
 }
 
 function normalizeAliases(value) {
@@ -97,7 +118,17 @@ function normalizeAliases(value) {
     for (const [targetPath, entry] of Object.entries(map)) {
       if (!targetPath || !isObject(entry) || typeof entry.sourcePath !== "string" || !entry.sourcePath
         || typeof entry.beforeTurnId !== "string" || !entry.beforeTurnId) continue;
-      valid[targetPath] = { sourcePath: entry.sourcePath, beforeTurnId: entry.beforeTurnId };
+      valid[targetPath] = {
+        sourcePath: entry.sourcePath,
+        beforeTurnId: entry.beforeTurnId,
+        ...(typeof entry.sourceId === "string" && entry.sourceId ? { sourceId: entry.sourceId } : {}),
+        ...(typeof entry.beforeAssistantId === "string" && entry.beforeAssistantId ? { beforeAssistantId: entry.beforeAssistantId } : {}),
+        ...(entry.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
+        ...(typeof entry.replacementId === "string" && entry.replacementId ? { replacementId: entry.replacementId } : {}),
+        ...(typeof entry.forkSourcePath === "string" && entry.forkSourcePath ? { forkSourcePath: entry.forkSourcePath } : {}),
+        ...(typeof entry.forkSourceId === "string" && entry.forkSourceId ? { forkSourceId: entry.forkSourceId } : {}),
+        ...(typeof entry.pending === "boolean" ? { pending: entry.pending } : {}),
+      };
     }
     if (Object.keys(valid).length) rewindHistory[provider] = valid;
   }
@@ -138,10 +169,18 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
   else delete aliases[provider];
   const rewindHistory = { ...prev.rewindHistory };
   if (metadata && typeof metadata.beforeTurnId === "string" && metadata.beforeTurnId && from !== latest) {
-    rewindHistory[provider] = {
-      ...(rewindHistory[provider] ?? {}),
-      [latest]: { sourcePath: from, beforeTurnId: metadata.beforeTurnId },
+    const entry = {
+      sourcePath: from,
+      beforeTurnId: metadata.beforeTurnId,
+      ...(typeof metadata.sourceId === "string" && metadata.sourceId ? { sourceId: metadata.sourceId } : {}),
+      ...(typeof metadata.beforeAssistantId === "string" && metadata.beforeAssistantId ? { beforeAssistantId: metadata.beforeAssistantId } : {}),
+      ...(metadata.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
+      ...(typeof metadata.replacementId === "string" && metadata.replacementId ? { replacementId: metadata.replacementId } : {}),
+      ...(typeof metadata.forkSourcePath === "string" && metadata.forkSourcePath ? { forkSourcePath: metadata.forkSourcePath } : {}),
+      ...(typeof metadata.forkSourceId === "string" && metadata.forkSourceId ? { forkSourceId: metadata.forkSourceId } : {}),
+      ...(typeof metadata.pending === "boolean" ? { pending: metadata.pending } : {}),
     };
+    rewindHistory[provider] = { ...(rewindHistory[provider] ?? {}), [latest]: entry };
   }
   const drafts = { ...prev.drafts };
   const sourceDraftKey = rewindDraftScopeKey(provider, from);
@@ -160,6 +199,26 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       updatedAt: Math.max(sourceDraft.updatedAt ?? 0, targetDraft?.updatedAt ?? 0) || null,
     };
     delete drafts[sourceDraftKey];
+  }
+  if (metadata && isObject(metadata.draft) && targetDraftKey) {
+    const existing = drafts[targetDraftKey];
+    const selected = normalizeComposerDraft(metadata.draft);
+    const recoveries = new Map((existing?.recoveries ?? []).map((recovery) => [recovery.id, recovery]));
+    const hasExisting = existing && (existing.text || existing.images?.length || existing.quotes?.length || existing.requiresAttachments);
+    const sameAsExisting = hasExisting && existing.text === selected.text
+      && JSON.stringify(existing.images ?? []) === JSON.stringify(selected.images)
+      && JSON.stringify(existing.quotes ?? []) === JSON.stringify(selected.quotes)
+      && existing.requiresAttachments === (metadata.draft.requiresAttachments === true);
+    if (hasExisting && !sameAsExisting) {
+      const id = `rewind:${sourceDraftKey ?? targetDraftKey}`;
+      recoveries.set(id, normalizeRecovery({ id, ...existing }));
+    }
+    drafts[targetDraftKey] = {
+      ...selected,
+      requiresAttachments: metadata.draft.requiresAttachments === true,
+      updatedAt: Number.isFinite(metadata.draft.updatedAt) ? metadata.draft.updatedAt : Date.now(),
+      recoveries: [...recoveries.values()].slice(-16),
+    };
   }
   return { version: 1, aliases, drafts, rewindHistory };
 }
@@ -196,6 +255,18 @@ export class RewindSessionAliases {
   /** The one-step source cutpoint attached to this exact native path. */
   history(provider, reference) {
     return this.state.rewindHistory?.[String(provider ?? "")]?.[String(reference ?? "")] ?? null;
+  }
+
+  resolvedHistory(provider, reference) {
+    const key = String(provider ?? "");
+    const latest = this.resolve(key, String(reference ?? ""));
+    return this.state.rewindHistory?.[key]?.[latest] ?? null;
+  }
+
+  recovery(provider, reference) {
+    const latest = this.resolve(provider, String(reference ?? ""));
+    const entry = this.resolvedHistory(provider, latest);
+    return entry?.pending === true ? { ...entry, replacementPath: latest } : null;
   }
 
   draft(chatId) {
@@ -312,20 +383,28 @@ export class RewindSessionAliases {
 }
 
 /** Add position and neighboring prompts to the newest-first backend points. */
-export function rewindPointRows(points, oneLine = defaultOneLine) {
+export function rewindPointRows(points, oneLine = defaultOneLine, provider = "codex") {
+  if (typeof oneLine === "string") {
+    provider = oneLine;
+    oneLine = defaultOneLine;
+  }
   const list = Array.isArray(points) ? points : [];
   const total = list.length;
   return list.map((point, index) => {
-    const before = oneLine(list[index + 1]?.text) || "the start of the conversation";
-    const after = oneLine(list[index - 1]?.text) || "the latest message";
+    const before = oneLine(cleanRewindPointText(list[index + 1]?.text, provider).text) || "the start of the conversation";
+    const after = oneLine(cleanRewindPointText(list[index - 1]?.text, provider).text) || "the latest message";
+    const clean = cleanRewindPointText(point?.text, provider);
     const turn = total - index;
-    const label = oneLine(cleanRewindPointText(point?.text).text) || "(an image)";
+    const label = oneLine(clean.text) || "(an image)";
     return {
       value: point?.id,
       label,
       meta: `Turn ${turn} of ${total}`,
       detail: `Before: ${before} · After: ${after}`,
       point,
+      text: clean.text,
+      requiresAttachments: clean.requiresAttachments,
+      provider,
       turn,
       total,
       keep: turn - 1,
@@ -334,15 +413,15 @@ export function rewindPointRows(points, oneLine = defaultOneLine) {
   }).filter((row) => typeof row.value === "string" && row.value);
 }
 
-/** The selected Codex user turn is removed, along with every later turn. */
-export function rewindPreview(row) {
+/** The selected user turn is removed, along with every later turn. */
+export function rewindPreview(row, provider = row?.provider ?? "codex") {
   if (!row || !Number.isInteger(row.turn) || !Number.isInteger(row.total) || row.turn < 1 || row.turn > row.total) return null;
   return {
     turn: row.turn,
     total: row.total,
     keep: row.turn - 1,
     remove: row.total - row.turn + 1,
-    ...cleanRewindPointText(row.point?.text),
+    ...cleanRewindPointText(row.point?.text, provider),
   };
 }
 

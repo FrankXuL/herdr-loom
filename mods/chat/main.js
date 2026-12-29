@@ -62,12 +62,10 @@ import { DialogCard } from "./dialogs.js";
 import { AsyncQuestions } from "./async-questions.js";
 import { Debug } from "./debug.js";
 import {
-  CODEX_REWIND_CONTROL_PREFIX,
-  CODEX_REWIND_LIST_CONTROL,
-  REWIND_IMAGE_MARKER,
   REWIND_SESSION_ALIASES_FILE,
   RewindSessionAliases,
   codexRewindTurnId,
+  rewindPointTimestampMs,
   rewindDraftScopeKey,
   rewindPointRows,
   rewindKeptAnchorIds,
@@ -387,6 +385,7 @@ export default class HerdrChat extends View {
     this.rewindDraftScopeToken = 0;
     this.rewindBlocked = null;
     this.contextDetailsOpen = false;
+    this.chatActionsOpen = false;
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
     this.expanded = new Set();
     this.chatFind = { open: false, input: null, matches: [], at: -1, pending: null };
@@ -1468,7 +1467,7 @@ export default class HerdrChat extends View {
     if (!["copy", "transcript", "resume", "fork"].includes(localCommand)
       && !this.guardRewindPending("send a message", cx)) return false;
     if (this.rewindBlocked) {
-      this.flash("The Codex history needs to be reloaded before sending", cx);
+      this.flash(`The ${this.providerName()} history needs to be reloaded before sending`, cx);
       return false;
     }
     if (this.groupMode) return this.sendMember(cx, mode, options);
@@ -2305,9 +2304,11 @@ export default class HerdrChat extends View {
       if (!target?.sessionId) return [];
       return this.group?.commands(target.sessionId) ?? [];
     }
-    const base = this.store.state.commands ?? [];
+    // `/rewind` is a Loom-owned name. A provider's dynamic command with the
+    // same spelling cannot claim it or route it to a host/agent.
+    const base = (this.store.state.commands ?? []).filter((command) => command?.name !== "rewind");
     const extras = this.chatControlCommands();
-    if (this.caps()?.codexRewind === true) extras.push({ name: "rewind", description: "Return this Codex conversation to before a selected turn", source: "builtin", handler: "client" });
+    if (this.rewindProviderId()) extras.push({ name: "rewind", description: `Return this ${this.providerName()} conversation to before a selected turn`, source: "builtin", handler: "client" });
     if (this.autonomous) extras.push({ name: "auto-delegate", description: "Toggle autonomous delegation for this Chat", source: "builtin", handler: "client", args: "[on|off]" });
     if (!extras.length) return base;
     const known = new Set(base.map((c) => c.name));
@@ -4049,9 +4050,9 @@ export default class HerdrChat extends View {
 
   rewindUnavailableReason() {
     if (this.groupMode || this.sub) return "/rewind is only available in a Primary Chat";
-    if (this.providerId() !== "codex" || this.caps()?.codexRewind !== true) return "This Chat does not have Codex rewind support";
-    if (typeof this.store.state.sessionFile !== "string" || !this.store.state.sessionFile) return "Wait for Codex to finish opening this session before rewinding";
-    if (this.store.state.phase !== "idle" || this.store.state.dialog || this.store.state.dialogsPending) return "Wait until Codex is idle and all approvals are closed";
+    if (!this.rewindProviderId()) return `This Chat does not have ${this.providerName()} rewind support`;
+    if (typeof this.store.state.sessionFile !== "string" || !this.store.state.sessionFile) return `Wait for ${this.providerName()} to finish opening this session before rewinding`;
+    if (this.store.state.phase !== "idle" || this.store.state.dialog || this.store.state.dialogsPending) return `Wait until ${this.providerName()} is idle and all approvals are closed`;
     if (this.handoff || this.store.state.handoff) return "Return to Chat before rewinding this conversation";
     if ((this.delegation?.runs ?? []).some((run) => !["completed", "stopped", "failed"].includes(run.status))) {
       return "Wait until related Delegation Runs are finished before rewinding";
@@ -4064,8 +4065,67 @@ export default class HerdrChat extends View {
 
   guardRewindPending(action, cx) {
     if (!this.rewindPending) return true;
-    this.flash(`Wait until the Codex rewind finishes before you ${action}`, cx);
+    this.flash(`Wait until the ${this.providerName()} rewind finishes before you ${action}`, cx);
     return false;
+  }
+
+  // The three Loom wrappers share one protocol shape. A provider must opt in
+  // through its explicit capability before its control namespace is exposed.
+  rewindProviderId() {
+    const provider = this.providerId();
+    const caps = this.caps();
+    if (provider === "codex" && caps?.codexRewind === true) return provider;
+    if (provider === "pi" && caps?.piRewind === true) return provider;
+    if (provider === "claude" && caps?.claudeRewind === true) return provider;
+    return null;
+  }
+
+  canRewindItem(item) {
+    if (this.groupMode || this.sub || !this.rewindProviderId() || item?.kind !== "user") return false;
+    if (item.parent || item.from || !["composer", "queued"].includes(item.source)) return false;
+    return this.store.get?.(item.id) === item;
+  }
+
+  openRewindForItem(item, cx) {
+    if (!this.canRewindItem(item)) return false;
+    // Timeline rows currently have no native cutpoint identity. Open the
+    // neighbor-aware picker rather than guessing by repeated prompt text/index.
+    return this.openRewindPicker(cx, this.composer.draft(), item);
+  }
+
+  rewindSourceHint(sourceItem) {
+    const users = this.store.items.filter((item) => item?.kind === "user" && !item.parent);
+    const selected = users.findIndex((item) => item.id === sourceItem?.id);
+    const brief = (item) => {
+      const text = String(stripClientEnvelopes(item?.text ?? "")).replace(/\s+/g, " ").trim()
+        || (item?.images?.length ? "(an image)" : "(empty message)");
+      return text.length > 34 ? `${text.slice(0, 33).trimEnd()}…` : text;
+    };
+    const parts = [`Clicked: “${brief(sourceItem)}”`];
+    if (selected > 0) parts.push(`Previous: “${brief(users[selected - 1])}”`);
+    if (selected >= 0 && selected + 1 < users.length) parts.push(`Next: “${brief(users[selected + 1])}”`);
+    parts.push("rewind uses a whole-turn boundary");
+    return parts.join(" · ");
+  }
+
+  rewindSourceMatch(rows, sourceItem, pending) {
+    if (!sourceItem || !this.canRewindItem(sourceItem)
+      || this.store.state.sessionFile !== pending.oldSessionFile
+      || !Number.isSafeInteger(sourceItem.ts) || sourceItem.ts < 0) return null;
+    const visibleText = (value) => String(stripClientEnvelopes(value ?? "")).replace(/\s+/g, " ").trim();
+    const sourceText = visibleText(sourceItem.text);
+    const sourceHasAttachments = Boolean(sourceItem.images?.length);
+    const matches = rows.filter((row) => rewindPointTimestampMs(row.value) === sourceItem.ts
+      && visibleText(row.text) === sourceText
+      && Boolean(row.requiresAttachments) === sourceHasAttachments);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  rewindControlText(operation, value = null, provider = this.rewindProviderId()) {
+    if (!["codex", "pi", "claude"].includes(provider)) return null;
+    if (operation === "list") return `\u0000herdr-loom:${provider}-rewind:list:v1`;
+    if (operation === "apply" && typeof value === "string" && value) return `\u0000herdr-loom:${provider}-rewind:apply:v1:${value}`;
+    return null;
   }
 
   rewindDraftSnapshot() {
@@ -4078,8 +4138,8 @@ export default class HerdrChat extends View {
   }
 
   syncRewindDraftScope(sessionFile, cx) {
-    const provider = this.providerId();
-    if (this.sub || provider !== "codex" || !sessionFile || this.rewindPending) return;
+    const provider = this.rewindProviderId();
+    if (this.sub || !provider || !sessionFile || this.rewindPending) return;
     if (this.rewindDraftRequestedSessionFile === sessionFile) return;
     this.rewindDraftRequestedSessionFile = sessionFile;
     const token = this.rewindDraftScopeToken += 1;
@@ -4184,7 +4244,7 @@ export default class HerdrChat extends View {
     pending.recoveryId = id;
     const saved = { ...draft, label: draft.label ?? "Before rewind" };
     const scopeKey = this.rewindDraftKey
-      ?? rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", pending.oldSessionFile));
+      ?? rewindDraftScopeKey(pending.provider, this.rewindAliases.resolve(pending.provider, pending.oldSessionFile));
     await this.rewindAliases.saveRecoveryDraft(scopeKey, id, saved);
     if (!this.composer.recoveries.some((entry) => entry.rewindRecoveryId === id)) {
       const recovery = this.composer.addRecovery(saved, "saved");
@@ -4198,7 +4258,7 @@ export default class HerdrChat extends View {
     if (!id) return;
     try {
       const scopeKey = this.rewindDraftKey
-        ?? rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", pending.oldSessionFile));
+        ?? rewindDraftScopeKey(pending.provider, this.rewindAliases.resolve(pending.provider, pending.oldSessionFile));
       await this.rewindAliases.removeRecoveryDraft(scopeKey, id);
       const recovery = this.composer.recoveries.find((entry) => entry.rewindRecoveryId === id);
       if (recovery) this.composer.removeRecovery(recovery.id);
@@ -4214,13 +4274,16 @@ export default class HerdrChat extends View {
     return true;
   }
 
-  openRewindPicker(cx, draft = this.composer.draft()) {
-    if (this.rewindPending) return this.flash("A Codex rewind is already in progress", cx);
+  openRewindPicker(cx, draft = this.composer.draft(), sourceItem = null) {
+    if (this.rewindPending) return this.flash(`A ${this.providerName()} rewind is already in progress`, cx);
+    if (sourceItem && !this.canRewindItem(sourceItem)) return false;
     const reason = this.rewindUnavailableReason();
     if (reason) return this.flash(reason, cx);
+    const provider = this.rewindProviderId();
     const queue = this.sendQueue.stateFor(this.primaryQueueRecipientId);
     const pending = {
       status: "loading",
+      provider,
       oldSessionFile: this.store.state.sessionFile ?? null,
       previousPause: queue.paused,
       pauseAdded: false,
@@ -4237,26 +4300,27 @@ export default class HerdrChat extends View {
       if (!pending.pauseAdded) return this.flash("The queued messages changed; try /rewind again", cx);
     }
     this.rewindPending = pending;
-    const picker = new Picker("rewind", "Loading Codex turns…", [], () => {}, { loading: true, empty: "No Codex turns to rewind" });
+    const picker = new Picker("rewind", `Loading ${this.providerName()} turns…`, [], () => {}, { loading: true, empty: `No ${this.providerName()} turns to rewind` });
     this.openPicker(picker, cx);
     cx.spawn(async (cx) => {
       try {
         await this.rewindAliases.load();
-        const listed = await this.req("send", { text: CODEX_REWIND_LIST_CONTROL, mode: "auto" }, cx, { timeout: 90_000 });
-        if (listed?.disposition !== "handled") throw new Error("Codex did not accept the local rewind list request");
+        const listed = await this.req("send", { text: this.rewindControlText("list", null, provider), mode: "auto" }, cx, { timeout: 90_000 });
+        if (listed?.disposition !== "handled") throw new Error(`${this.providerName()} did not accept the local rewind list request`);
         const data = await this.req("fork_points", {}, cx, { timeout: 90_000 });
         if (this.rewindPending !== pending) return;
-        const rows = rewindPointRows(data?.points);
-        if (!rows.length) throw new Error("There are no user turns in this Codex session yet");
+        const rows = rewindPointRows(data?.points, provider);
+        if (!rows.length) throw new Error(`There are no user turns in this ${this.providerName()} session yet`);
         const snapshotTurnIds = rows.map((row) => codexRewindTurnId(row.value));
-        if (snapshotTurnIds.some((id) => !id)) throw new Error("Codex returned a rewind choice without a stable turn ID");
+        if (snapshotTurnIds.some((id) => !id)) throw new Error(`${this.providerName()} returned a rewind choice without a stable turn ID`);
         pending.rows = rows;
         pending.snapshotTurnIds = snapshotTurnIds;
         pending.status = "selecting";
-        picker.title = "Choose a turn to return to";
+        picker.title = sourceItem ? "Choose the matching turn" : "Choose a turn to return to";
+        picker.hint = sourceItem ? this.rewindSourceHint(sourceItem) : null;
         picker.setItems(rows, {}, cx);
         picker.onChoose = (row, cx) => {
-          let preview = rewindPreview(row);
+          let preview = rewindPreview(row, pending.provider);
           if (!preview) return this.flash("That rewind choice is invalid; load the list again", cx);
           const visibleText = stripClientEnvelopes(preview.text);
           const parsed = visibleText.includes(QUOTE_HEADER) ? parseQuotedMessage(visibleText) : null;
@@ -4269,7 +4333,7 @@ export default class HerdrChat extends View {
           const beforeTurnId = codexRewindTurnId(row.value);
           const expectedTurnIds = rows.slice(selectedIndex + 1).map((candidate) => codexRewindTurnId(candidate.value));
           if (selectedIndex < 0 || !beforeTurnId || expectedTurnIds.length !== preview.keep || expectedTurnIds.some((id) => !id)) {
-            return this.flash("That rewind choice no longer has a stable Codex turn ID; load the list again", cx);
+            return this.flash(`That rewind choice no longer has a stable ${this.providerName()} turn ID; load the list again`, cx);
           }
           pending.row = row;
           pending.preview = preview;
@@ -4297,6 +4361,8 @@ export default class HerdrChat extends View {
           }, { empty: "Choose confirm or cancel" });
           this.openPicker(confirm, cx);
         };
+        const sourceMatch = sourceItem ? this.rewindSourceMatch(rows, sourceItem, pending) : null;
+        if (sourceMatch) return picker.onChoose(sourceMatch, cx);
         this.debug.mark();
         cx.notify();
       } catch (error) {
@@ -4320,6 +4386,7 @@ export default class HerdrChat extends View {
       .filter((id) => typeof id === "string" && id));
     let kept = rewindKeptAnchorIds(this.store.items, row);
     const unresolvedRunAnchors = () => [...runAnchorIds].filter((id) => !this.store.items.some((item) => !item.parent && item.id === id));
+    if (kept === null && runAnchorIds.size === 0) return [];
     while ((kept === null || unresolvedRunAnchors().length) && this.store.hasOlder) {
       const before = this.store.items[0]?.id;
       if (!before) break;
@@ -4335,15 +4402,15 @@ export default class HerdrChat extends View {
       kept = rewindKeptAnchorIds(this.store.items, row);
       if (this.store.items[0]?.id === oldFirst) break;
     }
-    if (kept === null) throw new Error("Could not load the selected Codex turn into Chat history");
+    if (kept === null) throw new Error(`Could not load the selected ${this.providerName()} turn into Chat history`);
     return kept;
   }
 
-  async loadRewindTurnIds(cx) {
-    const listed = await this.req("send", { text: CODEX_REWIND_LIST_CONTROL, mode: "auto" }, cx, { timeout: 90_000 });
-    if (listed?.disposition !== "handled") throw new Error("Codex did not reload the local rewind list");
+  async loadRewindTurnIds(cx, provider = this.rewindProviderId()) {
+    const listed = await this.req("send", { text: this.rewindControlText("list", null, provider), mode: "auto" }, cx, { timeout: 90_000 });
+    if (listed?.disposition !== "handled") throw new Error(`${this.providerName()} did not reload the local rewind list`);
     const data = await this.req("fork_points", {}, cx, { timeout: 90_000 });
-    return rewindPointRows(data?.points).map((row) => codexRewindTurnId(row.value));
+    return rewindPointRows(data?.points, provider).map((row) => codexRewindTurnId(row.value));
   }
 
   sameRewindTurnIds(actual, expected) {
@@ -4353,20 +4420,32 @@ export default class HerdrChat extends View {
 
   async finishRewind(pending, newSessionFile, cx) {
     if (pending.oldSessionFile && newSessionFile && pending.oldSessionFile !== newSessionFile) {
-      if (!pending.beforeTurnId) throw new Error("The selected Codex cutpoint could not be saved");
-      await this.rewindAliases.link("codex", pending.oldSessionFile, newSessionFile, { beforeTurnId: pending.beforeTurnId });
+      if (!pending.beforeTurnId) throw new Error(`The selected ${this.providerName()} cutpoint could not be saved`);
+      if (pending.provider === "claude") {
+        await this.rewindAliases.load();
+        const committed = this.rewindAliases.resolvedHistory("claude", newSessionFile);
+        if (!committed || committed.sourcePath !== pending.oldSessionFile
+          || committed.beforeTurnId !== pending.beforeTurnId
+          || (committed.replacementPath && committed.replacementPath !== newSessionFile)) {
+          throw new Error("Claude did not commit the selected native rewind cutpoint");
+        }
+      } else {
+        await this.rewindAliases.link(pending.provider, pending.oldSessionFile, newSessionFile, { beforeTurnId: pending.beforeTurnId });
+      }
       const nextRecipient = this.sendQueue.rebindPrimarySession(this.chat, pending.oldSessionFile, newSessionFile);
-      if (!nextRecipient) throw new Error("The Codex session changed but its queued messages could not be rebound");
+      if (!nextRecipient) throw new Error(`${this.providerName()} changed the session but its queued messages could not be rebound`);
       this.primaryQueueRecipientId = nextRecipient;
       this.primaryQueueSessionFile = newSessionFile;
       this.primaryQueueBindingInitialized = true;
     }
-    await this.delegation?.rewindPrimarySession?.(newSessionFile, new Set(pending.keptAnchorIds));
+    const cutTimestamp = rewindPointTimestampMs(pending.row?.value);
+    const delegationOptions = cutTimestamp === null ? undefined : { cutTimestamp };
+    await this.delegation?.rewindPrimarySession?.(newSessionFile, new Set(pending.keptAnchorIds), delegationOptions);
     this.primarySessionFile = newSessionFile;
     this.rewindBlocked = null;
     this.rewindDraftScopeToken += 1;
     this.rewindDraftRequestedSessionFile = newSessionFile;
-    this.rewindDraftKey = rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", newSessionFile));
+    this.rewindDraftKey = rewindDraftScopeKey(pending.provider, this.rewindAliases.resolve(pending.provider, newSessionFile));
     this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
     this.rewindDraftActive = false;
     this.rewindRequiresAttachments = pending.preview.requiresAttachments;
@@ -4392,7 +4471,7 @@ export default class HerdrChat extends View {
     if (reason || (this.store.state.sessionFile ?? null) !== pending.oldSessionFile) {
       this.cancelRewindPending(pending);
       this.picker = null;
-      this.flash(reason ?? "The Codex session changed; load the rewind list again", cx);
+      this.flash(reason ?? `The ${this.providerName()} session changed; load the rewind list again`, cx);
       cx.notify();
       return;
     }
@@ -4415,21 +4494,21 @@ export default class HerdrChat extends View {
       }
       try {
         const result = await this.req("send", {
-          text: `${CODEX_REWIND_CONTROL_PREFIX}${pending.row.value}`,
+          text: this.rewindControlText("apply", pending.row.value, pending.provider),
           mode: "auto",
         }, cx, { timeout: 90_000 });
-        if (result?.disposition !== "handled") throw new Error("Codex did not confirm the rewind control request");
+        if (result?.disposition !== "handled") throw new Error(`${this.providerName()} did not confirm the rewind control request`);
         await this.req("switch_session", { path: pending.oldSessionFile }, cx, { timeout: 90_000 });
-        const afterIds = await this.loadRewindTurnIds(cx);
+        const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
         if (!this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
-          throw new Error("Codex history did not match the selected cut; sending is blocked until it is reloaded");
+          throw new Error(`${this.providerName()} history did not match the selected cut; sending is blocked until it is reloaded`);
         }
         await this.finishRewind(pending, this.store.state.sessionFile ?? pending.newSessionFile ?? pending.oldSessionFile, cx);
       } catch (error) {
         const detail = message(error);
         try {
           await this.req("switch_session", { path: pending.oldSessionFile }, cx, { timeout: 90_000 });
-          const afterIds = await this.loadRewindTurnIds(cx);
+          const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
           if (this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
             await this.finishRewind(pending, this.store.state.sessionFile ?? pending.newSessionFile ?? pending.oldSessionFile, cx);
             this.flash(`Rewind recovered after reload · ${detail}`, cx);
@@ -4457,7 +4536,7 @@ export default class HerdrChat extends View {
         this.rewindRequiresAttachments = pending.preview.requiresAttachments;
         this.composer.restoreDraft({ text: pending.preview.text, images: [], quotes: pending.preview.quotes ?? [] });
         this.rewindPending = null;
-        this.flash(`Codex rewind could not be verified; sending is blocked until the session is reloaded. ${detail}`, cx);
+        this.flash(`${this.providerName()} rewind could not be verified; sending is blocked until the session is reloaded. ${detail}`, cx);
         this.debug.mark();
         cx.notify();
       }
@@ -4656,6 +4735,12 @@ export default class HerdrChat extends View {
 
   setContextDetailsOpen(open, cx) {
     this.contextDetailsOpen = Boolean(open);
+    this.debug.mark();
+    cx?.notify();
+  }
+
+  setChatActionsOpen(open, cx) {
+    this.chatActionsOpen = Boolean(open);
     this.debug.mark();
     cx?.notify();
   }
@@ -5105,6 +5190,9 @@ export default class HerdrChat extends View {
       case "conflict:go": return this.goToConflict(cx);
       case "conflict:take": return this.fire("take_over", {}, cx);
       case "statuses": return this.setStatusesOpen(!this.statusesOpen, cx);
+      case "chat-action:resume": this.setChatActionsOpen(false, cx); return this.openSessionsPicker(cx);
+      case "chat-action:fork": this.setChatActionsOpen(false, cx); return this.openForkPicker(cx);
+      case "chat-action:rewind": this.setChatActionsOpen(false, cx); return this.openRewindPicker(cx);
       case "update:restart": this.updater.want(); break;
       case "branch": {
         const what = this.store.state.git?.name;
@@ -6132,6 +6220,7 @@ export default class HerdrChat extends View {
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
       openFile: (p, line, cx) => this.openFile(p, line, cx), openLink: (url, cx) => this.followMarkdownLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
+      canRewindItem: (it) => this.canRewindItem(it), rewindItem: (it, cx) => this.openRewindForItem(it, cx),
       editResendRun: (run, cx) => this.editResendRun(run, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),

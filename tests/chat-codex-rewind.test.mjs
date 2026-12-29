@@ -111,9 +111,27 @@ test("rewind listing keeps unique opaque refs bound to their native cutpoint IDs
   assert.equal(points[3].text, "Continue");
   assert.notEqual(points[1].id, "turn-2");
   assert.notEqual(points[1].id, points[3].id);
+  assert.equal(points[1].id, "opaque-2~turn-2", "missing native timestamps keep the existing ref shape");
   assert.equal(decodeURIComponent(points[1].id.slice(points[1].id.indexOf("~") + 1)), "turn-2");
   assert.equal(decodeURIComponent(points[3].id.slice(points[3].id.indexOf("~") + 1)), "turn-4");
   assert.ok(points.every((point) => !point.text.includes("reply:")));
+});
+
+test("rewind refs carry Codex turn start time in milliseconds without changing the native cutpoint", async () => {
+  const selected = turn("turn-2", "selected prompt");
+  selected.startedAt = 1_700_000_000.456;
+  const { adapter, requests, currentTurns } = harness([turn("turn-1", "first"), selected, turn("turn-3", "later")]);
+
+  await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
+  const [, point] = await adapter.forkPoints();
+
+  assert.equal(point.id, "opaque-2:1700000000456~turn-2");
+  await adapter.prompt({ text: `${CODEX_REWIND_CONTROL_PREFIX}${point.id}`, images: [] });
+
+  assert.deepEqual(requests.filter((request) => request.method === "thread/revert").map(({ params }) => params), [
+    { threadId: "thread-current", beforeTurnId: "turn-2" },
+  ]);
+  assert.deepEqual(currentTurns().map(({ id }) => id), ["turn-1"]);
 });
 
 test("rewind listing marks image-bearing user turns for a local re-attach hint", async () => {

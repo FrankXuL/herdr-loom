@@ -334,6 +334,37 @@ test("Agy accepts consecutive live turns once even when the CLI echoes each user
   ]);
 });
 
+test("Agy exact cuts distinguish duplicate user text by their preceding assistant message id", async () => {
+  const { adapter } = makeAdapter();
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  const rounds = [
+    ["question 1", "answer 1", "step-1"],
+    ["duplicate question", "answer 2", "step-3"],
+    ["question 3", "answer 3", "step-5"],
+    ["duplicate question", "answer 4", "step-7"],
+    ["question 5", "answer 5", "step-9"],
+    ["question 6", "answer 6", "step-11"],
+  ];
+  for (const [text, reply, replyId] of rounds) {
+    adapter.fixtureTurns.push({ text, reply, replyId, requiresAttachments: false });
+    update(adapter, adapter.sessionId, "user_message_chunk", { type: "text", text });
+    update(adapter, adapter.sessionId, "agent_message_chunk", { type: "text", text: reply }, replyId);
+  }
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.equal(points[3].id, "step-5");
+  assert.equal(points[3].text, "duplicate question");
+  assert.equal(points[3].reply, "answer 4");
+  const staged = await adapter.acpRewind.applyExact({ sourceSessionId: adapter.sessionId, pointId: points[3].id });
+  assert.deepEqual(staged.history.map(({ text, reply }) => ({ text, reply })), [
+    { text: "question 1", reply: "answer 1" },
+    { text: "duplicate question", reply: "answer 2" },
+    { text: "question 3", reply: "answer 3" },
+  ]);
+});
+
 test("Agy exact apply stages a fork only after loading and matching the selected history prefix", async () => {
   const { adapter, process, requests, notifications } = makeAdapter({ deferProcess: true });
   enhanceAgyRewindAdapter(adapter);

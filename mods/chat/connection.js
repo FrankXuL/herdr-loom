@@ -17,18 +17,19 @@ async function readJson(path) {
 }
 
 async function resolvedSessionFile(provider, sessionFile) {
-  if (provider !== "codex" || typeof sessionFile !== "string" || !sessionFile) return sessionFile;
+  if ((provider !== "codex" && provider !== "claude") || typeof sessionFile !== "string" || !sessionFile) return sessionFile;
+  const providerLabel = provider === "claude" ? "Claude" : "Codex";
   const file = `${stateDir()}/${REWIND_SESSION_ALIASES_FILE}`;
   let text;
   try { text = await readTextFile(file); } catch (error) {
     if (error?.code === "ENOENT") return sessionFile;
-    throw new Error(`Could not check the latest Codex session path: ${message(error)}`);
+    throw new Error(`Could not check the latest ${providerLabel} session path: ${message(error)}`);
   }
   if (typeof text !== "string" || !text.trim()) return sessionFile;
   let state;
-  try { state = JSON.parse(text); } catch { throw new Error("The saved Codex rewind map is invalid; open the latest session from Chat history"); }
+  try { state = JSON.parse(text); } catch { throw new Error(`The saved ${providerLabel} rewind map is invalid; open the latest session from Chat history`); }
   if (!state || state.version !== 1 || !state.aliases || typeof state.aliases !== "object") {
-    throw new Error("The saved Codex rewind map has an unsupported format");
+    throw new Error(`The saved ${providerLabel} rewind map has an unsupported format`);
   }
   return resolveRewindSession(state, provider, sessionFile);
 }

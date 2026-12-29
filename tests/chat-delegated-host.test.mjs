@@ -326,6 +326,36 @@ test("Primary Connection resumes a /resume Codex path at its latest rewind alias
   connection.close();
 });
 
+test("Primary Connection resolves a cold Claude session through chained rewind aliases", async () => {
+  const runtime = loadRuntime({
+    config: config({ claude: "claude" }),
+    agents: [{ key: "claude", installed: true }],
+    registryEntry: () => null,
+  });
+  runtime.files.set(`${runtime.appHome}/data/herdr-chat/rewind-session-aliases.json`, JSON.stringify({
+    version: 1,
+    aliases: { claude: {
+      "/native/original.jsonl": "/native/first-replacement.jsonl",
+      "/native/first-replacement.jsonl": "/native/latest-replacement.jsonl",
+    } },
+    drafts: {},
+    rewindHistory: {},
+  }));
+  const connection = new runtime.Connection({
+    chat: "chat-claude-rewind-test",
+    cwd: "/work/tree",
+    provider: "claude",
+    session: "/native/original.jsonl",
+    place: () => ({ space: "space-1", tab: "tab-1" }),
+  });
+  await connection.ensureHost(fakeCx(runtime.clock), null);
+  assert.equal(runtime.started.length, 1, "the Primary Connection starts one cold host");
+  const args = runtime.started[0];
+  assert.equal(args[args.indexOf("--session") + 1], "/native/latest-replacement.jsonl",
+    "the cold launch resolves the complete Claude alias chain");
+  connection.close();
+});
+
 test("a slow attachment sweep with intervening host records times out without reconnecting", async () => {
   const runtime = loadRuntime();
   const received = [];

@@ -53,6 +53,7 @@ class FakeElement {
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
   min_h(value) { this.minHeight = value; return this; }
+  p(value) { this.padding = value; return this; }
   px(value) { this.paddingX = value; return this; }
   py(value) { this.paddingY = value; return this; }
   gap(value) { this.gapValue = value; return this; }
@@ -77,6 +78,7 @@ class FakeElement {
   on_click(handler) { this.clickHandler = handler; return this; }
   tooltip(value) { this.tooltipText = value; return this; }
   bg(value) { this.background = value; return this; }
+  shadow_md() { return this; }
   child(value) { this.nodes.push(value); return this; }
   children(values) { this.nodes.push(...values); return this; }
   when(condition, render) { return condition ? render(this) : this; }
@@ -85,6 +87,8 @@ class FakeElement {
 function footerHarness() {
   const ringAndStatusHelpers = block(chromeSource, "const STATUS_MAX = 28;", "function chipEl(");
   const chipHelpers = block(chromeSource, "function chipEl(", "function surface(");
+  const surfaceHelper = block(chromeSource, "function surface(", "function formatCount(");
+  const chatActions = block(chromeSource, "function chatActionsPopover(", "// The composer footer's controls");
   const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
     .replaceAll("export function", "function");
   const makeElement = (kind) => () => new FakeElement(kind);
@@ -94,7 +98,7 @@ function footerHarness() {
   const built = new Function(
     "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money",
     "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "statusesPopover",
-    `${ringAndStatusHelpers}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
+    `${ringAndStatusHelpers}\n${chipHelpers}\n${surfaceHelper}\n${chatActions}\n${footer}\nreturn { footerControls, footerTier };`,
   )(
     makeElement("div"), svg, makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
@@ -267,7 +271,7 @@ test("active service tier summary reserves footer status space at the same width
       visibleStatuses: () => statuses,
       hiddenStatuses: () => [],
     };
-    footerControls(view, theme, { width: 710 });
+    footerControls(view, theme, { width: 760 });
     return view;
   };
   const base = render([], "default");

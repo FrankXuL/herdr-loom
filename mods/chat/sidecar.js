@@ -55,6 +55,7 @@ function runStatus(value) {
 
 const optionalCount = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
 const optionalDuration = (value) => (Number.isFinite(value) && value >= 0 ? value : null);
+const optionalTimestamp = (value) => (Number.isFinite(value) && value >= 0 ? value : null);
 
 function errorText(value) {
   if (typeof value === "string") return value;
@@ -106,6 +107,7 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
     const sessionId = typeof entry.sessionId === "string" && known.has(entry.sessionId) ? entry.sessionId : null;
     const provider = optionalText(entry.provider);
     const ts = typeof entry.ts === "number" && Number.isFinite(entry.ts) && entry.ts >= 0 ? entry.ts : null;
+    const terminalAt = optionalTimestamp(entry.terminalAt);
     if (!id || !sessionId || !provider || ts == null || seenRuns.has(id)) continue;
     const session = sessions.find((candidate) => candidate.id === sessionId);
     seenRuns.add(id);
@@ -136,6 +138,7 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
       // What a finished turn reported about itself, when its host said so.
       model: optionalText(entry.model),
       durationMs: optionalDuration(entry.durationMs),
+      ...(terminalAt !== null ? { terminalAt } : {}),
     });
   }
   return { sessions, runs };

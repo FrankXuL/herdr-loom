@@ -8,6 +8,7 @@ import { enhanceAgyAdapter } from "./agy-orchestrator.js";
 import { enhanceCodexAsyncQuestionsAdapter } from "./codex-async-questions.js";
 import { enhanceCodexRewindAdapter } from "./codex-rewind.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
+import { enhanceClaudeRewindAdapter } from "./claude-rewind.js";
 import { enhancePiRewindAdapter } from "./pi-rewind.js";
 
 const CODEX_ASYNC_QUESTIONS_ENV = "HERDR_CHAT_CODEX_ASYNC_QUESTIONS";
@@ -33,6 +34,17 @@ function registryModuleUrl(appHome) {
   const installedModule = join(appHome ?? defaultAppHome(), "data", "quartz", "providers", "registry.mjs");
   if (existsSync(installedModule)) return pathToFileURL(installedModule);
   throw new Error(`Cannot find the shared provider registry at ${sourceModule} or ${installedModule}`);
+}
+
+function rewindModuleUrl(configHome) {
+  const sourceRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const sourceLoader = join(sourceRoot, "runtime", "herdr-chat", "host", "providers-loader.js");
+  const sourceModule = join(sourceRoot, "mods", "chat", "rewind.js");
+  if (existsSync(sourceLoader) && existsSync(sourceModule)) return pathToFileURL(sourceModule).href;
+
+  const installedModule = join(configHome, "mods", "chat", "rewind.js");
+  if (existsSync(installedModule)) return pathToFileURL(installedModule).href;
+  return null;
 }
 
 function commandName(executable) {
@@ -67,6 +79,8 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
   const { autoDiscoveredCommand, effectiveProviderCommand, loadProviderRegistry } = await import(registryUrl.href);
   const providers = loadProviderRegistry(appHome === undefined ? {} : { appHome });
   const configHome = appHome ?? defaultAppHome();
+  const rewindHelpersUrl = rewindModuleUrl(configHome);
+  const rewindAliasesFile = join(configHome, "data", "herdr-chat", "rewind-session-aliases.json");
   const installedConfig = readJsonObject(join(configHome, "mods", "chat", "config.json"));
   const settings = readJsonObject(join(configHome, "data", "herdr-chat", "settings.json"));
   const providerDocument = readJsonObject(join(configHome, "data", "quartz", "providers.json"));
@@ -111,6 +125,12 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
             const enhanced = enhanceCodexAdapter(adapter);
             const withQuestions = codexAsyncQuestionsEnabled ? enhanceCodexAsyncQuestionsAdapter(enhanced) : enhanced;
             return enhanceCodexRewindAdapter(withQuestions);
+          }
+          if (provider.id === "claude") {
+            return enhanceClaudeRewindAdapter(adapter, {
+              stateFile: rewindAliasesFile,
+              rewindModuleUrl: rewindHelpersUrl,
+            });
           }
           if (provider.id === "pi") return enhancePiRewindAdapter(adapter);
           if (provider.id === "agy") return enhanceAgyAdapter(adapter);

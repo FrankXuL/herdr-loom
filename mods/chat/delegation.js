@@ -621,6 +621,7 @@ export class DelegationController {
       anchorItemId: typeof anchorItemId === "string" && anchorItemId ? anchorItemId : null,
       terminal: null, dialog: null, waiting: null, sessionClosed: false,
       external: false, steered: false, streamText: null, processItems: [], lastEventAt: null, model: null, durationMs: null,
+      terminalAt: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -717,6 +718,7 @@ export class DelegationController {
   // same in memory, in the sidecar and after a restart.
   #markStopped(run) {
     run.status = "stopped";
+    run.terminalAt = this.now();
     run.result = turnEvents.terminalResult("stopped", { steered: run.steered, result: run.result, streamText: run.streamText });
     run.streamText = null;
     this.#clearDialogs(run);
@@ -782,7 +784,7 @@ export class DelegationController {
       external: true, steered: false, streamText: null,
       processItems: Array.isArray(update.processItems) ? update.processItems : [],
       lastEventAt: Number.isFinite(update.lastEventAt) ? update.lastEventAt : null,
-      blocks: null, model: null, durationMs: null,
+      blocks: null, model: null, durationMs: null, terminalAt: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -816,6 +818,7 @@ export class DelegationController {
     if (status === "stopped") this.#markStopped(run);
     else {
       run.status = status;
+      if (TERMINAL.has(status)) run.terminalAt = this.now();
       if (TERMINAL.has(status)) this.#clearDialogs(run);
     }
     this.onChange(this.runs);
@@ -964,6 +967,7 @@ export class DelegationController {
       if (status === "stopped") this.#markStopped(run);
       else {
         run.status = status;
+        if (TERMINAL.has(status)) run.terminalAt = this.now();
         if (status === "failed") {
           run.result = turnEvents.terminalResult(status, { result: run.result, streamText: run.streamText });
           run.streamText = null;
@@ -1129,11 +1133,12 @@ export class DelegationController {
 
   // ---- sidecar scope -----------------------------------------------------------
 
-  // Prune Delegation Runs against the exact Primary Chat item identities that
-  // survived native rewind. Runs with no known anchor are not safe to retain.
+  // Prune Delegation Runs against the verified rewind time. Native item IDs can
+  // be reconstructed on restart, so dispatch time is the fallback when an
+  // anchor no longer matches. Missing timing evidence is not proof of safety.
   // An affected Delegated Session cannot be resumed: its native history may
   // contain the removed turn even when an earlier Run from it remains.
-  async rewindPrimarySession(sessionFile, keptAnchorIds = new Set()) {
+  async rewindPrimarySession(sessionFile, keptAnchorIds = new Set(), { cutTimestamp } = {}) {
     if (this.closed) throw new Error("Delegation controller is closed");
     if (this.rewinding) throw new Error("A Primary Chat rewind is already being applied");
     this.rewinding = true;
@@ -1152,7 +1157,14 @@ export class DelegationController {
       const retainedAnchors = keptAnchorIds instanceof Set
         ? keptAnchorIds
         : new Set(Array.isArray(keptAnchorIds) ? keptAnchorIds : []);
-      const removedRuns = this.runs.filter((run) => !run.anchorItemId || !retainedAnchors.has(run.anchorItemId));
+      const verifiedCut = Number.isFinite(cutTimestamp) && cutTimestamp >= 0 ? cutTimestamp : null;
+      const isBeforeCut = (timestamp) => verifiedCut !== null && Number.isFinite(timestamp) && timestamp < verifiedCut;
+      const removedRuns = this.runs.filter((run) => {
+        const anchorRetained = typeof run.anchorItemId === "string" && retainedAnchors.has(run.anchorItemId);
+        const completedBeforeCut = isBeforeCut(run.terminalAt);
+        const startedBeforeCut = isBeforeCut(run.ts);
+        return !(completedBeforeCut && (anchorRetained || startedBeforeCut));
+      });
       const removedIds = new Set(removedRuns.map((run) => run.id));
       const affectedSessions = new Set(removedRuns.map((run) => run.sessionId));
       const removedSessions = new Set();
@@ -1381,6 +1393,7 @@ export class DelegationController {
         external: saved.external === true,
         model: typeof saved.model === "string" ? saved.model : null,
         durationMs: Number.isFinite(saved.durationMs) ? saved.durationMs : null,
+        terminalAt: Number.isFinite(saved.terminalAt) ? saved.terminalAt : null,
         progress: null,
         terminal: null,
         dialog: null,
@@ -1410,7 +1423,7 @@ export class DelegationController {
         id, provider, ordinal, label, sessionFile: sessionFile ?? null, status, promoted: promoted === true,
         ...(autonomous === true ? { autonomous: true } : {}),
       })),
-      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs, noFinalReply, partial, promptItemId }) => ({
+      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs, terminalAt, noFinalReply, partial, promptItemId }) => ({
         id, sessionId, provider, label, ts, anchorItemId: anchorItemId ?? null, text,
         status, result: result ?? null, error: error ?? null, sessionClosed: sessionClosed === true,
         ...(promptItemId ? { promptItemId } : {}),
@@ -1423,6 +1436,7 @@ export class DelegationController {
         ...(external === true ? { external: true } : {}),
         ...(typeof model === "string" && model ? { model } : {}),
         ...(Number.isFinite(durationMs) ? { durationMs } : {}),
+        ...(Number.isFinite(terminalAt) ? { terminalAt } : {}),
       })),
     };
   }

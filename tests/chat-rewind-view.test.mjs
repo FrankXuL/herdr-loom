@@ -119,11 +119,13 @@ const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
   "View", "Picker", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
-  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId",
+  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
 )(class {}, Picker, CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
   { codex: "Codex", pi: "Pi", claude: "Claude Code" },
-  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId);
+  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
+  (value) => String(value ?? "").replace(/\s+/g, " ").trim(), (value) => String(value ?? "").split("/").at(-1),
+  (count, unit) => `${count} ${count === 1 ? unit : `${unit}s`}`, () => "", (value) => value);
 
 const theme = {
   foreground: "fg", muted: "muted", dim: "dim", hover: "hover", selected: "selected",
@@ -307,6 +309,50 @@ test("/rewind opens a real turn Picker and cancel leaves the draft, history, and
   assert.equal(h.queue.state.items[0].text, "keep me queued");
   assert.equal(h.queue.state.paused, null, "cancelling restores the queue's prior state");
   assert.equal(h.requests.some(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)), false);
+});
+
+test("/resume hides replaced Claude snippets and offers a safe synthetic row while the target JSONL is pending", async () => {
+  const sourcePath = "/sessions/original.jsonl";
+  const replacementPath = "/sessions/replacement.jsonl";
+  const h = fixture({ provider: "claude", capabilities: { claudeRewind: true }, sessionFile: replacementPath, initialText: "" });
+  h.aliases.resolve = (_provider, reference) => reference === sourcePath ? replacementPath : reference;
+  h.aliases.recovery = (_provider, reference) => reference === sourcePath
+    ? { sourcePath, replacementPath, pending: true }
+    : null;
+  h.chat.req = async (operation, args) => {
+    assert.equal(operation, "sessions");
+    if (args.query === "old prompt") return { loading: false, sessions: [{
+      path: sourcePath, name: "SECRET old title", firstMessage: "SECRET old prompt", modified: 1, messageCount: 6, cwd: "/work", here: true,
+    }] };
+    return { loading: false, sessions: [{
+      path: sourcePath, name: "SECRET old title", firstMessage: "SECRET old prompt", modified: 1, messageCount: 6, cwd: "/work", here: true,
+    }] };
+  };
+
+  h.chat.openSessionsPicker(h.cx);
+  await h.settle();
+  assert.deepEqual(h.flashes, [], "the session reload should not have failed");
+  assert.equal(h.chat.picker.all.length, 1);
+  assert.equal(h.chat.picker.all[0].value, replacementPath, "the old /resume row points to the latest pending replacement");
+  assert.equal(h.chat.picker.all[0].label, "Rewound Claude Code session");
+  assert.doesNotMatch(`${h.chat.picker.all[0].label} ${h.chat.picker.all[0].meta}`, /SECRET/,
+    "a missing replacement never carries the old title, preview, count, or modified time into the visible row");
+
+  h.chat.picker.query = "old prompt";
+  h.chat.picker.onQuery(h.cx);
+  await h.settle();
+  assert.equal(h.chat.picker.all.length, 0, "a query that matches only the removed prompt cannot reveal the old session");
+
+  h.chat.picker.query = "";
+  h.chat.req = async () => ({ loading: false, sessions: [
+    { path: sourcePath, name: "SECRET old title", firstMessage: "SECRET old prompt", modified: 1, messageCount: 6, cwd: "/work", here: true },
+    { path: replacementPath, name: "Corrected conversation", firstMessage: "corrected prompt", modified: 2, messageCount: 7, cwd: "/work", here: true },
+  ] });
+  h.chat.picker.onQuery(h.cx);
+  await h.settle();
+  assert.deepEqual(h.chat.picker.all.map((item) => item.value), [replacementPath],
+    "once the replacement transcript is in the list, /resume shows only its real row");
+  assert.equal(h.chat.picker.all[0].label, "Corrected conversation");
 });
 
 test("confirm rewinds once, leaves the selected turn as an unsent editable draft, and restores it after the Chat reopens", async () => {

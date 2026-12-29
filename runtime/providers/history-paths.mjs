@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -40,7 +40,9 @@ export function myflickerProjectsRoots({ alternateRootDirs = [], ...options } = 
   }
   const configHome = options.configHome === undefined ? process.env.TAKUMI_CONFIG_HOME : options.configHome;
   if (typeof configHome === "string" && configHome) {
-    return [myflickerProjectsRoot({ ...options, configHome })];
+    const legacyRoot = myflickerProjectsRoot({ ...options, configHome });
+    const nestedRoot = path.resolve(configHome, ".myflicker", "projects");
+    return existsSync(nestedRoot) ? [legacyRoot, nestedRoot] : [legacyRoot];
   }
   return [...new Set([options.rootDir, ...alternateRootDirs].map((rootDir) => myflickerProjectsRoot({ ...options, rootDir })))];
 }
@@ -57,5 +59,7 @@ export function myflickerProjectDirs(cwd, options) {
 
 export function myflickerSessionFile(cwd, sessionId, options) {
   if (typeof sessionId !== "string" || !sessionId) throw new TypeError("sessionId must be a non-empty string");
-  return path.join(myflickerProjectDir(cwd, options), `${sessionId}.jsonl`);
+  const fileName = `${sessionId}.jsonl`;
+  const candidates = myflickerProjectDirs(cwd, options).map((directory) => path.join(directory, fileName));
+  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
 }

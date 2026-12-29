@@ -208,7 +208,11 @@ function actions(it, footer, c, { align = "start", text, quote = false, time = t
   const acts = it ? h_flex().gap(2).items_center().opacity(on ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
     .when(time, (e) => e.child(div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now))))
     .when(on, (e) => e.child(copyButton(`msg:${it.id}`, text ?? it.text ?? "", c, { size: 12.5 }))
-      .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx)))))
+      .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx)))
+        .when(c.canRewindItem?.(it) === true, (actions) => actions.child(btn(`rewind-${it.id}`, "rotate", "Rewind to this turn…", (_e, cx) => {
+          cx.stop_propagation?.();
+          c.rewindItem(it, cx);
+        })))))
     : null;
   // Quote sits outside the hover-faded row: one click hands a Primary Agent reply
   // to the composer as a Quote Chip, without copying its text in.

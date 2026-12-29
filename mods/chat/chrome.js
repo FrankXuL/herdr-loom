@@ -99,6 +99,24 @@ function contextDetails(v, t, { member = null } = {}) {
     .child(row("Range / source", `${telemetry.cacheScope ?? (cachePct != null ? "This execution" : "Not reported")} · ${telemetry.cacheSource ?? "Provider Runtime telemetry"}`));
 }
 
+function chatActionsPopover(v, t, actions) {
+  const trigger = chipEl("chat-actions", t, {
+    tip: `Chat actions: ${actions.map((action) => action.label).join(", ")}`,
+    active: Boolean(v.chatActionsOpen),
+  }).h(26).px(5).child(icon("more", 13));
+  const menu = surface(t).id("chat-actions-menu").max_w(240).children(actions.map((action) => h_flex()
+    .id(`chat-action-${action.id}`).h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+    .text_size(12).text_color(t.foreground).hover((element) => element.bg(t.hover))
+    .on_click((_event, cx) => {
+      v.setChatActionsOpen?.(false, cx);
+      v.control(`chat-action:${action.id}`, cx);
+    })
+    .child(icon(action.icon, 12)).child(div().flex_1().child(action.label))));
+  return Popover.new("chat-actions").anchor("bottom_left").open(Boolean(v.chatActionsOpen))
+    .on_open_change((open, cx) => v.setChatActionsOpen?.(open, cx))
+    .trigger(trigger).content(v.chatActionsOpen ? menu : div());
+}
+
 // The composer footer's controls, left to right. `v` is the view (main.js).
 // `width`: the room left of the send button. Narrow columns get narrower
 // chips, never an overlap with the button (the row also clips):
@@ -119,6 +137,16 @@ export function footerControls(v, t, { width }) {
   const left = [];
   const name = s.model?.name ?? s.model?.id ?? "Model";
   const provider = v.providerId();
+  const primaryChat = !v.sub && !v.groupMode;
+  const forkAvailable = (s.commands ?? []).some((command) => command?.name === "fork");
+  const rewindAvailable = (provider === "codex" && caps?.codexRewind === true)
+    || (provider === "pi" && caps?.piRewind === true)
+    || (provider === "claude" && caps?.claudeRewind === true);
+  const chatActions = primaryChat ? [
+    { id: "resume", label: "Resume", icon: "folder" },
+    ...(forkAvailable ? [{ id: "fork", label: "Fork from message…", icon: "git-branch" }] : []),
+    ...(rewindAvailable ? [{ id: "rewind", label: "Rewind to turn…", icon: "rotate" }] : []),
+  ] : [];
   const small = tiny || tier === "sm";
   const chevron = () => (small ? div() : icon("chevron-down", 11).text_color(t.dim));
   const orchestratorCap = caps?.orchestrator ?? null;
@@ -275,10 +303,10 @@ export function footerControls(v, t, { width }) {
     .trigger(usageTrigger)
     .content(v.contextDetailsOpen ? contextDetails(v, t) : div()));
   drawn.push("context", "speed", "cache", ...(cost != null ? ["cost"] : []));
-  v.footerChips = drawn;
   // Statuses: as many chips as fit, then "+N".
   const leftW = baseLeftW;
-  let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40);
+  const chatActionsReserve = chatActions.length ? 34 : 0;
+  let room = tier === "xs" || tier === "sm" ? 0 : Math.max(0, width - leftW - 40 - chatActionsReserve);
   const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
   const shown = [];
   for (const x of list) {
@@ -304,6 +332,11 @@ export function footerControls(v, t, { width }) {
       .trigger(h_flex().id("statuses").gap(2).items_center().children(chips))
       .content(statusesPopover(v, t)));
   }
+  if (chatActions.length) {
+    right.push(chatActionsPopover(v, t, chatActions));
+    drawn.push("chatActions");
+  }
+  v.footerChips = drawn;
   return h_flex().flex_1().min_w(0).gap(6).items_center().flex_wrap()
     .children(left)
     .when(right.length > 0, (e) => e.child(div().flex_1().min_w(tiny ? 2 : 8)).children(right));

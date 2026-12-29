@@ -143,15 +143,18 @@ const providerRuntime = {
 };
 const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", ansi1: "ansi1", border: "border", raised: "raised", accent: "accent" };
 
-function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, thinking = null, serviceTier = null, switchingControl = null }) {
+function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, thinking = null, serviceTier = null, switchingControl = null, provider = "myflicker", commands = [], sub = null }) {
   const { footerControls } = footerHarness();
   const sourceReads = [];
   const view = {
     contextDetailsOpen: false,
-    store: { state: { model, thinking, serviceTier, capabilities: caps, usage, telemetry } },
-    providerId: () => "myflicker",
-    providerName: () => "MyFlicker",
+    chatActionsOpen: false,
+    sub,
+    store: { state: { model, thinking, serviceTier, capabilities: caps, usage, telemetry, commands } },
+    providerId: () => provider,
+    providerName: () => ({ codex: "Codex", pi: "Pi", claude: "Claude Code" }[provider] ?? "MyFlicker"),
     control: (name) => { view.lastControl = name; },
+    setChatActionsOpen(open) { this.chatActionsOpen = Boolean(open); },
     setContextDetailsOpen(open) { this.contextDetailsOpen = Boolean(open); },
     contextSourceSnapshot() {
       sourceReads.push("primary");
@@ -162,7 +165,7 @@ function footer({ width, usage = null, telemetry = null, caps = { contextWindow,
     switchingControl,
   };
   const rendered = footerControls(view, theme, { width });
-  return { rendered, view, sourceReads };
+  return { rendered, view, sourceReads, footerControls };
 }
 
 const chip = (rendered, id) => walkNodes(rendered).find((child) => child?.idValue === id);
@@ -203,7 +206,7 @@ test("the unified model pill holds window and Provider Runtime while telemetry s
     assert.match(modelChip.tooltipText, /\/context-window/);
     modelChip.clickHandler(null, {});
     assert.equal(view.lastControl, "chip:model");
-    assert.deepEqual(view.footerChips, ["model", "context", "speed", "cache"]);
+    assert.deepEqual(view.footerChips, ["model", "context", "speed", "cache", "chatActions"]);
   }
 });
 
@@ -882,5 +885,32 @@ test("two-level openModelPicker navigates root/sub-panes, supports favorites, ke
     [["send", { text: "/orchestrator pair gemini-carbon-high | gemini-hydrogen-high", source: "external" }]],
   );
   assert.equal(agyPicker.options.getFooterAction(), null, "Apply bar clears after successful apply");
+});
+
+test("the Primary Chat action menu stays visible at narrow widths and lists only supported actions", () => {
+  const caps = { codexRewind: true };
+  for (const width of [180, 250, 400, 600]) {
+    const h = footer({ width, provider: "codex", caps, commands: [{ name: "fork", handler: "client" }] });
+    const trigger = chip(h.rendered, "chat-actions");
+    assert.ok(trigger, `the compact menu remains visible at ${width}px`);
+    assert.equal(trigger.tooltipText, "Chat actions: Resume, Fork from message…, Rewind to turn…");
+    const popover = walkNodes(h.rendered).find((node) => node?.kind === "popover" && node?.triggerNode?.idValue === "chat-actions");
+    assert.ok(popover);
+    popover.openHandler(true, { notify() {} });
+    const open = h.footerControls(h.view, theme, { width });
+    const menu = walkNodes(open).find((node) => node?.idValue === "chat-actions-menu");
+    assert.ok(menu);
+    assert.match(textIn(menu), /Resume/);
+    assert.match(textIn(menu), /Fork from message…/);
+    assert.match(textIn(menu), /Rewind to turn…/);
+    const rewind = walkNodes(menu).find((node) => node?.idValue === "chat-action-rewind");
+    rewind.clickHandler({}, { notify() {} });
+    assert.equal(h.view.lastControl, "chat-action:rewind");
+  }
+
+  const unsupported = footer({ width: 240, provider: "pi", caps: { codexRewind: true }, commands: [] });
+  assert.doesNotMatch(unsupported.rendered && textIn(unsupported.rendered), /Rewind to turn/);
+  const peek = footer({ width: 600, provider: "codex", caps, commands: [{ name: "fork" }], sub: "peek" });
+  assert.equal(chip(peek.rendered, "chat-actions"), undefined, "Peek does not expose Primary Chat session actions");
 });
 

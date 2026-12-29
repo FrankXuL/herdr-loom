@@ -4,12 +4,14 @@ import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { AcpAdapter } from "./acp-adapter.js";
+import { enhanceAcpRewindAdapter } from "./acp-rewind.js";
 import { enhanceAgyAdapter } from "./agy-orchestrator.js";
 import { enhanceCodexAsyncQuestionsAdapter } from "./codex-async-questions.js";
 import { enhanceCodexRewindAdapter } from "./codex-rewind.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
 import { enhanceClaudeRewindAdapter } from "./claude-rewind.js";
 import { enhancePiRewindAdapter } from "./pi-rewind.js";
+import { enhanceAgyRewindAdapter } from "./agy-rewind.js";
 
 const CODEX_ASYNC_QUESTIONS_ENV = "HERDR_CHAT_CODEX_ASYNC_QUESTIONS";
 
@@ -133,7 +135,15 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
             });
           }
           if (provider.id === "pi") return enhancePiRewindAdapter(adapter);
-          if (provider.id === "agy") return enhanceAgyAdapter(adapter);
+          if (provider.id === "agy") {
+            const enhanced = enhanceAgyAdapter(adapter);
+            enhanceAgyRewindAdapter(enhanced);
+            return enhanceAcpRewindAdapter(enhanced, {
+              provider: "agy",
+              stateFile: rewindAliasesFile,
+              rewindModuleUrl: rewindHelpersUrl,
+            });
+          }
           return adapter;
         },
         tuiSession: hook.tuiSession,
@@ -150,13 +160,23 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
       ...provider,
       command,
       executable,
-      create: (opts = {}) => new AcpAdapter({
-        ...provider,
-        ...opts,
-        id: provider.id,
-        name: provider.label,
-        command: createCommand(opts.command),
-      }),
+      create: (opts = {}) => {
+        const adapter = new AcpAdapter({
+          ...provider,
+          ...opts,
+          id: provider.id,
+          name: provider.label,
+          command: createCommand(opts.command),
+        });
+        if (provider.id === "myflicker") {
+          return enhanceAcpRewindAdapter(adapter, {
+            provider: "myflicker",
+            stateFile: rewindAliasesFile,
+            rewindModuleUrl: rewindHelpersUrl,
+          });
+        }
+        return adapter;
+      },
       tuiSession,
     };
   }

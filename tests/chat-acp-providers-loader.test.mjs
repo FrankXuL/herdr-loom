@@ -6,6 +6,101 @@ import path from "node:path";
 import test from "node:test";
 
 import { appHomeFromArgs, loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
+import { acpRewindApplyPrefix, acpRewindListControl } from "../runtime/herdr-chat/host/acp-rewind.js";
+
+class LoaderReplayMapper {
+  constructor() {
+    this.user = "";
+    this.reply = "";
+  }
+  onUpdate(update) {
+    const value = typeof update?.content?.text === "string" ? update.content.text : "";
+    if (update?.sessionUpdate === "user_message_chunk") this.user += value;
+    if (update?.sessionUpdate === "agent_message_chunk") this.reply += value;
+    return [];
+  }
+  finishTurn() {
+    return [
+      ...(this.user ? [{ type: "user_message", text: this.user, images: 0, source: "composer" }] : []),
+      ...(this.reply ? [{ type: "assistant_end", content: [{ type: "text", text: this.reply }], stopReason: "stop" }] : []),
+    ];
+  }
+}
+
+test("provider loader keeps staged Agy fork reload updates visible to rewind verification", async (t) => {
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "herdr-agy-rewind-loader-"));
+  t.after(() => rm(appHome, { recursive: true, force: true }));
+  const calls = [];
+  let adapter;
+  const process = {
+    exited: false,
+    async request(method, params) {
+      calls.push({ method, params });
+      if (method === "initialize") {
+        return { agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } };
+      }
+      if (method === "session/fork") return { sessionId: "verified-child-session" };
+      if (method === "session/load") {
+        const sid = params.sessionId;
+        const updates = [
+          ["user_message_chunk", { type: "text", text: "first request" }],
+          ["agent_message_chunk", { type: "text", text: "first answer" }, "step-1"],
+        ];
+        for (const [sessionUpdate, content, messageId] of updates) {
+          adapter.onNotification("session/update", { sessionId: sid, update: { sessionUpdate, content, ...(messageId ? { messageId } : {}) } });
+        }
+        return { sessionId: sid, title: "verified fork" };
+      }
+      return {};
+    },
+    notify() {},
+  };
+  const { agy } = await loadProviderFactories({
+    appHome,
+    nativeHooks: {
+      agy: {
+        create: (opts) => {
+          adapter = {
+            ...opts,
+            id: "agy",
+            name: "Antigravity",
+            sessionId: "source-session",
+            proc: process,
+            mapper: new LoaderReplayMapper(),
+            loadedHistory: [],
+            activePrompt: false,
+            aborting: false,
+            asks: new Map(),
+            modelRef: () => "agy/synthetic",
+            async prompt() { return { disposition: "started" }; },
+            onNotification() {},
+            emit() {},
+          };
+          return adapter;
+        },
+        tuiSession: () => ({}),
+      },
+    },
+  });
+  const native = agy.create({ cwd: "/synthetic/workspace", args: [], command: "agy" });
+  await process.request("initialize", {});
+  const notify = (sessionId, sessionUpdate, content, messageId) => native.onNotification("session/update", {
+    sessionId,
+    update: { sessionUpdate, content, ...(messageId ? { messageId } : {}) },
+  });
+  notify("source-session", "user_message_chunk", { type: "text", text: "first request" });
+  notify("source-session", "agent_message_chunk", { type: "text", text: "first answer" }, "step-1");
+  notify("source-session", "user_message_chunk", { type: "text", text: "second request" });
+  notify("source-session", "agent_message_chunk", { type: "text", text: "second answer" }, "step-3");
+
+  await native.prompt({ text: acpRewindListControl("agy"), images: [] });
+  const rows = await native.forkPoints();
+  assert.equal(rows.length, 2);
+  await assert.doesNotReject(native.prompt({ text: `${acpRewindApplyPrefix("agy")}${rows[1].id}`, images: [] }));
+
+  assert.equal(native.sessionId, "verified-child-session");
+  assert.deepEqual(calls.filter((call) => call.method === "session/load").map((call) => call.params.sessionId), ["verified-child-session"]);
+});
 
 test("reads app-home only from host arguments before the provider separator", () => {
   assert.equal(appHomeFromArgs(["serve", "--app-home", "/host/home", "--", "--app-home", "/provider/home"]), "/host/home");
@@ -38,7 +133,16 @@ test("builds native and ACP factories from registry metadata and effective comma
     const agyTuiSession = () => { throw new Error("native Agy continue contract"); };
     const nativeHooks = {
       pi: { create: (opts) => ({ ...opts, kind: "pi" }), tuiSession: piTuiSession },
-      agy: { create: (opts) => ({ ...opts, kind: "agy" }), tuiSession: agyTuiSession },
+      agy: {
+        create: (opts) => ({
+          ...opts,
+          kind: "agy",
+          async prompt() { return { disposition: "started" }; },
+          onNotification() {},
+          emit() {},
+        }),
+        tuiSession: agyTuiSession,
+      },
     };
     const providers = await loadProviderFactories({ appHome, nativeHooks });
     assert.deepEqual(Object.keys(providers), ["pi", "agy", "myflicker", "custom-acp"]);
@@ -58,10 +162,37 @@ test("builds native and ACP factories from registry metadata and effective comma
     const agyAdapter = providers.agy.create({ cwd: "/work", args: [] });
     assert.equal(agyAdapter.id, "agy");
     assert.equal(agyAdapter.name, "Antigravity Custom");
+    assert.equal(agyAdapter.capabilities.agyRewind, true);
+    assert.equal(typeof agyAdapter.acpRewind.listPoints, "function");
+    assert.match(agyAdapter.acpRewind.sessionRef("synthetic-session"), /synthetic-session\.db$/);
     assert.equal(providers.agy.tuiSession, agyTuiSession);
     assert.equal(providers.myflicker.command, "myflicker-binary");
     assert.equal(providers.myflicker.executable, "/tmp/myflicker-binary");
     assert.equal(providers.myflicker.label, "MyFlicker Custom");
+    const myflickerAdapter = providers.myflicker.create({ cwd: "/work", args: [] });
+    assert.equal(myflickerAdapter.capabilities.myflickerRewind, true);
+    assert.equal(myflickerAdapter.capabilities.fork, false);
+    assert.equal(typeof myflickerAdapter.fork, "function");
+    await assert.rejects(myflickerAdapter.fork({ id: "unconfirmed" }), (error) => error.code === "unsupported-cut");
+    myflickerAdapter.sessionId = "native-session";
+    myflickerAdapter.acpRewind = {
+      listPoints: async (sessionId) => {
+        assert.equal(sessionId, "native-session");
+        return [
+          { id: "native-user-1", text: "first question", reply: "first answer", exact: false },
+          { id: "native-user-2", text: "second question", reply: "second answer", exact: false },
+        ];
+      },
+    };
+    const sent = [];
+    myflickerAdapter.proc = { request: (...args) => { sent.push(args); } };
+    assert.deepEqual(await myflickerAdapter.prompt({ text: "\0herdr-loom:myflicker-rewind:list:v1", images: [] }), { disposition: "handled" });
+    const points = await myflickerAdapter.forkPoints();
+    assert.equal(points.length, 2);
+    assert.match(points[0].id, /~native-user-1$/);
+    assert.match(points[0].text, /^\0herdr-loom:rewind-point:v1:/);
+    assert.match(points.reverse()[0].id, /~native-user-2$/, "Host reverses the chronological provider rows for newest-first display");
+    assert.deepEqual(sent, []);
     assert.equal(providers["custom-acp"].command, "custom-agent-binary");
     assert.equal(providers["custom-acp"].executable, "/tmp/custom-agent-binary");
     const registryDefault = providers["custom-acp"].create({ cwd: "/work", args: [], command: providers["custom-acp"].command });

@@ -3991,7 +3991,7 @@ export default class HerdrChat extends View {
             const d = await this.req("sessions", { scope, query: picker.query, refresh: again }, cx);
             if (!live()) return;
             const provider = this.providerId();
-            if (["codex", "pi", "claude"].includes(provider)) {
+            if (["codex", "pi", "claude", "agy", "myflicker"].includes(provider)) {
               await this.rewindAliases.load();
               if (!live()) return;
             }
@@ -4361,12 +4361,16 @@ export default class HerdrChat extends View {
           const contextPrefix = contextMode
             ? rows.filter((candidate) => candidate.turn < row.turn)
               .sort((a, b) => a.turn - b.turn)
-              .map((candidate) => ({
-                id: codexRewindTurnId(candidate.value),
-                text: candidate.text,
-                reply: candidate.reply,
-                requiresAttachments: candidate.requiresAttachments,
-              }))
+              .map((candidate) => {
+                const timestampMs = rewindPointTimestampMs(candidate.value);
+                return {
+                  id: codexRewindTurnId(candidate.value),
+                  text: candidate.text,
+                  reply: candidate.reply,
+                  requiresAttachments: candidate.requiresAttachments,
+                  ...(timestampMs === null ? {} : { timestampMs }),
+                };
+              })
             : null;
           if (contextMode && contextPrefix.some((turn) => !turn.id)) {
             return this.flash(`That ${this.providerName()} context has no stable turn IDs; load the list again`, cx);
@@ -4572,6 +4576,9 @@ export default class HerdrChat extends View {
       if (!committed || committed.sourcePath !== pending.oldSessionFile || committed.mode !== pending.rewindMode) {
         throw new Error(`${this.providerName()} did not commit the selected rewind mode`);
       }
+      if (committed.beforeTurnId !== pending.beforeTurnId) {
+        throw new Error(`${this.providerName()} did not commit the selected rewind cutpoint`);
+      }
       if (pending.rewindMode === "context") {
         const expectedPrefix = pending.preview?.context?.prefix ?? [];
         const actualPrefix = committed.prefix;
@@ -4580,7 +4587,8 @@ export default class HerdrChat extends View {
             const actual = actualPrefix[index];
             return actual?.id === turn.id && actual?.text === turn.text
               && (actual?.reply ?? null) === (turn.reply ?? null)
-              && (actual?.requiresAttachments === true) === (turn.requiresAttachments === true);
+              && (actual?.requiresAttachments === true) === (turn.requiresAttachments === true)
+              && (actual?.timestampMs ?? null) === (turn.timestampMs ?? null);
           });
         if (!prefixMatches) throw new Error(`${this.providerName()} did not commit the previewed context prefix`);
       }

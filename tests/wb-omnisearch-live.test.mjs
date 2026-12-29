@@ -326,6 +326,119 @@ test("live exact lookup resolves an old Codex reference to its rewound active pa
   assert.equal(result[0].sessionRef, activeRef);
 });
 
+test("live search hides old MyFlicker refs and never searches one-shot context wrappers", async (t) => {
+  const sourceId = "11111111222233334444555555555555";
+  const replacementId = "aaaaaaaaBBBBccccDDDDeeeeFFFFFFFF";
+  const sourceRef = `/tmp/test/.local/state/herdr-chat/acp/myflicker/${sourceId}.jsonl`;
+  const replacementRef = `/tmp/test/.local/state/herdr-chat/acp/myflicker/${replacementId}.jsonl`;
+  const env = await fixture({
+    terminals: [terminal("old-myflicker-host", "myflicker"), terminal("new-myflicker-host", "myflicker")],
+    details: {
+      "old-myflicker-host": terminalInfo("old-myflicker-host", {
+        argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-old", "--provider", "myflicker", "--session", sourceRef],
+        title: "REMOVED_LIVE_TITLE",
+        labels: { "herdr-chat.chat": "chat-old", "herdr-chat.role": "host" },
+      }),
+      "new-myflicker-host": terminalInfo("new-myflicker-host", {
+        argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-new", "--provider", "myflicker", "--session", replacementRef],
+        title: "REMOVED_LIVE_TITLE",
+        labels: { "herdr-chat.chat": "chat-new", "herdr-chat.role": "host" },
+      }),
+    },
+    reads: {
+      "old-myflicker-host": { text: "REMOVED_LIVE_COPY_SECRET" },
+      "new-myflicker-host": { text: "CURRENT_LIVE_REPLY\n[[herdr:rewind-context v=1 rounds=1]]\nCURRENT_LIVE_REPLY\n[[/herdr:rewind-context]]" },
+    },
+  });
+  t.after(env.close);
+  await env.chat("chat-old", { provider: "myflicker", sessionFile: sourceRef, terminal: "old-myflicker-host" });
+  await env.chat("chat-new", { provider: "myflicker", sessionFile: replacementRef, terminal: "new-myflicker-host" });
+  await fs.writeFile(path.join(env.appHome, "data", "herdr-chat", "rewind-session-aliases.json"), JSON.stringify({
+    version: 1,
+    aliases: { myflicker: { [sourceRef]: replacementRef } },
+    rewindHistory: { myflicker: { [replacementRef]: {
+      sourcePath: sourceRef,
+      sourceId,
+      replacementId,
+      mode: "context",
+      cwd: "/repo",
+      prefix: [{ id: "stable-1", text: "KEEP_PREFIX", reply: "KEEP_REPLY" }],
+    } } },
+  }));
+
+  assert.deepEqual(await searchLive({ query: "REMOVED_LIVE_COPY_SECRET", env: env.env, appHome: env.appHome }), []);
+  assert.deepEqual(await searchLive({ query: "REMOVED_LIVE_TITLE", env: env.env, appHome: env.appHome }), []);
+  const current = await searchLive({ query: "CURRENT_LIVE_REPLY", env: env.env, appHome: env.appHome });
+  assert.equal(current.length, 1);
+  assert.equal(current[0].sessionRef, replacementRef);
+  assert.equal((current[0].snippet.match(/CURRENT_LIVE_REPLY/g) ?? []).length, 1);
+  const prefix = await searchLive({ query: "KEEP_PREFIX", env: env.env, appHome: env.appHome });
+  assert.equal(prefix.length, 1);
+  assert.equal(prefix[0].sessionRef, replacementRef);
+  assert.match(prefix[0].snippet, /KEEP_PREFIX/);
+});
+
+test("live exact lookup preserves a same-ID MyFlicker copy when its cwd differs from the rewind source", async (t) => {
+  const sourceId = "11111111222233334444555555555555";
+  const replacementId = "aaaaaaaaBBBBccccDDDDeeeeFFFFFFFF";
+  const sourceRef = `/tmp/test/.myflicker/projects/source-project/${sourceId}.jsonl`;
+  const otherCopyRef = `/tmp/test/.myflicker/projects/other-project/${sourceId}.jsonl`;
+  const replacementRef = `/tmp/test/.local/state/herdr-chat/acp/myflicker/${replacementId}.jsonl`;
+  const sourceCwd = "/repo/source-project";
+  const otherCwd = "/repo/other-project";
+  const env = await fixture({
+    terminals: [
+      { ...terminal("old-source-host", "myflicker"), cwd: sourceCwd },
+      { ...terminal("same-id-copy-host", "myflicker"), cwd: otherCwd },
+    ],
+    details: {
+      "old-source-host": {
+        ...terminalInfo("old-source-host", {
+          argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-old-source", "--provider", "myflicker", "--session", sourceRef],
+          labels: { "herdr-chat.chat": "chat-old-source", "herdr-chat.role": "host" },
+        }),
+        cwd: sourceCwd,
+        foreground: { argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-old-source", "--provider", "myflicker", "--session", sourceRef], cwd: sourceCwd },
+      },
+      "same-id-copy-host": {
+        ...terminalInfo("same-id-copy-host", {
+          argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-copy", "--provider", "myflicker", "--session", otherCopyRef],
+          labels: { "herdr-chat.chat": "chat-copy", "herdr-chat.role": "host" },
+        }),
+        cwd: otherCwd,
+        foreground: { argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-copy", "--provider", "myflicker", "--session", otherCopyRef], cwd: otherCwd },
+      },
+    },
+    reads: {
+      "old-source-host": { text: "REMOVED_SOURCE_LIVE_TEXT" },
+      "same-id-copy-host": { text: "OTHER_PROJECT_LIVE_COPY" },
+    },
+  });
+  t.after(env.close);
+  await env.chat("chat-old-source", { provider: "myflicker", sessionFile: sourceRef, terminal: "old-source-host" });
+  await env.chat("chat-copy", { provider: "myflicker", sessionFile: otherCopyRef, terminal: "same-id-copy-host" });
+  await fs.writeFile(path.join(env.appHome, "data", "herdr-chat", "rewind-session-aliases.json"), JSON.stringify({
+    version: 1,
+    aliases: { myflicker: { [sourceRef]: replacementRef } },
+    rewindHistory: { myflicker: { [replacementRef]: {
+      sourcePath: sourceRef,
+      sourceId,
+      replacementId,
+      mode: "context",
+      cwd: sourceCwd,
+      prefix: [{ id: "stable-1", text: "KEPT_PREFIX", reply: "KEPT_REPLY" }],
+    } } },
+  }));
+
+  assert.deepEqual(await searchLive({ query: "REMOVED_SOURCE_LIVE_TEXT", env: env.env, appHome: env.appHome }), []);
+  const copy = await searchLive({ query: "OTHER_PROJECT_LIVE_COPY", env: env.env, appHome: env.appHome });
+  assert.equal(copy.length, 1);
+  assert.equal(copy[0].sessionRef, otherCopyRef);
+  const exact = await findLiveExact({ provider: "myflicker", sessionId: sourceId, sessionRef: otherCopyRef, env: env.env, appHome: env.appHome });
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].sessionRef, otherCopyRef);
+});
+
 test("HC enumeration failure is distinct from a confirmed empty live set", async (t) => {
   const env = await fixture({ listFailure: true });
   t.after(env.close);

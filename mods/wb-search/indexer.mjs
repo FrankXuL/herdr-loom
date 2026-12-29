@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { resolveRewindSession } from "../chat/rewind.js";
+import { resolveRewindSession, stripRewindContext } from "../chat/rewind.js";
 import {
   extractAgyWorkspacePaths,
   parseAgyTurn,
@@ -281,7 +281,8 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
   for (const turn of pendingTurns) {
     if (driver === "pi-jsonl" && piActiveIds && (turn.entryId === null || !piActiveIds.has(turn.entryId))) continue;
     if (driver === "codex-jsonl" && hasCodexUserEvent && turn.role === "user" && turn.source !== "event") continue;
-    const text = turn.role === "user" ? stripInjectedContext(turn.text) : trimmed(turn.text);
+    const withoutReference = stripRewindContext(turn.text);
+    const text = turn.role === "user" ? stripInjectedContext(withoutReference) : trimmed(withoutReference);
     if (!text) continue;
     if (turn.key && seen.has(turn.key)) {
       const existing = seen.get(turn.key);
@@ -426,7 +427,33 @@ async function* agySessionFiles(root) {
   }
 }
 
-async function* sessionFiles(provider, roots, rewindAliases = null, { includePiRootFiles = false } = {}) {
+function myflickerRefId(reference) {
+  const basename = path.basename(String(reference ?? "")).replace(/\.jsonl$/i, "");
+  if (String(reference ?? "").includes("/.local/state/herdr-chat/acp/myflicker/")) {
+    try { return decodeURIComponent(basename); } catch { return null; }
+  }
+  return basename || null;
+}
+
+function matchingMyflickerRewind(history, id, projectName, paths) {
+  for (const [sessionRef, metadata] of Object.entries(history ?? {})) {
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)
+      || metadata.replacementId !== id || myflickerRefId(sessionRef) !== id
+      || typeof metadata.cwd !== "string") continue;
+    try {
+      if (paths.myflickerProjectSlug(metadata.cwd) === projectName) return { sessionRef, metadata };
+    } catch {}
+  }
+  return null;
+}
+
+function matchingMyflickerSource(history, id) {
+  return Object.values(history ?? {}).filter((metadata) => metadata && typeof metadata === "object"
+    && metadata.sourceId === id && typeof metadata.replacementId === "string" && metadata.replacementId !== id
+    && typeof metadata.cwd === "string" && myflickerRefId(metadata.sourcePath) === id);
+}
+
+async function* sessionFiles(provider, roots, rewindAliases = null, { includePiRootFiles = false, paths = null } = {}) {
   const driver = provider.history.driver;
   const emitted = new Set();
   const rewindHistory = rewindAliases?.rewindHistory?.[provider.id];
@@ -455,8 +482,51 @@ async function* sessionFiles(provider, roots, rewindAliases = null, { includePiR
       if (includePiRootFiles) yield* jsonlFilesInRoot(root);
       yield* jsonlFilesInDirectories(root, (name) => name.startsWith("--") && name.endsWith("--"));
     }
-    else if (driver === "myflicker-jsonl") yield* jsonlFilesInDirectories(root);
-    else if (driver === "agy-jsonl") yield* agySessionFiles(root);
+    else if (driver === "myflicker-jsonl") {
+      for await (const descriptor of jsonlFilesInDirectories(root)) {
+        const id = path.basename(descriptor.sessionRef, ".jsonl");
+        const projectName = path.basename(path.dirname(descriptor.sessionRef));
+        const target = paths ? matchingMyflickerRewind(rewindHistory, id, projectName, paths) : null;
+        if (target) {
+          if (emitted.has(target.sessionRef)) continue;
+          emitted.add(target.sessionRef);
+          yield { ...descriptor, sessionRef: target.sessionRef, physicalRef: descriptor.sessionRef, id, rewindHistory: true };
+        } else if (matchingMyflickerSource(rewindHistory, id).length) {
+          emitted.add(descriptor.sessionRef);
+          yield { ...descriptor, rewindSource: true, rewindSourceMetadata: matchingMyflickerSource(rewindHistory, id) };
+        } else {
+          emitted.add(descriptor.sessionRef);
+          yield descriptor;
+        }
+      }
+    }
+    else if (driver === "agy-jsonl") {
+      for await (const descriptor of agySessionFiles(root)) {
+        emitted.add(descriptor.sessionRef);
+        yield { ...descriptor, ...(rewindHistory?.[descriptor.sessionRef] ? { rewindHistory: true } : {}) };
+      }
+      if (rewindHistory && typeof rewindHistory === "object") {
+        const profiles = await agyProfiles(root);
+        for (const [sessionRef, metadata] of Object.entries(rewindHistory)) {
+          if (emitted.has(sessionRef) || resolveRewindSession(rewindAliases, provider.id, sessionRef) !== sessionRef) continue;
+          const id = metadata?.replacementId ?? path.basename(sessionRef, ".db");
+          const profileRoot = profiles.find((profile) => path.resolve(sessionRef) === path.resolve(profile, "conversations", `${id}.db`));
+          if (!profileRoot) continue;
+          emitted.add(sessionRef);
+          yield { sessionRef, profileRoot, id, transcriptRef: null, rewindHistory: true };
+        }
+      }
+    }
+  }
+  if (driver === "myflicker-jsonl" && paths && rewindHistory && typeof rewindHistory === "object") {
+    for (const [sessionRef, metadata] of Object.entries(rewindHistory)) {
+      const id = metadata?.replacementId;
+      if (emitted.has(sessionRef) || resolveRewindSession(rewindAliases, provider.id, sessionRef) !== sessionRef
+        || !id || myflickerRefId(sessionRef) !== id || typeof metadata.cwd !== "string") continue;
+      paths.myflickerProjectSlug(metadata.cwd);
+      emitted.add(sessionRef);
+      yield { sessionRef, id, rewindHistory: true };
+    }
   }
   if (driver === "codex-jsonl") {
     const history = rewindHistory;
@@ -489,23 +559,24 @@ async function* sessionFileBatches(provider, roots, rewindAliases = null, option
 
 async function sessionStat(descriptor, driver) {
   let stat;
-  try { stat = await fs.stat(descriptor.sessionRef); }
+  const file = descriptor.physicalRef ?? descriptor.sessionRef;
+  try { stat = await fs.stat(file); }
   catch (error) {
-    if (error?.code === "ENOENT" && ["claude-jsonl", "codex-jsonl"].includes(driver) && descriptor.rewindHistory) {
+    if (error?.code === "ENOENT" && descriptor.rewindHistory) {
       return { mtimeMs: 0, size: 0 };
     }
     throw error;
   }
   if (driver === "codex-jsonl") return { mtimeMs: stat.mtimeMs, size: stat.size };
   if (driver === "myflicker-jsonl") {
-    const locks = await Promise.all(myflickerLockPaths(descriptor.sessionRef).map((file) => fs.stat(file).catch(() => null)));
+    const locks = await Promise.all(myflickerLockPaths(file).map((lock) => fs.stat(lock).catch(() => null)));
     return {
       mtimeMs: Math.max(stat.mtimeMs, ...locks.map((lock) => lock?.mtimeMs ?? 0)),
       size: stat.size + locks.reduce((sum, lock) => sum + (lock?.size ?? 0), 0),
     };
   }
   if (driver !== "agy-jsonl") return { mtimeMs: stat.mtimeMs, size: stat.size };
-  const walStat = await fs.stat(`${descriptor.sessionRef}-wal`).catch(() => null);
+  const walStat = await fs.stat(`${file}-wal`).catch(() => null);
   const transcriptStat = descriptor.transcriptRef ? await fs.stat(descriptor.transcriptRef) : null;
   return {
     mtimeMs: Math.max(stat.mtimeMs, walStat?.mtimeMs ?? 0, transcriptStat?.mtimeMs ?? 0),
@@ -690,8 +761,31 @@ async function readSession(provider, descriptor, stat, onReadFile = null, rewind
     return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, descriptor.title, descriptor.updatedAt, onReadFile);
   }
   if (driver === "myflicker-jsonl") {
-    const fallbackCwd = await myflickerLockCwd(descriptor.sessionRef);
-    return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, fallbackCwd, null, null, onReadFile);
+    const physicalRef = descriptor.physicalRef ?? descriptor.sessionRef;
+    const metadata = rewindAliases?.rewindHistory?.[provider.id]?.[descriptor.sessionRef];
+    if (descriptor.rewindHistory && !descriptor.physicalRef) {
+      try { await fs.stat(physicalRef); }
+      catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        return {
+          key: `${provider.id}|${descriptor.sessionRef}`,
+          provider: provider.id,
+          sessionId: metadata?.replacementId ?? descriptor.id ?? path.basename(descriptor.sessionRef, ".jsonl"),
+          sessionRef: descriptor.sessionRef,
+          cwd: await normalizedCwd(metadata?.cwd),
+          title: null,
+          firstMessage: "",
+          body: "",
+          skip: true,
+          hasRolloutContent: false,
+          updatedAt: 0,
+          mtimeMs: 0,
+          sizeBytes: 0,
+        };
+      }
+    }
+    const fallbackCwd = metadata?.cwd ?? await myflickerLockCwd(physicalRef);
+    return readJsonlSession(provider, descriptor.sessionRef, physicalRef, driver, stat, fallbackCwd, null, null, onReadFile);
   }
   if (driver !== "agy-jsonl") return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, null, null, onReadFile);
   const fallback = await readAgyHistory(descriptor.profileRoot, descriptor.id);
@@ -721,6 +815,35 @@ async function readSession(provider, descriptor, stat, onReadFile = null, rewind
     updatedAt: Math.trunc(Math.max(stat.mtimeMs, data?.updatedAt ?? 0)),
     mtimeMs: stat.mtimeMs,
     sizeBytes: stat.size,
+  };
+}
+
+function withRewindHistory(record, metadata) {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return record;
+  const prefix = [];
+  if (metadata.mode === "context" && Array.isArray(metadata.prefix)) {
+    for (const entry of metadata.prefix) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const text = stripInjectedContext(stripRewindContext(String(entry.text ?? ""))).trim();
+      const reply = stripRewindContext(String(entry.reply ?? "")).trim();
+      if (text) prefix.push(text);
+      if (reply) prefix.push(reply);
+    }
+  }
+  const body = [
+    ...prefix,
+    stripRewindContext(String(record.body ?? "")).trim(),
+  ].filter(Boolean).join("\n");
+  const firstMessage = prefix.length ? prefix[0] : stripRewindContext(String(record.firstMessage ?? "")).trim();
+  return {
+    ...record,
+    sessionId: metadata.replacementId ?? record.sessionId,
+    cwd: record.cwd ?? metadata.cwd ?? null,
+    title: null,
+    firstMessage: firstMessage.length > MAX_FIRST_MESSAGE ? `${firstMessage.slice(0, MAX_FIRST_MESSAGE - 1).trimEnd()}…` : firstMessage,
+    body,
+    skip: false,
+    hasRolloutContent: Boolean(body),
   };
 }
 
@@ -853,17 +976,20 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
       const activeRewindTargets = rewindTargets(rewindAliases, provider.id);
       const includePiRootFiles = provider.history.driver === "pi-jsonl"
         && provider.history.envRoot && typeof env[provider.history.envRoot] === "string" && Boolean(env[provider.history.envRoot]);
-      for await (const descriptors of sessionFileBatches(provider, historyRoots(provider, rootOptions), rewindAliases, { includePiRootFiles })) {
-        const visibleDescriptors = descriptors.filter((descriptor) =>
-          resolveRewindSession(rewindAliases, provider.id, descriptor.sessionRef) === descriptor.sessionRef);
+      for await (const descriptors of sessionFileBatches(provider, historyRoots(provider, rootOptions), rewindAliases, {
+        includePiRootFiles,
+        paths: context.paths,
+      })) {
+        const visibleDescriptors = descriptors.filter((descriptor) => descriptor.rewindSource
+          || resolveRewindSession(rewindAliases, provider.id, descriptor.sessionRef) === descriptor.sessionRef);
         const statsByDescriptor = await Promise.all(visibleDescriptors.map((descriptor) => sessionStat(descriptor, provider.history.driver)));
         for (let index = 0; index < visibleDescriptors.length; index += 1) {
           const descriptor = visibleDescriptors[index];
           const stat = statsByDescriptor[index];
-          const key = `${provider.id}|${descriptor.sessionRef}`;
-          const previous = existing.get(key);
-          const rewindAlias = activeRewindTargets.has(descriptor.sessionRef);
-          const requiresRewindRefresh = Boolean(descriptor.rewindHistory);
+          let key = `${provider.id}|${descriptor.sessionRef}`;
+          let previous = existing.get(key);
+          let rewindAlias = activeRewindTargets.has(descriptor.sessionRef);
+          const requiresRewindRefresh = Boolean(descriptor.rewindHistory || descriptor.rewindSource);
           const requiresCodexMetadataMigration = previous && provider.history.driver === "codex-jsonl"
             && previous.codex_index_seen !== 1;
           const requiresRewindTitleRemoval = rewindAlias && provider.history.driver === "codex-jsonl"
@@ -887,7 +1013,30 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
             stats.skipped += 1;
             continue;
           }
-          const record = await readSession(provider, descriptor, stat, onReadFile, rewindAliases);
+          let record = await readSession(provider, descriptor, stat, onReadFile, rewindAliases);
+          let rewindMetadata = rewindAliases?.rewindHistory?.[provider.id]?.[descriptor.sessionRef];
+          if (provider.history.driver === "myflicker-jsonl" && descriptor.rewindSource) {
+            const actualCwd = await normalizedCwd(record.cwd);
+            const sourceMetadata = await Promise.all(descriptor.rewindSourceMetadata.map(async (metadata) => ({
+              ...metadata,
+              normalizedCwd: await normalizedCwd(metadata.cwd),
+            })));
+            if (actualCwd && sourceMetadata.some((metadata) => metadata.normalizedCwd === actualCwd)) continue;
+          }
+          if (provider.history.driver === "myflicker-jsonl" && descriptor.physicalRef && rewindMetadata
+            && record.cwd && await normalizedCwd(rewindMetadata.cwd) !== await normalizedCwd(record.cwd)) {
+            const physicalRef = descriptor.physicalRef;
+            const physicalDescriptor = { ...descriptor, sessionRef: physicalRef, physicalRef: undefined, rewindHistory: false };
+            delete physicalDescriptor.physicalRef;
+            delete physicalDescriptor.rewindSource;
+            delete physicalDescriptor.rewindSourceMetadata;
+            key = `${provider.id}|${physicalRef}`;
+            previous = existing.get(key);
+            rewindAlias = false;
+            rewindMetadata = null;
+            record = await readSession(provider, physicalDescriptor, stat, onReadFile, rewindAliases);
+          }
+          if (rewindMetadata) record = withRewindHistory(record, rewindMetadata);
           if (rewindAlias && provider.history.driver === "claude-jsonl") {
             record.title = null;
             record.skip = false;
@@ -899,6 +1048,10 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
             record.codexIndexUpdatedAt = null;
             record.codexIndexSeen = 1;
             record.skip = Boolean(record.subagent) || (!record.firstMessage && !record.hasRolloutContent);
+          }
+          if (rewindAlias && !["claude-jsonl", "codex-jsonl"].includes(provider.history.driver)) {
+            record.title = null;
+            record.skip = false;
           }
           if (provider.history.driver === "myflicker-jsonl" && !record.skip) {
             const id = `${record.sessionId}|${record.cwd ?? ""}`;

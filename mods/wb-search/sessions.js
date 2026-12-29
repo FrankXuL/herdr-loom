@@ -163,13 +163,25 @@ async function stateCommand(pane, options) {
   if (action?.kind !== "tab.new" || !action.args) throw new Error("恢复命令生成了无效的操作");
   if (options.spaceId && action.args.space !== options.spaceId) throw new Error("恢复命令没有指向当前空间");
   if (pane.kind === "chat") {
-    const expectedSession = pane.sessionFile ?? pane.sessionId;
+    const providerId = pane.agent ?? pane.provider ?? null;
+    const sourceRef = pane.sessionFile ?? pane.sessionId ?? null;
+    if (action.providerId !== providerId || action.sourceRef !== sourceRef
+      || (sourceRef && (typeof action.resolvedRef !== "string" || !action.resolvedRef))) {
+      throw new Error("Chat 恢复会话引用与请求不匹配");
+    }
+    const expectedSession = action.resolvedRef ?? undefined;
     const chat = action.args.props;
     if (action.args.mod !== "chat" || chat?.chat !== pane.chat || chat?.provider !== pane.provider
       || chat?.cwd !== pane.cwd || chat?.session !== expectedSession) throw new Error("Chat 恢复参数不完整");
   }
-  if (pane.kind === "agent" && (!Array.isArray(action.args.argv) || !action.args.argv.length)) {
-    throw new Error("终端恢复命令缺少启动参数");
+  if (pane.kind === "agent") {
+    const providerId = pane.agent ?? pane.provider ?? null;
+    const sourceRef = pane.sessionFile ?? pane.sessionId ?? null;
+    if (action.providerId !== providerId || action.sourceRef !== sourceRef
+      || (sourceRef && (typeof action.resolvedRef !== "string" || !action.resolvedRef))) {
+      throw new Error("终端恢复会话引用与请求不匹配");
+    }
+    if (!Array.isArray(action.args.argv) || !action.args.argv.length) throw new Error("终端恢复命令缺少启动参数");
   }
   return action;
 }
@@ -515,19 +527,8 @@ export class SessionsController {
   }
 
   async restoreArchive(session, terminal, cx, token, selectionToken, searchToken) {
-    const matches = await this.activeMatch(session);
-    if (!this.active || this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
-    const active = chooseExactMatch(matches);
-    if (active) {
-      focusLive(active);
-      return;
-    }
-
     const space = activeSpace();
-    if (!space?.id) throw new Error("没有可用于恢复会话的空间");
-    if (space.machine) throw new Error(`当前空间位于 ${space.machine}，请切换到本机空间后恢复会话`);
-    const cwd = session.cwd || currentFolder(space);
-    if (!cwd) throw new Error("历史会话没有工作目录");
+    const cwd = session.cwd || (space ? currentFolder(space) : null);
     const title = itemText(session.title || session.snippet || session.provider, 48);
     const key = `omni:${sessionKey(session)}`;
     const chat = `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -535,7 +536,7 @@ export class SessionsController {
       key,
       kind: terminal ? "agent" : "chat",
       provider: session.provider,
-      cwd,
+      ...(cwd ? { cwd } : {}),
       sessionId: session.sessionId ?? session.id,
       sessionFile: session.sessionRef,
       title,
@@ -546,13 +547,35 @@ export class SessionsController {
     const argv = (value) => Array.isArray(value) ? value.map(String) : typeof value === "string" && value ? [value] : [];
     const options = {
       appHome: appHome(),
-      spaceId: space.id,
+      ...(space?.id ? { spaceId: space.id } : {}),
       name: title,
       args: argv(prefs.args),
       tui: argv(prefs.tui),
       ...(typeof prefs.command === "string" && prefs.command ? { command: prefs.command } : {}),
     };
     const action = await stateCommand(pane, options);
+    const sourceRef = session.sessionRef ?? session.sessionId ?? session.id ?? null;
+    if (action.sourceRef !== sourceRef || (sourceRef && (typeof action.resolvedRef !== "string" || !action.resolvedRef))) {
+      throw new Error("历史会话恢复引用与请求不匹配");
+    }
+    const resolvedRef = action.resolvedRef ?? sourceRef;
+    const wasRewound = resolvedRef !== sourceRef;
+    if (wasRewound) {
+      session = { ...session, sessionRef: resolvedRef, sessionId: null, id: null, title: null, snippet: null };
+      action.args.name = itemText(session.provider, 48);
+      action.key = `omni:${sessionKey(session)}`;
+      if (action.args.props) action.args.props.restoreKey = action.key;
+    }
+    const matches = await this.activeMatch(session);
+    if (!this.active || this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
+    const active = chooseExactMatch(matches);
+    if (active) {
+      focusLive(active);
+      return;
+    }
+    if (!space?.id) throw new Error("没有可用于恢复会话的空间");
+    if (space.machine) throw new Error(`当前空间位于 ${space.machine}，请切换到本机空间后恢复会话`);
+    if (!cwd) throw new Error("历史会话没有工作目录");
     if (!this.active || this.actionToken !== token || this.selectionToken !== selectionToken || this.searchToken !== searchToken) return;
     run(action.kind, action.args);
     this.dismiss();

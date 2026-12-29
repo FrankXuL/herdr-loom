@@ -119,6 +119,7 @@ function makeHarness({ mode = "live" } = {}) {
   let propsInfo = { overlay: "omnisearch-overlay", mode };
   let exactMatches = [];
   let exactHandler = null;
+  let resolveRefHandler = null;
   let liveHandler = null;
   let archiveHandler = null;
   let previewHandler = null;
@@ -165,7 +166,17 @@ function makeHarness({ mode = "live" } = {}) {
         }
       }
       if (script.endsWith("/state-cli.mjs") && args[1] === "command") {
-        const stdout = execFileSync(process.execPath, [stateCliPath, ...args.slice(1)], { encoding: "utf8" });
+        let stdout = execFileSync(process.execPath, [stateCliPath, ...args.slice(1)], { encoding: "utf8" });
+        if (resolveRefHandler) {
+          const action = JSON.parse(stdout);
+          const pane = JSON.parse(args[2] || "null");
+          const sourceRef = pane?.sessionFile ?? pane?.sessionId ?? null;
+          const resolvedRef = await resolveRefHandler(pane?.provider, sourceRef);
+          action.sourceRef = sourceRef;
+          action.resolvedRef = resolvedRef;
+          if (action.args?.props) action.args.props.session = resolvedRef;
+          stdout = JSON.stringify(action);
+        }
         return { code: 0, stdout, stderr: "" };
       }
       if (command === "git" && args[0] === "rev-parse") return { code: 0, stdout: "", stderr: "" };
@@ -253,6 +264,7 @@ function makeHarness({ mode = "live" } = {}) {
     setDeletedList(value) { deletedList = value; },
     setExactMatches(value) { exactMatches = value; },
     setExactHandler(value) { exactHandler = value; },
+    setResolveRefHandler(value) { resolveRefHandler = value; },
     setLiveHandler(value) { liveHandler = value; },
     setArchiveHandler(value) { archiveHandler = value; },
     setPreviewHandler(value) { previewHandler = value; },
@@ -495,6 +507,42 @@ test("archive terminal action restores the selected session as a terminal", asyn
   assert.equal(JSON.parse(restoreCall.args[2]).kind, "agent");
 });
 
+test("a cached archive result resolves its provider ref before live lookup and restore", async () => {
+  const h = makeHarness();
+  const oldRef = "/sessions/claude-rewound-source.jsonl";
+  const latestRef = "/sessions/claude-rewind-replacement.jsonl";
+  h.setArchiveHandler(async () => ({
+    code: 0,
+    stdout: JSON.stringify([{ ...archivedRows[0], sessionRef: oldRef, title: "stale title", snippet: "removed turn marker" }]),
+    stderr: "",
+  }));
+  h.setResolveRefHandler((provider, reference) => {
+    assert.equal(provider, "claude");
+    assert.equal(reference, oldRef);
+    return latestRef;
+  });
+  h.setExactHandler((args) => {
+    assert.ok(args.includes(latestRef), "live lookup uses the replacement ref");
+    assert.ok(!args.includes(oldRef), "live lookup does not probe the superseded ref");
+    assert.ok(!args.includes("--session-id"), "the superseded session ID is not reused");
+    return { code: 0, stdout: "[]", stderr: "" };
+  });
+  h.init();
+  await h.runTasks();
+  h.key({ key: "tab" });
+  await h.runTasks();
+
+  h.key({ key: "enter" });
+  await h.runTasks();
+
+  const restoreCall = h.execCalls.find(({ args }) => args[0].endsWith("state-cli.mjs") && args[1] === "command");
+  assert.ok(restoreCall);
+  assert.equal(JSON.parse(restoreCall.args[2]).sessionFile, oldRef, "the CLI receives the cached source ref and canonicalizes it");
+  const launched = h.runCalls.find(({ name }) => name === "tab.new");
+  assert.equal(launched.args.props.session, latestRef);
+  assert.equal(launched.args.name, "claude", "stale title and snippet are not carried into the restored Chat");
+});
+
 test("preview actions are absent and keyboard activation is inert without a selected item", async () => {
   const h = makeHarness();
   h.init();
@@ -650,7 +698,6 @@ test("restoring an archive already open in a Chat opens that same Chat without c
   await h.runTasks();
 
   assert.deepEqual(h.openCalls[0]?.props, { chat: "chat-existing", peek: "host/chat", provider: "claude" });
-  assert.ok(!h.execCalls.some(({ args }) => args[0].endsWith("state-cli.mjs")), "the matched archive does not call the restore command");
   assert.ok(!h.runCalls.some(({ name }) => name === "tab.new"));
 });
 
@@ -850,12 +897,13 @@ test("Esc invalidates an in-flight active lookup before it can launch a restored
   const restoreTask = h.tasks.shift();
   const restoreWork = restoreTask(h.cx);
   await lookupStarted;
+  const commandsBeforeClose = h.execCalls.filter(({ args }) => args[0].endsWith("state-cli.mjs") && args[1] === "command").length;
   h.events.get("wb-search:key")({ key: "escape" }, h.cx);
   finishLookup({ code: 0, stdout: "[]", stderr: "" });
   await restoreWork;
 
   assert.deepEqual(h.closeCalls, ["omnisearch-overlay"]);
-  assert.ok(!h.execCalls.some(({ args }) => args[0].endsWith("state-cli.mjs")), "a closed popup does not run a restore command");
+  assert.equal(h.execCalls.filter(({ args }) => args[0].endsWith("state-cli.mjs") && args[1] === "command").length, commandsBeforeClose, "a closed popup launches no additional restore action");
   assert.deepEqual(h.runCalls, []);
 });
 

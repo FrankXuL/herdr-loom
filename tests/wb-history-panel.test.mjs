@@ -233,7 +233,7 @@ test("history panel switches between its filtered list and full-height details, 
   h.events.get("history-open-terminal")(null, h.cx);
   await waitFor(() => h.runCalls.length === 3, JSON.stringify({ notifications: h.notifications, exec: h.execCalls, spaces: h.view.scopeKey }));
   assert.deepEqual(h.runCalls[2].args.argv, ["/custom/claude", "--resume", h.first.id]);
-  const stateCall = h.execCalls.find((call) => call.args[0].endsWith("state-cli.mjs") && JSON.parse(call.args[2]).kind === "agent");
+  const stateCall = h.execCalls.find((call) => call.args[0].endsWith("state-cli.mjs") && call.args[1] === "command" && JSON.parse(call.args[2]).kind === "agent");
   assert.deepEqual({ sessionId: JSON.parse(stateCall.args[2]).sessionId, sessionFile: JSON.parse(stateCall.args[2]).sessionFile }, {
     sessionId: h.first.id, sessionFile: h.first.sessionRef,
   });
@@ -282,7 +282,7 @@ test("history panel switches between its filtered list and full-height details, 
   h.view.openTerminal(h.switchedSpace);
   await waitFor(() => h.runCalls.length === 5);
   assert.deepEqual(h.runCalls[4].args.argv, ["/usr/bin/codex", "--profile", "work", "resume", h.switchedSpace.id]);
-  const codexStateCall = h.execCalls.filter((call) => call.args[0].endsWith("state-cli.mjs") && JSON.parse(call.args[2]).kind === "agent").at(-1);
+  const codexStateCall = h.execCalls.filter((call) => call.args[0].endsWith("state-cli.mjs") && call.args[1] === "command" && JSON.parse(call.args[2]).kind === "agent").at(-1);
   assert.deepEqual({ sessionId: JSON.parse(codexStateCall.args[2]).sessionId, sessionFile: JSON.parse(codexStateCall.args[2]).sessionFile }, {
     sessionId: h.switchedSpace.id, sessionFile: h.switchedSpace.sessionRef,
   });
@@ -302,7 +302,7 @@ test("history terminal restore passes an Agy ID and reference to the real state 
   await waitFor(() => h.runCalls.length === 1);
 
   assert.deepEqual(h.runCalls[0].args.argv, ["/usr/bin/agy", "--conversation", session.id]);
-  const stateCall = h.execCalls.find((call) => call.args[0].endsWith("state-cli.mjs"));
+  const stateCall = h.execCalls.find((call) => call.args[0].endsWith("state-cli.mjs") && call.args[1] === "command");
   assert.deepEqual({ sessionId: JSON.parse(stateCall.args[2]).sessionId, sessionFile: JSON.parse(stateCall.args[2]).sessionFile }, {
     sessionId: session.id, sessionFile: session.sessionRef,
   });

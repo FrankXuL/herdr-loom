@@ -46,6 +46,15 @@ function appendContent(turn, content) {
   else if (content?.type === "image") turn.requiresAttachments = true;
 }
 
+function userImageBlocks(turn) {
+  return (Array.isArray(turn?.updates) ? turn.updates : []).flatMap((update) => {
+    const content = update?.sessionUpdate === "user_message_chunk" ? update.content : null;
+    return content?.type === "image"
+      ? [{ type: "image", data: content.data, mimeType: content.mimeType }]
+      : [];
+  });
+}
+
 function finishTurn(state) {
   const turn = state.current;
   state.current = null;
@@ -395,6 +404,7 @@ export function enhanceAgyRewindAdapter(adapter) {
           reply: stringValue(turn.reply),
           exact: Boolean(exactId),
           requiresAttachments: Boolean(turn.requiresAttachments),
+          ...(userImageBlocks(turn).length ? { imageBlocks: userImageBlocks(turn) } : {}),
         };
         issuedPoints.set(id, {
           process,

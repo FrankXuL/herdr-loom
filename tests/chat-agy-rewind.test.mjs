@@ -142,7 +142,7 @@ function turn(adapter, number, replyId, options = {}) {
   const item = { text: `question ${number}`, reply: `answer ${number}`, replyId, requiresAttachments: Boolean(options.image) };
   if (sid === adapter.sessionId) adapter.fixtureTurns.push(item);
   update(adapter, sid, "user_message_chunk", { type: "text", text: item.text });
-  if (item.requiresAttachments) update(adapter, sid, "user_message_chunk", { type: "image", data: "synthetic-image", mimeType: "image/png" });
+  if (item.requiresAttachments) update(adapter, sid, "user_message_chunk", { type: "image", data: options.imageData ?? "synthetic-image", mimeType: "image/png" });
   if (options.toolCallId) {
     item.toolCallId = options.toolCallId;
     update(adapter, sid, "tool_call", null, null, { toolCallId: options.toolCallId, name: "read_file" });
@@ -169,9 +169,24 @@ test("Agy rewind points pair each user turn with its completed reply and precedi
   const points = await adapter.acpRewind.listPoints(adapter.sessionId);
 
   assert.deepEqual(points, [
-    { id: "context:0:step-1", text: "question 1", reply: "answer 1", exact: false, requiresAttachments: true },
+    { id: "context:0:step-1", text: "question 1", reply: "answer 1", exact: false, requiresAttachments: true, imageBlocks: [{ type: "image", data: "synthetic-image", mimeType: "image/png" }] },
     { id: "step-1", text: "question 2", reply: "answer 2", exact: true, requiresAttachments: false },
     { id: "step-3", text: "question 3", reply: "answer 3", exact: true, requiresAttachments: false },
+  ]);
+});
+
+test("Agy exact points retain structured images from the selected user update only", async () => {
+  const { adapter } = makeAdapter();
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  turn(adapter, 1, "step-1", { image: true, imageData: Buffer.from("image A").toString("base64") });
+  turn(adapter, 2, "step-3", { image: true, imageData: Buffer.from("image B").toString("base64") });
+  turn(adapter, 3, "step-5");
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+  assert.deepEqual(points.map((point) => point.imageBlocks ?? []), [
+    [{ type: "image", data: Buffer.from("image A").toString("base64"), mimeType: "image/png" }],
+    [{ type: "image", data: Buffer.from("image B").toString("base64"), mimeType: "image/png" }],
+    [],
   ]);
 });
 

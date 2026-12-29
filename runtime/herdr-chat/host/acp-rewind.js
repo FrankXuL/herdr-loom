@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { materializeRewindImageFiles, rewindImageFilesForContent, usableRewindImage } from "./rewind-images.js";
 
 const LIST_WINDOW_MS = 10_000;
 const NUL = String.fromCharCode(0);
+const REWIND_IMAGE_CACHE = join(tmpdir(), "herdr-chat-rewind-images");
 
 async function readAliasText(path) {
   try {
@@ -80,6 +84,7 @@ function stableSnapshot(points) {
     reply: typeof point.reply === "string" ? point.reply : "",
     exact: point.exact === true,
     requiresAttachments: point.requiresAttachments === true,
+    imageBlocks: Array.isArray(point.imageBlocks) ? point.imageBlocks : [],
     timestampMs: Number.isSafeInteger(point.timestampMs) ? point.timestampMs : null,
   })));
 }
@@ -183,7 +188,12 @@ export function enhanceAcpRewindAdapter(adapter, {
         exact,
         requiresAttachments: point.requiresAttachments === true || clean.requiresAttachments === true,
       };
-      const id = makePointId(createRef, point);
+      const nativeImageBlocks = Array.isArray(point.imageBlocks) ? point.imageBlocks : [];
+      const imageBlocks = nativeImageBlocks.filter(usableRewindImage);
+      const imageFiles = rewindImageFilesForContent(imageBlocks, REWIND_IMAGE_CACHE);
+      const pointId = makePointId(createRef, point);
+      const imageCount = nativeImageBlocks.length;
+      const id = imageCount ? `${pointId}#${imageCount}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}` : pointId;
       if (selected.has(id)) throw categoryError("provider-error", "The provider returned duplicate rewind references");
       selected.set(id, {
         provider,
@@ -193,6 +203,9 @@ export function enhanceAcpRewindAdapter(adapter, {
         mode: exact ? "exact" : "context",
         snapshot,
         point: normalized,
+        imageBlocks,
+        nativeImageBlocks,
+        imageFiles,
       });
       result.push({ id, text: api.encodeRewindPointText(normalized) });
     }
@@ -529,8 +542,17 @@ export function enhanceAcpRewindAdapter(adapter, {
     const index = points.findIndex((point) => point?.id === selection.stableId);
     if (index < 0) throw categoryError("stale-target", "The selected native record is no longer in this session");
     const api = await helperApi();
-    if (selection.mode === "exact") return applyExact(selection, sourceRef, points, index, api);
-    return applyContext(selection, sourceRef, points, index, api);
+    const currentImageBlocks = Array.isArray(points[index].imageBlocks) ? points[index].imageBlocks : [];
+    if (JSON.stringify(currentImageBlocks) !== JSON.stringify(selection.nativeImageBlocks)) {
+      throw categoryError("stale-target", "The selected image data changed; load the rewind list again");
+    }
+    const result = selection.mode === "exact"
+      ? await applyExact(selection, sourceRef, points, index, api)
+      : await applyContext(selection, sourceRef, points, index, api);
+    if (selection.imageFiles.length) {
+      await materializeRewindImageFiles(selection.imageBlocks, selection.imageFiles, { imageCacheDir: REWIND_IMAGE_CACHE });
+    }
+    return result;
   }
   if (originalStart) {
     adapter.start = async function startFromResolvedReference(session, ...args) {

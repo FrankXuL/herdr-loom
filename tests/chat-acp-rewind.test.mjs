@@ -8,6 +8,7 @@ import {
   encodeRewindPointText,
   rewindContextPreview,
   rewindDraftScopeKey,
+  rewindImageDetails,
   stripRewindContext,
 } from "../mods/chat/rewind.js";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -45,6 +46,24 @@ function fixtureAdapter(points) {
   };
   return { adapter, sent, events };
 }
+
+test("ACP rewind exposes only opaque local paths for selected structured user images", async (t) => {
+  const imageA = Buffer.from("image A").toString("base64");
+  const imageB = Buffer.from("image B").toString("base64");
+  const state = fixtureAdapter([
+    { id: "step-1", text: "Continue", reply: "A answer", exact: true, requiresAttachments: true, imageBlocks: [{ type: "image", data: imageA, mimeType: "image/png" }] },
+    { id: "step-3", text: "Continue", reply: "B answer", exact: true, requiresAttachments: true, imageBlocks: [{ type: "image", data: imageB, mimeType: "image/png" }] },
+  ]);
+  enhanceAcpRewindAdapter(state.adapter, { provider: "agy", helpers: helpers() });
+  await state.adapter.prompt({ text: acpRewindListControl("agy"), images: [] });
+  const points = await state.adapter.forkPoints();
+  const details = points.map(({ id }) => rewindImageDetails(id));
+  assert.deepEqual(details.map((detail) => detail.imageCount), [1, 1]);
+  assert.notEqual(details[0].imageFiles[0].path, details[1].imageFiles[0].path);
+  assert.ok(points.every((point) => !point.id.includes(imageA) && !point.id.includes(imageB)));
+  assert.ok(points.every((point) => decodeRewindPointText(point.text).requiresAttachments));
+  await assert.rejects(readFile(details[1].imageFiles[0].path), { code: "ENOENT" }, "candidate listing never writes image bytes");
+});
 
 test("MyFlicker ACP list control returns encoded native point rows without sending a model prompt", async () => {
   const points = [

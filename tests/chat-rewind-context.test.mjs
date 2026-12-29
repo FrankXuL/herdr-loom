@@ -169,3 +169,36 @@ test("normalized alias metadata retains full context prefix across restart", asy
     prefix: [{ id: "agy-turn-1", text: "first", reply: "answer", timestampMs: 10 }],
   });
 });
+
+test("MyFlicker ACP refs and physical transcripts resolve through verified session IDs", () => {
+  const home = "/task-home";
+  const sourceId = "session:source";
+  const replacementId = "session:replacement";
+  const nextId = "session:next";
+  const latestId = "session:latest";
+  const acpRef = (id) => `${home}/.local/state/herdr-chat/acp/myflicker/${encodeURIComponent(id)}.jsonl`;
+  const transcript = (id) => `/task-config/.myflicker/projects/workspace/${id}.jsonl`;
+  const firstReplacement = rewind.linkRewindSession({ version: 1, aliases: {}, drafts: {}, rewindHistory: {} }, "myflicker", acpRef(sourceId), acpRef(replacementId), {
+    mode: "context",
+    sourceId,
+    replacementId,
+    prefix: [],
+  });
+  const secondReplacement = rewind.linkRewindSession(firstReplacement, "myflicker", acpRef(replacementId), acpRef(nextId), {
+    mode: "context",
+    sourceId: replacementId,
+    replacementId: nextId,
+    prefix: [],
+  });
+  const linked = rewind.linkRewindSession(secondReplacement, "myflicker", acpRef(nextId), acpRef(latestId), {
+    mode: "context",
+    sourceId: nextId,
+    replacementId: latestId,
+    prefix: [],
+  });
+
+  assert.equal(rewind.resolveRewindSession(linked, "myflicker", acpRef(sourceId)), acpRef(latestId));
+  assert.equal(rewind.resolveRewindSession(linked, "myflicker", transcript(sourceId)), transcript(latestId));
+  assert.equal(rewind.resolveRewindSession(linked, "myflicker", transcript(latestId)), transcript(latestId), "the latest physical transcript remains readable by WB");
+  assert.equal(rewind.resolveRewindSession(linked, "myflicker", transcript("unrelated-session")), transcript("unrelated-session"), "unmapped histories are not matched by message text");
+});

@@ -4152,7 +4152,7 @@ export default class HerdrChat extends View {
         : [];
     return files.filter((file) => typeof file?.path === "string" && file.path.trim()).map((file) => ({
       path: file.path,
-      size: Number.isFinite(file.size) && file.size >= 0 ? file.size : null,
+      size: file.size ?? null,
     }));
   }
 
@@ -4615,7 +4615,7 @@ export default class HerdrChat extends View {
         if (typeof attached?.path !== "string" || !attached.path.trim()) continue;
         images.push({
           path: attached.path,
-          size: Number.isFinite(attached.size) && attached.size >= 0 ? attached.size : file.size,
+          size: attached.size ?? file.size ?? null,
         });
       } catch {}
     }

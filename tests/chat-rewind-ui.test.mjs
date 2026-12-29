@@ -185,7 +185,7 @@ test("rewind drafts survive reload and clear after the corrected message is acce
     text: "my other draft",
     kind: "session",
     sessionId: "delegated-1",
-    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    images: [{ path: "/tmp/attachment.png", size: { w: 123, h: 92 }, label: "attachment.png", pending: false }],
     quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
   });
   const afterRestart = new RewindSessionAliases({ path: "/state/rewinds.json", io });
@@ -204,7 +204,7 @@ test("rewind drafts survive reload and clear after the corrected message is acce
     text: "my other draft",
     kind: "session",
     sessionId: "delegated-1",
-    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    images: [{ path: "/tmp/attachment.png", size: { w: 123, h: 92 }, label: "attachment.png", pending: false }],
     quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
   }]);
   await afterRestart.removeRecoveryDraft("chat-1", "rewind-recovery-1");

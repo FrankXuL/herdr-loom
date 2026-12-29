@@ -266,7 +266,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
       if (op === "attach_image") {
         attachCalls.push(args.path);
         if (attachFailures.includes(args.path)) throw new Error("original file is missing");
-        return { path: `/attached/${String(args.path).split("/").at(-1)}`, size: 800 };
+        return { path: `/attached/${String(args.path).split("/").at(-1)}`, size: { w: 800, h: 600 } };
       }
       if (op === "switch_session") {
         const kept = activePoints.length;
@@ -448,8 +448,8 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
   assert.deepEqual(h.savedDraft(), {
     text: "Continue", requiresAttachments: false,
     images: [
-      { path: "/attached/turn-4-a.png", size: 800 },
-      { path: "/attached/turn-4-b.png", size: 800 },
+      { path: "/attached/turn-4-a.png", size: { w: 800, h: 600 } },
+      { path: "/attached/turn-4-b.png", size: { w: 800, h: 600 } },
     ],
     quotes: [expectedQuote], recoveries: [],
   });
@@ -460,6 +460,8 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
   assert.equal(reopened.composer.value, "Continue", "the unsubmitted edit is available after the Chat view is recreated");
   assert.deepEqual(reopened.composer.chips.map(({ path }) => path), ["/attached/turn-4-a.png", "/attached/turn-4-b.png"],
     "the attached files return with the saved editable draft after a restart");
+  assert.deepEqual(reopened.composer.chips.map(({ size }) => size), [{ w: 800, h: 600 }, { w: 800, h: 600 }],
+    "the original pixel dimensions return with the saved draft after a restart");
   assert.deepEqual(reopened.composer.quotes, [expectedQuote], "the saved Quote Chip is still editable after the Chat reopens");
   reopened.composer.set("Continue, but with the corrected detail");
   assert.equal(reopened.composer.value, "Continue, but with the corrected detail");
@@ -589,7 +591,7 @@ test("the message rewind button carries the selected attachment through the shar
   source.ts = 4200;
   source.images = 1;
   source.imagePaths = ["/history/selected-button.png"];
-  source.imageSizes = [900];
+  source.imageSizes = [{ w: 900, h: 700 }];
   const point = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
   point.id = "picker-ref-4:4200~native%2Fturn-4";
   point.text = encodeRewindPointText({ text: source.text, reply: "reply /hidden/payload.png", exact: false, requiresAttachments: true });
@@ -1114,7 +1116,7 @@ test("rewind keeps available selected images and reports partial or missing file
     source.text = "prompt 4";
     source.images = 2;
     source.imagePaths = ["/history/turn-4-a.png", "/history/turn-4-b.png"];
-    source.imageSizes = [700, 800];
+    source.imageSizes = [{ w: 700, h: 500 }, { w: 800, h: 600 }];
     const point = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
     point.id = "picker-ref-4:4200~native%2Fturn-4";
     point.text = encodeRewindPointText({ text: "prompt 4", reply: "answer 4", exact: false, requiresAttachments: true });

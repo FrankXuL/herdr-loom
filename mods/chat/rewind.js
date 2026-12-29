@@ -133,7 +133,9 @@ function normalizeComposerDraft(value) {
     if (!isObject(entry) || typeof entry.path !== "string" || !entry.path) return null;
     return {
       path: entry.path,
-      size: Number.isFinite(entry.size) ? entry.size : null,
+      size: isObject(entry.size) && Number.isFinite(entry.size.w) && entry.size.w >= 0
+        && Number.isFinite(entry.size.h) && entry.size.h >= 0
+        ? { w: entry.size.w, h: entry.size.h } : null,
       label: typeof entry.label === "string" && entry.label ? entry.label : null,
       pending: entry.pending === true,
     };

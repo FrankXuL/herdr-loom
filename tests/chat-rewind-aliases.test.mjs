@@ -121,7 +121,7 @@ test("replacement migration keeps one complete recovery for the unsent source dr
   const aliases = store();
   const pendingDraft = {
     text: "unsent correction",
-    images: [{ path: "/tmp/diagram.png", size: 512, label: "diagram.png", pending: false }],
+    images: [{ path: "/tmp/diagram.png", size: { w: 32, h: 24 }, label: "diagram.png", pending: false }],
     quotes: [{ id: "reply:prior", source: "Primary Agent", label: "prior reply", text: "review this" }],
     requiresAttachments: true,
   };
@@ -139,7 +139,7 @@ test("replacement migration keeps one complete recovery for the unsent source dr
     id: "view-recovery",
     text: "unsent correction",
     label: "Before rewind",
-    images: [{ path: "/tmp/diagram.png", size: 512, label: "diagram.png", pending: false }],
+    images: [{ path: "/tmp/diagram.png", size: { w: 32, h: 24 }, label: "diagram.png", pending: false }],
     quotes: [{ id: "reply:prior", source: "Primary Agent", label: "prior reply", text: "review this" }],
     requiresAttachments: true,
   }]);
@@ -150,8 +150,8 @@ test("replacement migration retains distinct same-text recoveries and attachment
   const replacementPath = "/sessions/myflicker-replacement.jsonl";
   const scope = rewindDraftScopeKey("myflicker", sourcePath);
   const aliases = store();
-  const imageA = { path: "/tmp/diagram-a.png", size: 512, label: "diagram-a.png", pending: false };
-  const imageB = { path: "/tmp/diagram-b.png", size: 768, label: "diagram-b.png", pending: true };
+  const imageA = { path: "/tmp/diagram-a.png", size: { w: 40, h: 30 }, label: "diagram-a.png", pending: false };
+  const imageB = { path: "/tmp/diagram-b.png", size: { w: 48, h: 36 }, label: "diagram-b.png", pending: true };
   const quoteA = { id: "reply:prior-a", source: "Primary Agent", label: "prior A", text: "review A" };
   const quoteB = { id: "run:prior-b", source: "Delegation Run", label: "prior B", text: "review B" };
   const pendingDraft = { text: "unsent correction", images: [imageA], quotes: [quoteA], requiresAttachments: true };

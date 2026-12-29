@@ -4110,6 +4110,8 @@ export default class HerdrChat extends View {
     if (provider === "codex" && caps?.codexRewind === true) return provider;
     if (provider === "pi" && caps?.piRewind === true) return provider;
     if (provider === "claude" && caps?.claudeRewind === true) return provider;
+    if (provider === "agy" && caps?.agyRewind === true) return provider;
+    if (provider === "myflicker" && caps?.myflickerRewind === true) return provider;
     return null;
   }
 
@@ -4155,7 +4157,7 @@ export default class HerdrChat extends View {
   }
 
   rewindControlText(operation, value = null, provider = this.rewindProviderId()) {
-    if (!["codex", "pi", "claude"].includes(provider)) return null;
+    if (!["codex", "pi", "claude", "agy", "myflicker"].includes(provider)) return null;
     if (operation === "list") return `\u0000herdr-loom:${provider}-rewind:list:v1`;
     if (operation === "apply" && typeof value === "string" && value) return `\u0000herdr-loom:${provider}-rewind:apply:v1:${value}`;
     return null;
@@ -4321,6 +4323,7 @@ export default class HerdrChat extends View {
       previousPause: queue.paused,
       pauseAdded: false,
       draft,
+      sourceItem,
       row: null,
       keptAnchorIds: [],
       rows: [],
@@ -4353,7 +4356,22 @@ export default class HerdrChat extends View {
         picker.hint = sourceItem ? this.rewindSourceHint(sourceItem) : null;
         picker.setItems(rows, {}, cx);
         picker.onChoose = (row, cx) => {
-          let preview = rewindPreview(row, pending.provider);
+          const contextMode = pending.provider === "myflicker"
+            || (pending.provider === "agy" && row.exact !== true);
+          const contextPrefix = contextMode
+            ? rows.filter((candidate) => candidate.turn < row.turn)
+              .sort((a, b) => a.turn - b.turn)
+              .map((candidate) => ({
+                id: codexRewindTurnId(candidate.value),
+                text: candidate.text,
+                reply: candidate.reply,
+                requiresAttachments: candidate.requiresAttachments,
+              }))
+            : null;
+          if (contextMode && contextPrefix.some((turn) => !turn.id)) {
+            return this.flash(`That ${this.providerName()} context has no stable turn IDs; load the list again`, cx);
+          }
+          let preview = rewindPreview(row, pending.provider, contextPrefix);
           if (!preview) return this.flash("That rewind choice is invalid; load the list again", cx);
           const visibleText = stripClientEnvelopes(preview.text);
           const parsed = visibleText.includes(QUOTE_HEADER) ? parseQuotedMessage(visibleText) : null;
@@ -4370,28 +4388,120 @@ export default class HerdrChat extends View {
           }
           pending.row = row;
           pending.preview = preview;
+          pending.rewindMode = contextMode ? "context" : (pending.provider === "agy" ? "exact" : null);
+          pending.contextPrefix = contextPrefix;
           pending.beforeTurnId = beforeTurnId;
           pending.expectedTurnIds = expectedTurnIds;
           pending.status = "confirming";
           const target = preview.text ? `Draft: ${preview.text}` : "This turn has no text to restore";
           const attachments = preview.requiresAttachments ? " · Re-add its attachment before sending" : "";
-          const options = [
-            {
-              value: "confirm",
-              label: "Confirm rewind",
-              meta: `${preview.keep} kept · ${preview.remove} removed`,
-              detail: `${target}${attachments} · workspace files stay unchanged`,
+          const contextRangeLabel = (range) => {
+            if (!range) return null;
+            const from = contextPrefix.findIndex((turn) => turn.id === range.fromId);
+            const to = contextPrefix.findIndex((turn) => turn.id === range.toId);
+            return from >= 0 && to >= 0
+              ? (from === to ? `round ${from + 1}` : `rounds ${from + 1}–${to + 1}`)
+              : `${range.count} earlier rounds`;
+          };
+          const context = preview.context;
+          const contextSummary = contextMode
+            ? [
+              context.included
+                ? `Included ${contextRangeLabel(context.included)}`
+                : contextPrefix.length
+                  ? "No earlier rounds fit the 24,000-character limit"
+                  : "No earlier rounds before this turn",
+              context.omitted ? `Omitted ${contextRangeLabel(context.omitted)}` : null,
+            ].filter(Boolean).join(" · ")
+            : null;
+          const contextText = contextMode
+            ? [
+              `Correction draft (editable before sending):\n${preview.text || "(empty)"}`,
+              context.reference || "No earlier conversation text will be carried into this message.",
+            ].join("\n\n")
+            : null;
+          const contextSendNotice = contextMode
+            ? (context.reference
+              ? "Prior text is appended once after your correction on your next manual send."
+              : "No prior text will be appended; your correction stays a draft until you send it.")
+            : "The selected message returns as an editable draft; it is not sent automatically.";
+          const contextWarnings = contextMode
+            ? `${contextSendNotice} ${context.reference ? "Only earlier user text and final replies are carried." : "No earlier user text or final replies are carried."} Tools, approvals and previous attachments are not restored. Files remain unchanged.`
+            : contextSendNotice;
+          const contextNotice = contextMode
+            ? `${contextSummary} · ${contextSendNotice} Tools, approvals and attachments are not restored.`
+            : contextSendNotice;
+          const openContextPreview = (cx) => {
+            const previewPicker = new Picker(
+              "rewind-preview",
+              "Context preview",
+              [{ value: "back", label: "Back to confirmation" }],
+              (_choice, cx) => this.openPicker(confirm, cx),
+              {
+                twoLevel: true,
+                getSubPane: () => ({
+                  title: "Text carried with your correction",
+                  subtitle: `${contextSummary}. ${contextWarnings}${attachments}.`,
+                  canGoBack: true,
+                  body: () => div().id("rewind-context-preview-body").max_h(340).overflow_y_scroll()
+                    .whitespace_normal().text_size(12).child(contextText),
+                }),
+                onBack: (cx) => { this.openPicker(confirm, cx); return true; },
+              },
+            );
+            this.openPicker(previewPicker, cx);
+          };
+          const options = contextMode
+            ? [
+              {
+                value: "confirm",
+                label: "Start new chat",
+                meta: `Keep ${preview.keep} · remove ${preview.remove}`,
+                detail: `${target}${attachments} · tools, approvals and previous attachments won't be restored`,
+              },
+              {
+                value: "preview",
+                label: "Review carried text",
+                meta: context.included ? `${context.included.count} rounds included` : "No earlier text",
+                detail: `${contextSummary} · user text and final replies only`,
+              },
+              {
+                value: "cancel",
+                label: "Cancel",
+                meta: "Files unchanged",
+                detail: "Leave this conversation and its queued messages unchanged",
+              },
+            ]
+            : [
+              {
+                value: "confirm",
+                label: "Confirm rewind",
+                meta: `${preview.keep} kept · ${preview.remove} removed`,
+                detail: `${target}${attachments} · workspace files stay unchanged`,
+              },
+              {
+                value: "cancel",
+                label: "Cancel",
+                detail: "Leave this conversation and its queued messages unchanged",
+              },
+            ];
+          const confirm = new Picker(
+            "rewind-confirm",
+            contextMode
+              ? `Start new chat ${context.reference ? "with" : "without"} prior text?`
+              : `Rewind before Turn ${preview.turn} of ${preview.total}?`,
+            options,
+            (choice, cx) => {
+              if (choice.value === "confirm") return this.confirmRewind(pending, cx);
+              if (choice.value === "preview") return openContextPreview(cx);
+              this.closePicker(cx);
             },
             {
-              value: "cancel",
-              label: "Cancel",
-              detail: "Leave this conversation and its queued messages unchanged",
+              empty: "Choose confirm or cancel",
+              hint: contextMode ? "Next send only · files unchanged" : "Files unchanged",
+              notice: contextMode ? contextNotice : "The selected message returns as an editable draft; it is not sent automatically.",
             },
-          ];
-          const confirm = new Picker("rewind-confirm", `Rewind before Turn ${preview.turn} of ${preview.total}?`, options, (choice, cx) => {
-            if (choice.value === "confirm") return this.confirmRewind(pending, cx);
-            this.closePicker(cx);
-          }, { empty: "Choose confirm or cancel" });
+          );
           this.openPicker(confirm, cx);
         };
         const sourceMatch = sourceItem ? this.rewindSourceMatch(rows, sourceItem, pending) : null;
@@ -4452,18 +4562,43 @@ export default class HerdrChat extends View {
   }
 
   async finishRewind(pending, newSessionFile, cx) {
+    const hostManagedAlias = pending.provider === "agy" || pending.provider === "myflicker";
+    if (hostManagedAlias) {
+      if (!pending.oldSessionFile || !newSessionFile || pending.oldSessionFile === newSessionFile) {
+        throw new Error(`${this.providerName()} did not switch to a verified replacement session`);
+      }
+      await this.rewindAliases.load();
+      const committed = this.rewindAliases.resolvedHistory(pending.provider, newSessionFile);
+      if (!committed || committed.sourcePath !== pending.oldSessionFile || committed.mode !== pending.rewindMode) {
+        throw new Error(`${this.providerName()} did not commit the selected rewind mode`);
+      }
+      if (pending.rewindMode === "context") {
+        const expectedPrefix = pending.preview?.context?.prefix ?? [];
+        const actualPrefix = committed.prefix;
+        const prefixMatches = Array.isArray(actualPrefix) && actualPrefix.length === expectedPrefix.length
+          && expectedPrefix.every((turn, index) => {
+            const actual = actualPrefix[index];
+            return actual?.id === turn.id && actual?.text === turn.text
+              && (actual?.reply ?? null) === (turn.reply ?? null)
+              && (actual?.requiresAttachments === true) === (turn.requiresAttachments === true);
+          });
+        if (!prefixMatches) throw new Error(`${this.providerName()} did not commit the previewed context prefix`);
+      }
+    }
     if (pending.oldSessionFile && newSessionFile && pending.oldSessionFile !== newSessionFile) {
       if (!pending.beforeTurnId) throw new Error(`The selected ${this.providerName()} cutpoint could not be saved`);
-      if (pending.provider === "claude") {
-        await this.rewindAliases.load();
-        const committed = this.rewindAliases.resolvedHistory("claude", newSessionFile);
-        if (!committed || committed.sourcePath !== pending.oldSessionFile
-          || committed.beforeTurnId !== pending.beforeTurnId
-          || (committed.replacementPath && committed.replacementPath !== newSessionFile)) {
-          throw new Error("Claude did not commit the selected native rewind cutpoint");
+      if (!hostManagedAlias) {
+        if (pending.provider === "claude") {
+          await this.rewindAliases.load();
+          const committed = this.rewindAliases.resolvedHistory("claude", newSessionFile);
+          if (!committed || committed.sourcePath !== pending.oldSessionFile
+            || committed.beforeTurnId !== pending.beforeTurnId
+            || (committed.replacementPath && committed.replacementPath !== newSessionFile)) {
+            throw new Error("Claude did not commit the selected native rewind cutpoint");
+          }
+        } else {
+          await this.rewindAliases.link(pending.provider, pending.oldSessionFile, newSessionFile, { beforeTurnId: pending.beforeTurnId });
         }
-      } else {
-        await this.rewindAliases.link(pending.provider, pending.oldSessionFile, newSessionFile, { beforeTurnId: pending.beforeTurnId });
       }
       const nextRecipient = this.sendQueue.rebindPrimarySession(this.chat, pending.oldSessionFile, newSessionFile);
       if (!nextRecipient) throw new Error(`${this.providerName()} changed the session but its queued messages could not be rebound`);
@@ -4532,9 +4667,12 @@ export default class HerdrChat extends View {
         }, cx, { timeout: 90_000 });
         if (result?.disposition !== "handled") throw new Error(`${this.providerName()} did not confirm the rewind control request`);
         await this.req("switch_session", { path: pending.oldSessionFile }, cx, { timeout: 90_000 });
-        const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
-        if (!this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
-          throw new Error(`${this.providerName()} history did not match the selected cut; sending is blocked until it is reloaded`);
+        const hostManagedAlias = pending.provider === "agy" || pending.provider === "myflicker";
+        if (!hostManagedAlias) {
+          const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
+          if (!this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
+            throw new Error(`${this.providerName()} history did not match the selected cut; sending is blocked until it is reloaded`);
+          }
         }
         await this.finishRewind(pending, this.store.state.sessionFile ?? pending.newSessionFile ?? pending.oldSessionFile, cx);
       } catch (error) {
@@ -4556,6 +4694,12 @@ export default class HerdrChat extends View {
             pending.status = "confirming";
             this.cancelRewindPending(pending);
             this.picker = null;
+            if (pending.provider === "agy" && pending.rewindMode === "exact"
+              && (this.store.state.sessionFile ?? null) === pending.oldSessionFile) {
+              this.flash("Agy exact rewind was not applied; review a text-only rebuild", cx);
+              this.openRewindPicker(cx, pending.draft, pending.sourceItem);
+              return;
+            }
             this.flash(`Rewind was not applied · ${detail}`, cx);
             this.debug.mark();
             cx.notify();

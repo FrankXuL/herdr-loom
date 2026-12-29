@@ -7,6 +7,8 @@ import {
   CODEX_REWIND_CONTROL_PREFIX,
   CODEX_REWIND_LIST_CONTROL,
   codexRewindTurnId,
+  encodeRewindPointText,
+  rewindContextPreview,
   rewindPointTimestampMs,
   rewindImageMarker,
   rewindKeptAnchorIds,
@@ -57,6 +59,8 @@ class FakeElement {
   truncate() { return this; }
   overflow_hidden() { return this; }
   overflow_y_scroll() { return this; }
+  max_h(value) { this.maxHeight = value; return this; }
+  whitespace_normal() { this.wrapsText = true; return this; }
   rounded() { return this; }
   shadow_md() { return this; }
   border_1() { return this; }
@@ -118,11 +122,11 @@ const hexId = () => "recovery-id";
 const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
-  "View", "Picker", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
+  "View", "Picker", "div", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
   "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
-)(class {}, Picker, CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
-  { codex: "Codex", pi: "Pi", claude: "Claude Code" },
+)(class {}, Picker, () => new FakeElement(), CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
+  { codex: "Codex", pi: "Pi", claude: "Claude Code", agy: "Agy", myflicker: "MyFlicker" },
   rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
   (value) => String(value ?? "").replace(/\s+/g, " ").trim(), (value) => String(value ?? "").split("/").at(-1),
   (count, unit) => `${count} ${count === 1 ? unit : `${unit}s`}`, () => "", (value) => value);
@@ -631,6 +635,380 @@ test("Pi and Claude rewind controls require their Loom capability and use provid
   unwrapped.chat.openRewindPicker(unwrapped.cx);
   await unwrapped.settle();
   assert.equal(unwrapped.requests.length, 0, "a Codex capability cannot enable Pi rewind");
+});
+
+test("Agy and MyFlicker rewind controls require their matching capability and use provider-specific commands", async () => {
+  for (const [provider, capability] of [["agy", "agyRewind"], ["myflicker", "myflickerRewind"]]) {
+    const h = fixture({ provider, capabilities: { [capability]: true } });
+    assert.equal(h.chat.rewindUnavailableReason(), null, `${provider} is enabled only by its Loom wrapper capability`);
+    assert.equal(h.chat.openRewindPicker(h.cx), true);
+    await h.settle();
+    assert.equal(h.requests[0].args.text, `\u0000herdr-loom:${provider}-rewind:list:v1`);
+    assert.equal(h.chat.picker.kind, "rewind");
+  }
+
+  for (const provider of ["agy", "myflicker"]) {
+    const unwrapped = fixture({ provider, capabilities: { codexRewind: true } });
+    assert.match(unwrapped.chat.rewindUnavailableReason(), new RegExp(`${provider} rewind support`, "i"));
+    unwrapped.chat.openRewindPicker(unwrapped.cx);
+    await unwrapped.settle();
+    assert.equal(unwrapped.requests.length, 0, "another provider's capability cannot enable an ACP rewind");
+  }
+});
+
+test("Picker can show the complete scrollable body preview and return by keyboard", () => {
+  const fullText = `first included user turn\n${"context text ".repeat(180)}last included assistant reply`;
+  let backCount = 0;
+  const picker = new Picker("rewind-preview", "Full context", [{ value: "back", label: "Back to confirmation" }], () => {}, {
+    twoLevel: true,
+    getSubPane: () => ({
+      title: "Full context preview",
+      subtitle: "Included rounds 1–3 · tools and attachments are omitted",
+      canGoBack: true,
+      body: () => new FakeElement("preview-body").id("rewind-context-preview-body")
+        .max_h(260).overflow_y_scroll().whitespace_normal().child(fullText),
+    }),
+    onBack: () => { backCount++; return true; },
+  });
+  const rendered = picker.view(theme, () => {}, { width: 240 });
+  const fakeNodes = (node) => [node, ...(node?.nodes ?? []).flatMap(fakeNodes)];
+  const body = fakeNodes(rendered).find((node) => node.idValue === "rewind-context-preview-body");
+
+  assert.ok(body, "the subpane renders its full preview body");
+  assert.equal(body.maxHeight, 260);
+  assert.equal(body.wrapsText, true);
+  assert.ok(body.kind === "preview-body");
+  assert.match(textIn(rendered), /first included user turn/);
+  assert.match(textIn(rendered), /last included assistant reply/);
+  assert.equal(picker.back({}), true, "the compact Picker routes its keyboard back action");
+  assert.equal(backCount, 1);
+});
+
+test("Agy uses a verified exact point and waits for explicit confirmation before applying it", async () => {
+  const h = fixture({ provider: "agy", capabilities: { agyRewind: true }, initialText: "" });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({
+      text: turn === 4 ? "prompt-4".repeat(120) : `prompt-${turn}`,
+      reply: `answer-${turn}`,
+      exact: turn === 4,
+    });
+  }
+
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  assert.equal(target.exact, true);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+
+  assert.equal(h.chat.picker.kind, "rewind-confirm");
+  assert.match(h.chat.picker.title, /Rewind before Turn 4 of 6/);
+  const confirmationText = textIn(h.chat.picker.view(theme, () => {}, { width: 240 }));
+  assert.match(confirmationText, /3 kept · 3 removed/);
+  assert.match(confirmationText, /Files unchanged/);
+  assert.match(confirmationText, /editable draft; it is not sent automatically/i,
+    "long draft details do not hide the no-auto-send notice");
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+    "choosing an exact point only opens its confirmation");
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "") === `\u0000herdr-loom:agy-rewind:apply:v1:${target.value}`), true);
+  assert.equal(h.composer.value, "prompt-4".repeat(120));
+  assert.equal(h.admissions.length, 0, "exact rewind restores an editable draft without sending it");
+});
+
+test("Agy context-only points and every MyFlicker point require an explicit text-rebuild confirmation", async () => {
+  for (const [provider, exact] of [["agy", false], ["myflicker", true]]) {
+    const capability = provider === "agy" ? "agyRewind" : "myflickerRewind";
+    const h = fixture({ provider, capabilities: { [capability]: true }, initialText: "unsent correction" });
+    for (const point of h.originalPoints) {
+      const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+      point.text = encodeRewindPointText({
+        text: turn === 4 ? "original correction" : `prompt-${turn}`,
+        reply: `final-answer-${turn}`,
+        exact: turn === 4 ? exact : false,
+        requiresAttachments: turn === 4,
+      });
+    }
+
+    h.chat.openRewindPicker(h.cx);
+    await h.settle();
+    const target = h.chat.picker.all.find((row) => row.turn === 4);
+    assert.equal(target.exact, exact);
+    h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+
+    assert.equal(h.chat.picker.kind, "rewind-confirm");
+    assert.match(h.chat.picker.title, /Start new chat/);
+    assert.ok(h.chat.picker.all.some((choice) => /Start new chat/i.test(choice.label)));
+    assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+      "selecting a context point never applies it before explicit confirmation");
+    const cancel = h.chat.picker.all.findIndex((choice) => choice.value === "cancel");
+    h.chat.picker.choose(cancel, h.cx, { via: "click" });
+    await h.settle();
+
+    assert.equal(h.chat.rewindPending, null);
+    assert.equal(h.data.state.sessionFile, "/sessions/original.jsonl");
+    assert.equal(h.composer.value, "unsent correction");
+    assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
+      "cancel leaves the source session and draft untouched");
+  }
+});
+
+test("context confirmation exposes the exact bounded reference, omitted range and lost state before user confirmation", async () => {
+  const queued = { id: "queued-context", text: "send after review" };
+  const h = fixture({ provider: "myflicker", capabilities: { myflickerRewind: true }, initialText: "", queueItems: [queued] });
+  const sourceTurns = new Map([
+    [1, { text: `omitted-oldest-turn ${"old context ".repeat(2_200)}`, reply: "old final reply", requiresAttachments: true }],
+    [2, { text: "included-user-turn-2", reply: "included-final-reply-2", requiresAttachments: true }],
+    [3, { text: "included-user-turn-3", reply: "included-final-reply-3", requiresAttachments: false }],
+    [4, { text: "corrected-turn-4 ".repeat(120), reply: "final-answer-4", requiresAttachments: true }],
+    [5, { text: "removed-turn-5", reply: "tool-secret-from-removed-turn", requiresAttachments: false }],
+    [6, { text: "removed-turn-6", reply: "final-answer-6", requiresAttachments: false }],
+  ]);
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ ...sourceTurns.get(turn), exact: false });
+  }
+  const expectedContext = rewindContextPreview([
+    { id: "native/turn-1", ...sourceTurns.get(1) },
+    { id: "native/turn-2", ...sourceTurns.get(2) },
+    { id: "native/turn-3", ...sourceTurns.get(3) },
+  ]);
+  assert.equal(expectedContext.omitted.count, 1);
+  assert.equal(expectedContext.included.count, 2);
+
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  assert.equal(h.queue.state.paused?.status, "rewind");
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  assert.match(textIn(h.chat.picker.view(theme, () => {}, { width: 240 })), /Keep 3 · remove 3/);
+  const confirmationText = textIn(h.chat.picker.view(theme, () => {}, { width: 240 }));
+  assert.match(h.chat.picker.title, /Start new chat with prior text/);
+  assert.match(confirmationText, /Next send only · files unchanged/);
+  assert.match(confirmationText, /Included rounds 2–3 · Omitted round 1/);
+  assert.match(confirmationText, /appended once after your correction on your next manual send/i);
+  assert.equal(h.chat.rewindPending.preview.context.reference, expectedContext.reference);
+
+  const preview = h.chat.picker.all.findIndex((choice) => choice.value === "preview");
+  assert.ok(preview >= 0, "the confirmation offers a full context preview");
+  h.chat.picker.choose(preview, h.cx, { via: "click" });
+  assert.equal(h.chat.picker.kind, "rewind-preview");
+  const fullPreview = textIn(h.chat.picker.view(theme, () => {}, { width: 240 }));
+  assert.match(fullPreview, /Correction draft \(editable before sending\):\s*corrected-turn-4/);
+  assert.ok(fullPreview.includes(expectedContext.reference), "the body is the exact helper output used for the Host reference");
+  assert.match(fullPreview, /Omitted round 1/);
+  assert.match(fullPreview, /included-final-reply-2/);
+  assert.match(fullPreview, /included-final-reply-3/);
+  assert.doesNotMatch(fullPreview, /omitted-oldest-turn|tool-secret-from-removed-turn/);
+  assert.match(fullPreview, /tools, approvals and previous attachments are not restored/i);
+  assert.match(fullPreview, /re-add its attachment/i);
+
+  h.chat.picker.choose(null, h.cx, { via: "enter" });
+  assert.equal(h.chat.picker.kind, "rewind-confirm", "Enter returns from the preview to explicit confirmation");
+  const cancel = h.chat.picker.all.findIndex((choice) => choice.value === "cancel");
+  h.chat.picker.choose(cancel, h.cx, { via: "click" });
+  await h.settle();
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false);
+  assert.equal(h.data.state.sessionFile, "/sessions/original.jsonl");
+  assert.equal(h.queue.state.paused, null, "cancel restores the existing queue pause state");
+  assert.deepEqual(h.queue.state.items, [queued]);
+});
+
+test("first-turn and over-limit context previews clearly show when no previous text will be carried", async () => {
+  for (const targetTurn of [1, 2]) {
+    const h = fixture({ provider: "myflicker", capabilities: { myflickerRewind: true }, initialText: "" });
+    for (const point of h.originalPoints) {
+      const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+      point.text = encodeRewindPointText({
+        text: turn === 1 ? `oversized-old-turn ${"long source text ".repeat(2_100)}` : `prompt-${turn}`,
+        reply: `final-answer-${turn}`,
+        exact: false,
+      });
+    }
+
+    h.chat.openRewindPicker(h.cx);
+    await h.settle();
+    const target = h.chat.picker.all.find((row) => row.turn === targetTurn);
+    h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+    assert.equal(h.chat.rewindPending.preview.context.reference, "");
+    if (targetTurn === 1) {
+      assert.equal(h.chat.rewindPending.preview.context.omitted, null);
+      assert.match(textIn(h.chat.picker.view(theme, () => {}, { width: 240 })), /No earlier rounds before this turn/);
+    } else {
+      assert.equal(h.chat.rewindPending.preview.context.omitted.count, 1);
+      assert.match(textIn(h.chat.picker.view(theme, () => {}, { width: 240 })), /No earlier rounds fit the 24,000-character limit/);
+    }
+
+    const preview = h.chat.picker.all.findIndex((choice) => choice.value === "preview");
+    h.chat.picker.choose(preview, h.cx, { via: "click" });
+    const previewText = textIn(h.chat.picker.view(theme, () => {}, { width: 240 }));
+    assert.match(previewText, /No earlier conversation text will be carried/);
+    assert.match(previewText, /No earlier user text or final replies are carried/);
+    h.chat.closePicker(h.cx);
+    assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false);
+  }
+});
+
+test("confirmed MyFlicker rebuild keeps the Host-committed alias and restores only the editable correction draft", async () => {
+  const h = fixture({
+    provider: "myflicker",
+    capabilities: { myflickerRewind: true },
+    initialText: "unsent composer draft",
+    nextSessionFile: "/sessions/replacement.jsonl",
+    reboundRecipient: "primary:c-rewind-test-replacement",
+  });
+  const turns = Array.from({ length: 6 }, (_, index) => ({
+    id: `native/turn-${index + 1}`,
+    text: `prompt-${index + 1}`,
+    reply: `answer-${index + 1}`,
+    requiresAttachments: index === 1,
+  }));
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ ...turns[turn - 1], exact: false });
+  }
+  const prefix = rewindContextPreview(turns.slice(0, 3)).prefix;
+  h.aliases.resolvedHistory = (provider, reference) => {
+    h.historyReads.push([provider, reference]);
+    return {
+      sourcePath: "/sessions/original.jsonl",
+      sourceId: "source-native-id",
+      replacementId: "replacement-native-id",
+      mode: "context",
+      cwd: "/workspace/synthetic",
+      prefix,
+    };
+  };
+
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  const confirm = h.chat.picker.all.findIndex((choice) => choice.value === "confirm");
+  h.chat.picker.choose(confirm, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.equal(h.requests.some(({ args }) => String(args?.text ?? "") === `\u0000herdr-loom:myflicker-rewind:apply:v1:${target.value}`), true);
+  assert.deepEqual(h.historyReads, [["myflicker", "/sessions/replacement.jsonl"]]);
+  assert.deepEqual(h.aliasLinks, [], "the View leaves the Host-verified alias and prefix untouched");
+  assert.deepEqual(prefix.map(({ id }) => id), ["native/turn-1", "native/turn-2", "native/turn-3"]);
+  assert.equal(h.chat.rewindDraftKey, rewindDraftScopeKey("myflicker", "/sessions/replacement.jsonl"));
+  assert.equal(h.composer.value, "prompt-4");
+  assert.equal(h.savedDraft().text, "prompt-4");
+  assert.equal(h.savedDraft().recoveries[0].text, "unsent composer draft");
+  assert.equal(h.admissions.length, 0, "the correction remains unsent after the replacement is loaded");
+});
+
+test("confirmed Agy exact replacement uses the Host-committed alias without rewriting the cutpoint", async () => {
+  const h = fixture({
+    provider: "agy",
+    capabilities: { agyRewind: true },
+    initialText: "",
+    nextSessionFile: "/sessions/agy-replacement.jsonl",
+    replacementHistory: {
+      sourcePath: "/sessions/original.jsonl",
+      sourceId: "agy-source-native-id",
+      replacementId: "agy-replacement-native-id",
+      mode: "exact",
+      cwd: "/workspace/synthetic",
+    },
+    reboundRecipient: "primary:c-rewind-test-agy-replacement",
+  });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ text: `prompt-${turn}`, reply: `answer-${turn}`, exact: turn === 4 });
+  }
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.deepEqual(h.historyReads, [["agy", "/sessions/agy-replacement.jsonl"]]);
+  assert.deepEqual(h.aliasLinks, [], "the View does not replace Host-verified exact cutpoint metadata");
+  assert.equal(h.chat.rewindDraftKey, rewindDraftScopeKey("agy", "/sessions/agy-replacement.jsonl"));
+  assert.equal(h.composer.value, "prompt-4");
+  assert.equal(h.admissions.length, 0);
+});
+
+test("a failed Agy exact apply reloads a fresh context choice and never applies it without new confirmation", async () => {
+  const h = fixture({ provider: "agy", capabilities: { agyRewind: true }, initialText: "" });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ text: `prompt-${turn}`, reply: `answer-${turn}`, exact: turn === 4 });
+  }
+  const oldToken = h.originalPoints.find((point) => /turn-4$/.test(point.id)).id;
+  const nativeTargetId = codexRewindTurnId(oldToken);
+  const request = h.chat.req.bind(h.chat);
+  h.chat.req = async (op, args) => {
+    if (op === "send" && args.text === `\u0000herdr-loom:agy-rewind:apply:v1:${oldToken}`) {
+      h.requests.push({ op, args });
+      const point = h.originalPoints.find((candidate) => candidate.id === oldToken);
+      point.id = "fresh-context-ref~native%2Fturn-4";
+      point.text = encodeRewindPointText({ text: "prompt-4", reply: "answer-4", exact: false });
+      throw new Error("unsupported exact cut");
+    }
+    return request(op, args);
+  };
+
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const exactRow = h.chat.picker.all.find((row) => row.turn === 4);
+  assert.equal(exactRow.exact, true);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(exactRow), h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.equal(h.data.state.sessionFile, "/sessions/original.jsonl");
+  assert.equal(h.chat.picker.kind, "rewind", "the unchanged source is listed again with a fresh context token");
+  const contextRow = h.chat.picker.all.find((row) => row.turn === 4);
+  assert.equal(contextRow.exact, false);
+  assert.notEqual(contextRow.value, oldToken);
+  assert.equal(codexRewindTurnId(contextRow.value), nativeTargetId);
+  assert.equal(h.requests.filter(({ args }) => String(args?.text ?? "").includes(":apply:v1:")).length, 1,
+    "the exact failure is not retried and the fresh context token is not silently applied");
+
+  h.chat.picker.choose(h.chat.picker.all.indexOf(contextRow), h.cx, { via: "click" });
+  assert.match(h.chat.picker.title, /Start new chat/);
+  assert.equal(h.requests.filter(({ args }) => String(args?.text ?? "").includes(":apply:v1:")).length, 1,
+    "the user still has to confirm the newly listed body rebuild");
+});
+
+test("a failed MyFlicker context apply leaves the original session and correction draft without fallback", async () => {
+  const h = fixture({ provider: "myflicker", capabilities: { myflickerRewind: true }, initialText: "unsent correction" });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ text: `prompt-${turn}`, reply: `answer-${turn}`, exact: false });
+  }
+  const applyPrefix = "\u0000herdr-loom:myflicker-rewind:apply:v1:";
+  const request = h.chat.req.bind(h.chat);
+  h.chat.req = async (op, args) => {
+    if (op === "send" && String(args?.text ?? "").startsWith(applyPrefix)) {
+      h.requests.push({ op, args });
+      throw new Error("replacement session could not be created");
+    }
+    return request(op, args);
+  };
+
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  const confirm = h.chat.picker.all.findIndex((choice) => choice.value === "confirm");
+  h.chat.picker.choose(confirm, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.equal(h.data.state.sessionFile, "/sessions/original.jsonl");
+  assert.equal(h.chat.rewindPending, null);
+  assert.equal(h.chat.picker, null);
+  assert.equal(h.composer.value, "unsent correction");
+  assert.equal(h.requests.filter(({ args }) => String(args?.text ?? "").startsWith(applyPrefix)).length, 1,
+    "a failed context apply is not retried with another token or mode");
+  assert.deepEqual(h.aliasLinks, []);
+  assert.match(h.flashes.at(-1), /Rewind was not applied/);
 });
 
 test("turn rows and previews remove the active provider's attachment marker", async () => {

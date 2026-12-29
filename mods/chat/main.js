@@ -381,6 +381,7 @@ export default class HerdrChat extends View {
     this.rewindPending = null;
     this.rewindDraftActive = false;
     this.rewindDraftSaving = Promise.resolve();
+    this.rewindDraftLastSnapshot = null;
     this.rewindDraftKey = null;
     this.rewindDraftRequestedSessionFile = null;
     this.rewindDraftScopeToken = 0;
@@ -1538,7 +1539,10 @@ export default class HerdrChat extends View {
         throw error;
       }
       if (savedRewindDraft) {
-        if (admitted && savedRewindDraftKey) this.rewindAliases.clearDraft(savedRewindDraftKey).catch((error) => this.log(`rewind draft cleanup: ${message(error)}`));
+        if (admitted) {
+          if (savedRewindDraftKey) this.rewindAliases.clearDraft(savedRewindDraftKey).catch((error) => this.log(`rewind draft cleanup: ${message(error)}`));
+          this.rewindDraftLastSnapshot = null;
+        }
         else this.rewindDraftActive = true;
       }
       return admitted;
@@ -4088,7 +4092,9 @@ export default class HerdrChat extends View {
         if (!nextKey || nextKey === this.rewindDraftKey) return;
 
         const previousKey = this.rewindDraftKey;
-        const leavingDraft = this.rewindDraftActive ? this.rewindDraftSnapshot() : null;
+        const currentDraft = this.rewindDraftActive ? this.rewindDraftSnapshot() : null;
+        const leavingDraft = currentDraft && /^\/(?:new|resume)(?:\s|$)/i.test(currentDraft.text.trim())
+          ? this.rewindDraftLastSnapshot : currentDraft;
         const leavingHasContent = leavingDraft && (leavingDraft.text || leavingDraft.requiresAttachments
           || leavingDraft.images.length || leavingDraft.quotes.length);
         this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
@@ -4101,6 +4107,7 @@ export default class HerdrChat extends View {
         const wasActive = this.rewindDraftActive;
         this.rewindDraftActive = false;
         this.rewindRequiresAttachments = false;
+        this.rewindDraftLastSnapshot = null;
         if (wasActive) {
           for (const recovery of [...this.composer.recoveries]) {
             if (recovery.rewindRecoveryId) this.composer.removeRecovery(recovery.id);
@@ -4125,6 +4132,7 @@ export default class HerdrChat extends View {
       this.rewindDraftActive = true;
       this.rewindRequiresAttachments = saved.requiresAttachments === true;
       this.composer.restoreDraft(saved);
+      this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
       if (this.rewindRequiresAttachments) this.flash("The restored rewind draft needs its original attachment added again", cx);
     }
     for (const draft of saved.recoveries ?? []) {
@@ -4139,12 +4147,24 @@ export default class HerdrChat extends View {
   persistRewindDraft(cx) {
     const scopeKey = this.rewindDraftKey;
     if (!this.rewindDraftActive || !scopeKey) return;
+    const draft = this.rewindDraftSnapshot();
+    const command = /^\/(?:new|resume)(?:\s|$)/i.test(draft.text.trim());
+    if (!command) this.rewindDraftLastSnapshot = draft;
     const token = this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
     cx?.timer?.after?.(250, (cx) => {
       if (token !== this.rewindDraftSaveToken || !this.rewindDraftActive || scopeKey !== this.rewindDraftKey) return;
-      const draft = this.rewindDraftSnapshot();
-      const command = /^\/(?:new|resume)(?:\s|$)/i.test(draft.text.trim());
-      if (command) return;
+      if (command) {
+        const last = this.rewindDraftLastSnapshot;
+        if (last) {
+          this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(scopeKey, last)).catch((error) => {
+            this.log(`rewind draft save failed: ${message(error)}`);
+            this.flash(`Could not save the rewind draft: ${message(error)}`, cx);
+            cx.notify();
+          });
+        }
+        return;
+      }
+      this.rewindDraftLastSnapshot = draft;
       this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(scopeKey, draft)).catch((error) => {
         this.log(`rewind draft save failed: ${message(error)}`);
         this.flash(`Could not save the rewind draft: ${message(error)}`, cx);
@@ -4352,6 +4372,7 @@ export default class HerdrChat extends View {
     this.rewindRequiresAttachments = pending.preview.requiresAttachments;
     this.composer.restoreDraft({ text: pending.preview.text, images: [], quotes: pending.preview.quotes ?? [] });
     this.rewindDraftActive = true;
+    this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
     await this.rewindAliases.saveDraft(this.rewindDraftKey, {
       text: pending.preview.text,
       requiresAttachments: pending.preview.requiresAttachments,

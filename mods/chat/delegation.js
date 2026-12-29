@@ -218,6 +218,7 @@ export class DelegationController {
     this.runs = [];
     this.runById = new Map();
     this.settledRunIds = new Set();
+    this.discardedRunIds = new Set();
     this.sessions = new Map();
     this.sessionOrder = [];
     this.nextByProvider = new Map();
@@ -230,6 +231,8 @@ export class DelegationController {
     this.primarySessionFile = null;
     this.scopeReady = false;
     this.scopeSwitch = null;
+    this.rewinding = false;
+    this.rewindApplying = false;
   }
 
   // Installed providers are static for the process: cache the first successful
@@ -307,6 +310,7 @@ export class DelegationController {
   // Resolve a queue recipient before reserving a send. Creating a provider
   // target is explicit so editing a queued item never creates a session.
   resolveRecipient(input = {}, { create = false } = {}) {
+    if (this.rewinding) return null;
     const target = input.target ?? (input.kind ? input : null);
     const sessionId = input.sessionId ?? null;
     const provider = input.provider ?? null;
@@ -548,6 +552,7 @@ export class DelegationController {
   }
 
   #hostFor(session) {
+    if (this.rewinding) return Promise.reject(abortError("The Primary Chat is rewinding its Delegation Runs"));
     if (session.retired) return Promise.reject(abortError("The Delegated Session is hibernating with its Chat"));
     if (this.#aliveHost(session)) return Promise.resolve(session.host);
     if (session.starting) return session.starting.then((host) => host ?? this.#hostFor(session));
@@ -586,6 +591,11 @@ export class DelegationController {
   // reload can keep continuing its own sessions and still never a manual one.
   async dispatch({ provider, sessionId, target, text, images = [], mode = "auto", anchorItemId = null, autonomous = false, runId = null }) {
     if (this.closed) throw new Error("Delegation controller is closed");
+    if (this.rewinding) throw abortError("The Primary Chat is rewinding its Delegation Runs");
+    const requestedRunId = typeof runId === "string" ? runId.trim() : "";
+    if (requestedRunId && this.discardedRunIds.has(requestedRunId)) {
+      throw new Error("That Delegation Run id was removed by Primary Chat rewind");
+    }
     const requested = target ?? (sessionId ? { kind: "session", id: sessionId } : { kind: "provider", provider });
     const resolved = this.resolveRecipient({ target: requested, autonomous }, { create: requested.kind === "provider" });
     if (!resolved) {
@@ -721,10 +731,17 @@ export class DelegationController {
   }
 
   #applyUpdate(session, update = {}, runId = null) {
+    if (this.rewindApplying) return;
     if (session.retired) return; // its scope left memory; its host is going away
     // A promoted session belongs to its own tab: a frame still queued from the
     // client this Chat released never becomes a card here again.
     if (session.promoted) return;
+    const eventRunId = typeof runId === "string" && runId
+      ? runId
+      : typeof update.runId === "string" && update.runId ? update.runId : null;
+    const externalStart = update.externalTurn === "start";
+    if (eventRunId && this.discardedRunIds.has(eventRunId)) return;
+    if (eventRunId && !externalStart && !this.runById.has(eventRunId)) return;
     // The host went away: no card may keep pointing at its dead address or ask
     // an approval nobody can answer any more.
     if (update.hostExited) this.#hostGone(session);
@@ -739,7 +756,7 @@ export class DelegationController {
       this.#startExternalRun(session, update);
       return;
     }
-    const run = (runId && this.runById.get(runId)) || (update.runId && this.runById.get(update.runId)) || this.#latestRun(session);
+    const run = (eventRunId && this.runById.get(eventRunId)) || this.#latestRun(session);
     if (!run) return;
     this.#updateRun(run, update);
   }
@@ -1112,6 +1129,91 @@ export class DelegationController {
 
   // ---- sidecar scope -----------------------------------------------------------
 
+  // Prune Delegation Runs against the exact Primary Chat item identities that
+  // survived native rewind. Runs with no known anchor are not safe to retain.
+  // An affected Delegated Session cannot be resumed: its native history may
+  // contain the removed turn even when an earlier Run from it remains.
+  async rewindPrimarySession(sessionFile, keptAnchorIds = new Set()) {
+    if (this.closed) throw new Error("Delegation controller is closed");
+    if (this.rewinding) throw new Error("A Primary Chat rewind is already being applied");
+    this.rewinding = true;
+    try {
+      if (this.scopeSwitch) await this.scopeSwitch.catch(() => {});
+      const activeRun = this.runs.some((run) => !TERMINAL.has(run.status) || run.dialog || run.waiting || this.isRunActive?.(run));
+      const activeSession = this.sessionOrder.some((session) => {
+        if (session.status !== "open") return false;
+        const state = this.recipientState(`delegated:${session.id}`);
+        return Boolean(session.starting || state.busy || state.waiting);
+      });
+      if (activeRun || activeSession) {
+        throw new Error("Wait for Delegation Runs and approvals to finish before rewinding the Primary Chat");
+      }
+
+      const retainedAnchors = keptAnchorIds instanceof Set
+        ? keptAnchorIds
+        : new Set(Array.isArray(keptAnchorIds) ? keptAnchorIds : []);
+      const removedRuns = this.runs.filter((run) => !run.anchorItemId || !retainedAnchors.has(run.anchorItemId));
+      const removedIds = new Set(removedRuns.map((run) => run.id));
+      const affectedSessions = new Set(removedRuns.map((run) => run.sessionId));
+      const removedSessions = new Set();
+      const hostsToStop = [];
+      this.rewindApplying = true;
+
+      this.runs = this.runs.filter((run) => !removedIds.has(run.id));
+      for (const run of removedRuns) {
+        this.runById.delete(run.id);
+        this.settledRunIds.delete(run.id);
+        this.discardedRunIds.add(run.id);
+      }
+      for (const session of this.sessionOrder) {
+        if (!affectedSessions.has(session.id)) continue;
+        session.runIds = session.runIds.filter((id) => !removedIds.has(id));
+        session.dialog = null;
+        session.waiting = null;
+        // A promoted Delegated Session belongs to its own Primary Chat. The
+        // parent only drops its old timeline references and leaves that host.
+        if (session.promoted) continue;
+
+        session.retired = true;
+        session.status = "closed";
+        session.sessionFile = null;
+        this.#release(session);
+        const host = session.host;
+        session.host = null;
+        if (host) hostsToStop.push(host);
+        for (const id of session.runIds) {
+          const run = this.runById.get(id);
+          if (!run) continue;
+          run.sessionClosed = true;
+          run.dialog = null;
+          run.waiting = null;
+        }
+        if (!session.runIds.length) {
+          this.sessions.delete(session.id);
+          removedSessions.add(session.id);
+        }
+      }
+      if (removedSessions.size) this.sessionOrder = this.sessionOrder.filter((session) => !removedSessions.has(session.id));
+      this.onChange(this.runs);
+      this.#persist();
+      await Promise.all(hostsToStop.map((host) => this.#shutdownHost(host)));
+
+      const previousFile = this.primarySessionFile;
+      const nextFile = typeof sessionFile === "string" && sessionFile ? sessionFile : previousFile;
+      await this.persist?.flush?.();
+      if (nextFile && nextFile !== previousFile) await this.persist?.load?.(nextFile);
+      this.primarySessionFile = nextFile ?? null;
+      this.scopeReady = true;
+      if (!nextFile) this.persist?.detach?.();
+      else this.#persist();
+      await this.persist?.flush?.();
+      return { sessionFile: this.primarySessionFile, keptRuns: this.runs.length, removedRuns: removedRuns.length };
+    } finally {
+      this.rewindApplying = false;
+      this.rewinding = false;
+    }
+  }
+
   // The Primary Agent's native session file changed: `/new`, a `/resume` pick, or
   // the first snapshot that names it. Save the leaving scope, retire its warm
   // sessions, then restore the arriving one. Calls are serialized: `afterState`
@@ -1119,6 +1221,7 @@ export class DelegationController {
   // switch ran, false when the scope was already the requested one.
   setPrimarySession(sessionFile) {
     if (this.closed) return Promise.resolve(false);
+    if (this.rewinding) return Promise.resolve(false);
     const next = typeof sessionFile === "string" && sessionFile ? sessionFile : null;
     if (this.scopeReady && next === this.primarySessionFile) return Promise.resolve(false);
     const switching = (this.scopeSwitch ?? Promise.resolve()).catch(() => {}).then(() => this.#switchScope(next));
@@ -1178,6 +1281,7 @@ export class DelegationController {
     this.sessions = new Map();
     this.sessionOrder = [];
     this.nextByProvider = new Map();
+    this.discardedRunIds.clear();
   }
 
   // Reconnect only to an existing host. Older builds already saved "stopped"

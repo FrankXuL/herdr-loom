@@ -113,6 +113,64 @@ test("unchanged files are skipped, edits replace indexed text, and deleted sessi
   assert.equal((await searchSessions({ appHome, home, env, query: "cobalt mountain" })).length, 0);
 });
 
+test("rewind aliases retire stale Codex index rows and search only the active rollout", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-codex-rewind-home-"));
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-codex-rewind-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = path.join(home, "project");
+  await mkdir(cwd);
+  const codexRoot = path.join(home, ".codex");
+  const sessionRoot = path.join(codexRoot, "sessions", "2026", "12", "29");
+  const id = "11111111-2222-3333-4444-555555555555";
+  const replacementId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const oldRef = path.join(sessionRoot, `rollout-2026-12-29T12-00-00-${id}.jsonl`);
+  const activeRef = path.join(sessionRoot, `rollout-2026-12-29T12-30-00-${id}_${replacementId}.jsonl`);
+  await mkdir(path.dirname(oldRef), { recursive: true });
+  await writeFile(oldRef, jsonl(
+    { type: "session_meta", payload: { id, cwd } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+    { type: "event_msg", payload: { type: "user_message", turn_id: "turn-1", text: "KEPT_PROMPT" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+    { type: "event_msg", payload: { type: "user_message", turn_id: "turn-2", text: "REMOVED_PROMPT_MARKER" } },
+  ));
+  await writeFile(activeRef, jsonl({ type: "session_meta", payload: { id, cwd, name: "REMOVED_TITLE_MARKER" } }));
+
+  const options = { appHome, home, env: {}, provider: "codex" };
+  await indexSessions(options);
+  assert.equal((await searchSessions({ ...options, query: "REMOVED_TITLE_MARKER" })).length, 1);
+  const aliasesFile = path.join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdir(path.dirname(aliasesFile), { recursive: true });
+  await writeFile(aliasesFile, JSON.stringify({
+    version: 1,
+    aliases: { codex: { [oldRef]: activeRef } },
+    rewindHistory: { codex: { [activeRef]: { sourcePath: oldRef, beforeTurnId: "turn-2" } } },
+  }));
+
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_PROMPT_MARKER" }), []);
+  const kept = await searchSessions({ ...options, query: "KEPT_PROMPT" });
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].sessionRef, activeRef);
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_TITLE_MARKER" }), []);
+
+  await writeFile(activeRef, jsonl(
+    { type: "session_meta", payload: { id, cwd, name: "REMOVED_TITLE_MARKER" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-3" } },
+    { type: "event_msg", payload: { type: "user_message", turn_id: "turn-3", text: "CORRECTION_MARKER" } },
+  ));
+
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_PROMPT_MARKER" }), []);
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_TITLE_MARKER" }), []);
+  const correction = await searchSessions({ ...options, query: "CORRECTION_MARKER" });
+  assert.equal(correction.length, 1);
+  assert.equal(correction[0].sessionId, id);
+  assert.equal(correction[0].sessionRef, activeRef);
+  assert.equal((await searchSessions({ ...options, query: "KEPT_PROMPT" })).length, 1);
+});
+
 test("concurrent refresh requests serialize without racing SQLite session inserts", async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-concurrent-home-"));
   const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-concurrent-app-"));

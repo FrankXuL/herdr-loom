@@ -299,6 +299,33 @@ test("exact lookup maps a hidden Chat host to its Chat pane without guessing its
   assert.ok(calls.some((call) => call.name === "hc" && call.args[0] === "get" && call.args[1] === "hidden-host"));
 });
 
+test("live exact lookup resolves an old Codex reference to its rewound active path", async (t) => {
+  const activeRef = `${sessionRef.slice(0, -".jsonl".length)}_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl`;
+  const env = await fixture({
+    terminals: [terminal("rewound-chat-host", "node")],
+    details: {
+      "rewound-chat-host": terminalInfo("rewound-chat-host", {
+        argv: ["node", "/app/host.mjs", "serve", "--chat", "chat-rewound", "--provider", "codex", "--session", sessionRef],
+        title: "Rewound Chat",
+        labels: { "herdr-chat.chat": "chat-rewound", "herdr-chat.role": "host" },
+      }),
+    },
+    spaces: spaceTree(["rewound-chat-host"]),
+  });
+  t.after(env.close);
+  await env.chat("chat-rewound", { provider: "codex", sessionId, sessionFile: activeRef, terminal: "rewound-chat-host" });
+  await fs.writeFile(path.join(env.appHome, "data", "herdr-chat", "rewind-session-aliases.json"), JSON.stringify({
+    version: 1,
+    aliases: { codex: { [sessionRef]: activeRef } },
+  }));
+
+  const result = await findLiveExact({ provider: "codex", sessionRef, env: env.env, appHome: env.appHome });
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0].addr, "rewound-chat-host");
+  assert.equal(result[0].sessionRef, activeRef);
+});
+
 test("HC enumeration failure is distinct from a confirmed empty live set", async (t) => {
   const env = await fixture({ listFailure: true });
   t.after(env.close);

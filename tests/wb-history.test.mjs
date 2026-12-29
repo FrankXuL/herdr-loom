@@ -176,6 +176,225 @@ test("Codex recursively indexes rollouts, applies session_index metadata, and ex
   }
 });
 
+test("Codex history follows rewind aliases when the replacement rollout has no user turns yet", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-"));
+  const appHome = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = join(home, "project");
+  await mkdir(cwd);
+  const codexRoot = join(home, ".codex");
+  const nested = join(codexRoot, "sessions", "2026", "12", "29");
+  const replacementId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const oldRef = join(nested, `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
+  const activeRef = join(nested, `rollout-2026-12-29T12-30-00-${uuid}_${replacementId}.jsonl`);
+  await mkdirFor(activeRef);
+  await writeFile(oldRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd, name: "Removed title marker" } }),
+    line({ type: "event_msg", payload: { type: "user_message", text: "KEPT_PROMPT" } }),
+    line({ type: "event_msg", payload: { type: "user_message", text: "REMOVED_PROMPT_MARKER" } }),
+    "",
+  ].join("\n"));
+  await writeFile(activeRef, line({ type: "session_meta", payload: { id: uuid, cwd, name: "REMOVED_TITLE_MARKER" } }));
+  const aliasesFile = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdirFor(aliasesFile);
+  await writeFile(aliasesFile, JSON.stringify({ version: 1, aliases: { codex: { [oldRef]: activeRef } } }));
+
+  const sessions = await listSessions({ cwd, provider: "codex", home, appHome, runCommand: failAgy });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, uuid);
+  assert.equal(sessions[0].sessionRef, activeRef);
+  assert.equal(sessions[0].messageCount, 0);
+  assert.equal(sessions[0].title, null);
+  assert.deepEqual((await previewSession({ provider: "codex", ref: oldRef, home, appHome })).turns, []);
+  assert.equal((await listSessions({ cwd, provider: "codex", query: oldRef, home, appHome, runCommand: failAgy })).length, 1);
+});
+
+test("Codex history keeps an aliased session visible while the replacement rollout is absent", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-empty-"));
+  const appHome = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-empty-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = join(home, "project");
+  await mkdir(cwd);
+  const normalizedCwd = await realpath(cwd);
+  const oldRef = join(home, ".codex", "sessions", "2026", "12", "29", `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
+  const activeRef = join(dirname(oldRef), `rollout-2026-12-29T12-30-00-${uuid}_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl`);
+  await mkdirFor(oldRef);
+  await writeFile(oldRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd: normalizedCwd, name: "STALE_TITLE_MARKER" } }),
+    line({ type: "event_msg", payload: { type: "user_message", text: "STALE_PROMPT_MARKER" } }),
+    "",
+  ].join("\n"));
+  const aliasesFile = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdirFor(aliasesFile);
+  await writeFile(aliasesFile, JSON.stringify({ version: 1, aliases: { codex: { [oldRef]: activeRef } } }));
+
+  const sessions = await listSessions({ cwd, provider: "codex", home, appHome, runCommand: failAgy });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, uuid);
+  assert.equal(sessions[0].sessionRef, activeRef);
+  assert.equal(sessions[0].title, null);
+  assert.equal(sessions[0].firstMessage, "");
+  assert.equal(sessions[0].messageCount, 0);
+  assert.deepEqual((await previewSession({ provider: "codex", ref: oldRef, home, appHome })).turns, []);
+});
+
+test("Codex history preview through an old reference shows only the retained turns", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-prefix-"));
+  const appHome = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-prefix-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = join(home, "project");
+  await mkdir(cwd);
+  const codexRoot = join(home, ".codex");
+  const nested = join(codexRoot, "sessions", "2026", "12", "29");
+  const replacementId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const oldRef = join(nested, `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
+  const activeRef = join(nested, `rollout-2026-12-29T12-30-00-${uuid}_${replacementId}.jsonl`);
+  await mkdirFor(activeRef);
+  const turn = (index, role, text) => role === "user"
+    ? line({ type: "event_msg", payload: { type: "user_message", turn_id: `turn-${index}`, text } })
+    : line({ type: "response_item", payload: { type: "message", role, turn_id: `turn-${index}`, content: [{ type: "output_text", text }] } });
+  await writeFile(oldRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd } }),
+    turn(1, "user", "USER_1"), turn(1, "assistant", "REPLY_1"),
+    turn(2, "user", "USER_2"), turn(2, "assistant", "REPLY_2"),
+    turn(3, "user", "USER_3"), turn(3, "assistant", "REPLY_3"),
+    turn(4, "user", "REMOVED_USER_4"), turn(4, "assistant", "REMOVED_REPLY_4"),
+    "",
+  ].join("\n"));
+  await writeFile(activeRef, line({ type: "session_meta", payload: { id: uuid, cwd, name: "REMOVED_TITLE" } }));
+  const aliasesFile = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdirFor(aliasesFile);
+  await writeFile(aliasesFile, JSON.stringify({
+    version: 1,
+    aliases: { codex: { [oldRef]: activeRef } },
+    rewindHistory: { codex: { [activeRef]: { sourcePath: oldRef, beforeTurnId: "turn-4" } } },
+  }));
+
+  const sessions = await listSessions({ cwd, provider: "codex", home, appHome, runCommand: failAgy });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].sessionRef, activeRef);
+  assert.equal(sessions[0].messageCount, 6);
+  assert.equal(sessions[0].title, null);
+  assert.deepEqual((await previewSession({ provider: "codex", ref: oldRef, home, appHome })).turns, [
+    { role: "user", text: "USER_1" },
+    { role: "assistant", text: "REPLY_1" },
+    { role: "user", text: "USER_2" },
+    { role: "assistant", text: "REPLY_2" },
+    { role: "user", text: "USER_3" },
+    { role: "assistant", text: "REPLY_3" },
+  ]);
+});
+
+test("Codex history reconstructs a second rewind across the earlier source file and correction", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-chain-"));
+  const appHome = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-chain-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = join(home, "project");
+  await mkdir(cwd);
+  const normalizedCwd = await realpath(cwd);
+  const nested = join(home, ".codex", "sessions", "2026", "12", "29");
+  const pathId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const oldRef = join(nested, `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
+  const firstRef = join(nested, `rollout-2026-12-29T12-30-00-${uuid}_${pathId}.jsonl`);
+  const activeRef = join(nested, `rollout-2026-12-29T13-00-00-${uuid}_ffffffff-1111-2222-3333-444444444444.jsonl`);
+  await mkdirFor(activeRef);
+  const turn = (id, role, text) => role === "user"
+    ? line({ type: "event_msg", payload: { type: "user_message", turn_id: id, text } })
+    : line({ type: "response_item", payload: { type: "message", role, turn_id: id, content: [{ type: "output_text", text }] } });
+  await writeFile(oldRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd: normalizedCwd } }),
+    ...[1, 2, 3, 4].flatMap((index) => [turn(`turn-${index}`, "user", `USER_${index}`), turn(`turn-${index}`, "assistant", `REPLY_${index}`)]),
+    "",
+  ].join("\n"));
+  await writeFile(firstRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd: normalizedCwd } }),
+    turn("correction-4", "user", "FIRST_CORRECTION"), turn("correction-4", "assistant", "FIRST_CORRECTION_REPLY"),
+    "",
+  ].join("\n"));
+  await writeFile(activeRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd: normalizedCwd } }),
+    turn("correction-2", "user", "SECOND_CORRECTION"), turn("correction-2", "assistant", "SECOND_CORRECTION_REPLY"),
+    "",
+  ].join("\n"));
+  const aliasesFile = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdirFor(aliasesFile);
+  await writeFile(aliasesFile, JSON.stringify({
+    version: 1,
+    aliases: { codex: { [oldRef]: activeRef, [firstRef]: activeRef } },
+    rewindHistory: { codex: {
+      [firstRef]: { sourcePath: oldRef, beforeTurnId: "turn-4" },
+      [activeRef]: { sourcePath: firstRef, beforeTurnId: "turn-2" },
+    } },
+  }));
+
+  const sessions = await listSessions({ cwd, provider: "codex", home, appHome, runCommand: failAgy });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].sessionRef, activeRef);
+  assert.equal(sessions[0].messageCount, 4);
+  assert.equal(sessions[0].firstMessage, "USER_1");
+  assert.deepEqual((await previewSession({ provider: "codex", ref: oldRef, home, appHome })).turns, [
+    { role: "user", text: "USER_1" },
+    { role: "assistant", text: "REPLY_1" },
+    { role: "user", text: "SECOND_CORRECTION" },
+    { role: "assistant", text: "SECOND_CORRECTION_REPLY" },
+  ]);
+});
+
+test("Codex history omits an unverified source prefix when its rewind anchor is missing", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-missing-anchor-"));
+  const appHome = await mkdtemp(join(tmpdir(), "wb-history-codex-rewind-missing-anchor-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = join(home, "project");
+  await mkdir(cwd);
+  const nested = join(home, ".codex", "sessions", "2026", "12", "29");
+  const oldRef = join(nested, `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
+  const activeRef = join(nested, `rollout-2026-12-29T12-30-00-${uuid}_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl`);
+  await mkdirFor(activeRef);
+  await writeFile(oldRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd } }),
+    line({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }),
+    line({ type: "event_msg", payload: { type: "user_message", turn_id: "turn-1", text: "UNVERIFIED_OLD_PROMPT" } }),
+    "",
+  ].join("\n"));
+  await writeFile(activeRef, [
+    line({ type: "session_meta", payload: { id: uuid, cwd } }),
+    line({ type: "event_msg", payload: { type: "task_started", turn_id: "current-turn" } }),
+    line({ type: "event_msg", payload: { type: "user_message", turn_id: "current-turn", text: "CURRENT_CORRECTION" } }),
+    "",
+  ].join("\n"));
+  const aliasesFile = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  await mkdirFor(aliasesFile);
+  await writeFile(aliasesFile, JSON.stringify({
+    version: 1,
+    aliases: { codex: { [oldRef]: activeRef } },
+    rewindHistory: { codex: { [activeRef]: { sourcePath: oldRef, beforeTurnId: "missing-anchor" } } },
+  }));
+
+  assert.deepEqual((await previewSession({ provider: "codex", ref: oldRef, home, appHome })).turns, [
+    { role: "user", text: "CURRENT_CORRECTION" },
+  ]);
+});
+
 test("Codex strips leading injected prompt wrappers but keeps later examples and ignores template-only users", async () => {
   const home = await mkdtemp(join(tmpdir(), "wb-history-codex-wrappers-"));
   try {

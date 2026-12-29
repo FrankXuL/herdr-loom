@@ -130,6 +130,15 @@ function normalizeRecovery(value) {
   return { id: value.id, ...normalizeComposerDraft(value), ...(value.requiresAttachments === true ? { requiresAttachments: true } : {}) };
 }
 
+function sameRecoveryContent(left, right) {
+  const content = (value) => {
+    const draft = normalizeComposerDraft(value);
+    if (!draft.kind && !draft.provider && !draft.sessionId) delete draft.label;
+    return JSON.stringify({ ...draft, requiresAttachments: value?.requiresAttachments === true });
+  };
+  return content(left) === content(right);
+}
+
 function normalizeAliases(value) {
   if (!isObject(value) || value.version !== 1 || !isObject(value.aliases)) return emptyAliases();
   const aliases = {};
@@ -355,8 +364,14 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       && JSON.stringify(existing.quotes ?? []) === JSON.stringify(selected.quotes)
       && existing.requiresAttachments === (metadata.draft.requiresAttachments === true);
     if (hasExisting && !sameAsExisting) {
-      const id = `rewind:${sourceDraftKey ?? targetDraftKey}`;
-      recoveries.set(id, normalizeRecovery({ id, ...existing }));
+      const alreadyRecoverable = [...recoveries.values()].some((recovery) => sameRecoveryContent(recovery, existing));
+      if (!alreadyRecoverable) {
+        const baseId = `rewind:${sourceDraftKey ?? targetDraftKey}`;
+        let id = baseId;
+        let suffix = 1;
+        while (recoveries.has(id)) id = `${baseId}:${suffix++}`;
+        recoveries.set(id, normalizeRecovery({ id, ...existing }));
+      }
     }
     drafts[targetDraftKey] = {
       ...selected,
@@ -452,7 +467,7 @@ export class RewindSessionAliases {
     for (let attempt = 0; attempt < 5; attempt++) {
       const next = normalizeAliases(this.state);
       const normalized = normalizeComposerDraft(draft);
-      const recovery = { id, ...normalized };
+      const recovery = { id, ...normalized, ...(draft?.requiresAttachments === true ? { requiresAttachments: true } : {}) };
       if (!recovery.text && !recovery.images.length && !recovery.quotes.length) return false;
       const current = next.drafts[key] ?? {
         text: "", images: [], quotes: [], requiresAttachments: false, updatedAt: null, recoveries: [],

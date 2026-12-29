@@ -114,6 +114,104 @@ test("a staged exact replacement alias can roll back after a provider commit rac
   assert.equal(aliases.draft(rewindDraftScopeKey("agy", replacementPath)), null);
 });
 
+test("replacement migration keeps one complete recovery for the unsent source draft", async () => {
+  const sourcePath = "/sessions/myflicker-source.jsonl";
+  const replacementPath = "/sessions/myflicker-replacement.jsonl";
+  const scope = rewindDraftScopeKey("myflicker", sourcePath);
+  const aliases = store();
+  const pendingDraft = {
+    text: "unsent correction",
+    images: [{ path: "/tmp/diagram.png", size: 512, label: "diagram.png", pending: false }],
+    quotes: [{ id: "reply:prior", source: "Primary Agent", label: "prior reply", text: "review this" }],
+    requiresAttachments: true,
+  };
+  await aliases.load();
+  await aliases.saveDraft(scope, pendingDraft);
+  await aliases.saveRecoveryDraft(scope, "view-recovery", { ...pendingDraft, label: "Before rewind" });
+
+  await aliases.link("myflicker", sourcePath, replacementPath, {
+    mode: "context",
+    draft: { text: "Continue", images: [], quotes: [] },
+  });
+
+  const migrated = aliases.draft(rewindDraftScopeKey("myflicker", replacementPath));
+  assert.deepEqual(migrated.recoveries, [{
+    id: "view-recovery",
+    text: "unsent correction",
+    label: "Before rewind",
+    images: [{ path: "/tmp/diagram.png", size: 512, label: "diagram.png", pending: false }],
+    quotes: [{ id: "reply:prior", source: "Primary Agent", label: "prior reply", text: "review this" }],
+    requiresAttachments: true,
+  }]);
+});
+
+test("replacement migration retains distinct same-text recoveries and attachment requirements", async () => {
+  const sourcePath = "/sessions/myflicker-source.jsonl";
+  const replacementPath = "/sessions/myflicker-replacement.jsonl";
+  const scope = rewindDraftScopeKey("myflicker", sourcePath);
+  const aliases = store();
+  const imageA = { path: "/tmp/diagram-a.png", size: 512, label: "diagram-a.png", pending: false };
+  const imageB = { path: "/tmp/diagram-b.png", size: 768, label: "diagram-b.png", pending: true };
+  const quoteA = { id: "reply:prior-a", source: "Primary Agent", label: "prior A", text: "review A" };
+  const quoteB = { id: "run:prior-b", source: "Delegation Run", label: "prior B", text: "review B" };
+  const pendingDraft = { text: "unsent correction", images: [imageA], quotes: [quoteA], requiresAttachments: true };
+  await aliases.load();
+  await aliases.saveDraft(scope, pendingDraft);
+  await aliases.saveRecoveryDraft(scope, "different-image", { ...pendingDraft, images: [imageB] });
+  await aliases.saveRecoveryDraft(scope, "different-quote", { ...pendingDraft, quotes: [quoteB] });
+  await aliases.saveRecoveryDraft(scope, "different-attachment-state", { ...pendingDraft, requiresAttachments: false });
+  await aliases.saveRecoveryDraft(scope, "different-route", {
+    ...pendingDraft, kind: "session", provider: "claude", sessionId: "delegate-1", label: "Claude #1",
+  });
+
+  await aliases.link("myflicker", sourcePath, replacementPath, {
+    mode: "context",
+    draft: { text: "Continue", images: [], quotes: [] },
+  });
+
+  const recoveries = aliases.draft(rewindDraftScopeKey("myflicker", replacementPath)).recoveries;
+  assert.deepEqual(recoveries.map(({ id }) => id), [
+    "different-image", "different-quote", "different-attachment-state", "different-route", `rewind:${scope}`,
+  ]);
+  assert.deepEqual(recoveries[0].images, [imageB]);
+  assert.deepEqual(recoveries[1].quotes, [quoteB]);
+  assert.equal(recoveries[2].requiresAttachments, undefined);
+  assert.deepEqual(recoveries[3], {
+    id: "different-route",
+    text: "unsent correction",
+    kind: "session",
+    provider: "claude",
+    label: "Claude #1",
+    sessionId: "delegate-1",
+    images: [imageA],
+    quotes: [quoteA],
+    requiresAttachments: true,
+  });
+  assert.deepEqual(recoveries[4].images, [imageA]);
+  assert.deepEqual(recoveries[4].quotes, [quoteA]);
+  assert.equal(recoveries[4].requiresAttachments, true);
+});
+
+test("a later replacement keeps an older recovery when its migration ID is already used", async () => {
+  const sourcePath = "/sessions/myflicker-source.jsonl";
+  const replacementPath = "/sessions/myflicker-replacement.jsonl";
+  const scope = rewindDraftScopeKey("myflicker", sourcePath);
+  const aliases = store();
+  await aliases.load();
+  await aliases.saveDraft(scope, { text: "newer unsent correction" });
+  await aliases.saveRecoveryDraft(scope, `rewind:${scope}`, { text: "older unsent correction" });
+
+  await aliases.link("myflicker", sourcePath, replacementPath, {
+    draft: { text: "selected turn", images: [], quotes: [] },
+  });
+
+  const recoveries = aliases.draft(rewindDraftScopeKey("myflicker", replacementPath)).recoveries;
+  assert.deepEqual(recoveries.map(({ id, text }) => ({ id, text })), [
+    { id: `rewind:${scope}`, text: "older unsent correction" },
+    { id: `rewind:${scope}:1`, text: "newer unsent correction" },
+  ]);
+});
+
 test("MyFlicker physical ID rewrites stay in their recorded project while explicit and legacy aliases still resolve", () => {
   const sourceOne = "/takumi/projects/project-one/shared-id.jsonl";
   const sourceTwo = "/takumi/projects/project-two/shared-id.jsonl";

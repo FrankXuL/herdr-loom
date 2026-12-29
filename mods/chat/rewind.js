@@ -184,17 +184,91 @@ function normalizeAliases(value) {
   return { version: 1, aliases, drafts, rewindHistory };
 }
 
+function myflickerSessionReference(value) {
+  if (typeof value !== "string" || !value.endsWith(".jsonl")) return null;
+  const normalized = value.replace(/\\/g, "/");
+  const basename = normalized.slice(normalized.lastIndexOf("/") + 1, -".jsonl".length);
+  const acpMarker = "/.local/state/herdr-chat/acp/myflicker/";
+  const acpIndex = normalized.lastIndexOf(acpMarker);
+  if (acpIndex >= 0) {
+    try {
+      return { kind: "acp", id: decodeURIComponent(basename) };
+    } catch {
+      return null;
+    }
+  }
+  const projectsMarker = "/projects/";
+  const projectsIndex = normalized.lastIndexOf(projectsMarker);
+  if (projectsIndex >= 0 && normalized.slice(projectsIndex + projectsMarker.length).split("/").length === 2 && basename) {
+    return { kind: "physical", id: basename };
+  }
+  return null;
+}
+
+function myflickerReplacementId(state, sessionId) {
+  const history = state?.version === 1 && isObject(state.rewindHistory)
+    ? state.rewindHistory.myflicker
+    : null;
+  if (!isObject(history)) return null;
+  for (const [newRef, metadata] of Object.entries(history)) {
+    if (!isObject(metadata) || typeof metadata.sourceId !== "string" || !metadata.sourceId
+      || typeof metadata.replacementId !== "string" || !metadata.replacementId
+      || metadata.sourceId !== sessionId) continue;
+    if (myflickerSessionReference(metadata.sourcePath)?.id !== metadata.sourceId
+      || myflickerSessionReference(newRef)?.id !== metadata.replacementId) continue;
+    return metadata.replacementId;
+  }
+  return null;
+}
+
+function replaceMyflickerReferenceId(reference, identity, sessionId) {
+  const separator = Math.max(reference.lastIndexOf("/"), reference.lastIndexOf("\\"));
+  const directory = separator < 0 ? "" : reference.slice(0, separator + 1);
+  const fileId = identity.kind === "acp" ? encodeURIComponent(sessionId) : sessionId;
+  return `${directory}${fileId}.jsonl`;
+}
+
 /** Resolve a saved native session reference through the latest known replacement. */
 export function resolveRewindSession(state, provider, reference) {
   if (typeof reference !== "string" || !reference) return reference;
-  const map = normalizeAliases(state).aliases[String(provider ?? "")];
-  if (!map) return reference;
+  const providerId = String(provider ?? "");
+  const map = state?.version === 1 && isObject(state.aliases) && isObject(state.aliases[providerId])
+    ? state.aliases[providerId]
+    : null;
   let current = reference;
   const seen = new Set([current]);
   for (let i = 0; i < 100; i++) {
-    const next = map[current];
-    if (typeof next !== "string" || !next || next === current || seen.has(next)) break;
-    current = next;
+    const identity = providerId === "myflicker" ? myflickerSessionReference(current) : null;
+    if (identity?.kind === "physical") {
+      const replacementId = myflickerReplacementId(state, identity.id);
+      if (replacementId && replacementId !== identity.id) {
+        const nextReference = replaceMyflickerReferenceId(current, identity, replacementId);
+        if (seen.has(nextReference)) break;
+        current = nextReference;
+        seen.add(current);
+        continue;
+      }
+      const nextPhysicalAlias = map?.[current];
+      if (typeof nextPhysicalAlias === "string" && nextPhysicalAlias && !seen.has(nextPhysicalAlias)
+        && myflickerSessionReference(nextPhysicalAlias)?.kind === "physical") {
+        current = nextPhysicalAlias;
+        seen.add(current);
+        continue;
+      }
+      break;
+    }
+    const nextAlias = map?.[current];
+    if (typeof nextAlias === "string" && nextAlias && nextAlias !== current && !seen.has(nextAlias)) {
+      current = nextAlias;
+      seen.add(current);
+      continue;
+    }
+    if (providerId !== "myflicker") break;
+    const replacementId = identity && myflickerReplacementId(state, identity.id);
+    if (!identity || !replacementId || replacementId === identity.id) break;
+    const nextReference = replaceMyflickerReferenceId(current, identity, replacementId);
+    if (seen.has(nextReference)) break;
+    current = nextReference;
     seen.add(current);
   }
   return current;

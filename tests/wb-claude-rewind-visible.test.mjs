@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -56,6 +56,7 @@ test("pending Claude rewind history, old-entry preview, and search expose only t
     { ...user("b678921f-10c4-4a82-9ad7-3ebcb837ccf1", "56545dab-95d6-4356-9ac4-876e806dac8a", "SIDECHAIN_SECRET"), isSidechain: true },
     { type: "custom-title", sessionId: sourceId, customTitle: "REMOVED_TITLE_SECRET" },
   ));
+  await utimes(sourcePath, 1_900_000_000, 1_900_000_000);
 
   assert.equal((await searchSessions({ appHome, home, env: {}, query: "REMOVED_USER_R4" })).length, 1);
   await mkdir(path.join(appHome, "data", "herdr-chat"), { recursive: true });
@@ -79,6 +80,7 @@ test("pending Claude rewind history, old-entry preview, and search expose only t
   assert.equal(sessions[0].title, null);
   assert.equal(sessions[0].firstMessage, "USER_R1");
   assert.equal(sessions[0].messageCount, 6);
+  assert.equal(sessions[0].updatedAt, 0, "the missing replacement must use the retained prefix timestamp, not the old file mtime");
 
   assert.deepEqual((await previewSession({ provider: "claude", ref: sourcePath, home, appHome, env: {} })).turns, [
     { role: "user", text: "USER_R1" },

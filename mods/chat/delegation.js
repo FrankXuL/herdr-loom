@@ -201,9 +201,11 @@ function abortError(message) {
 // restores them when a scope opens. Restored sessions start cold (`host: null`)
 // and lazily relaunch their host from the saved native session file on demand.
 export class DelegationController {
-  constructor({ installedProviders, startHost, now = Date.now, onChange = () => {}, onRecipientSettled = () => {}, openTab = null, persist = null, latestAnchor = null }) {
+  constructor({ installedProviders, startHost, reattachRun = null, isRunActive = null, now = Date.now, onChange = () => {}, onRecipientSettled = () => {}, openTab = null, persist = null, latestAnchor = null }) {
     this.installedProviders = installedProviders;
     this.startHost = startHost;
+    this.reattachRun = reattachRun;
+    this.isRunActive = isRunActive;
     this.now = now;
     this.onChange = onChange;
     this.onRecipientSettled = onRecipientSettled;
@@ -548,7 +550,7 @@ export class DelegationController {
   #hostFor(session) {
     if (session.retired) return Promise.reject(abortError("The Delegated Session is hibernating with its Chat"));
     if (this.#aliveHost(session)) return Promise.resolve(session.host);
-    if (session.starting) return session.starting;
+    if (session.starting) return session.starting.then((host) => host ?? this.#hostFor(session));
     if (this.closed) return Promise.reject(new Error("Delegation controller is closed"));
     const starting = session.starting = (async () => {
       const host = await this.startHost({
@@ -855,6 +857,10 @@ export class DelegationController {
     if (TERMINAL.has(run.status)) return;
     let changed = false;
     let durable = false;
+    if (update.promptItemId && !run.promptItemId) {
+      run.promptItemId = update.promptItemId;
+      durable = true;
+    }
     // A Peek turn can start (working) before its user item arrives: adopt the
     // prompt text once it does so the card's summary stops being blank.
     if (Object.hasOwn(update, "text") && !run.text) {
@@ -1148,6 +1154,10 @@ export class DelegationController {
     // The first binding (a brand-new Chat whose file appears after its first
     // dispatch) merges with whatever this Chat buffered until then.
     this.#restore(state, { merge: !bound });
+    if (this.reattachRun) {
+      await Promise.all(this.sessionOrder.map((session) => this.#reattachLatest(session)));
+      if (this.closed) return false;
+    }
     this.onChange(this.runs);
     this.#persist();
     return true;
@@ -1170,9 +1180,42 @@ export class DelegationController {
     this.nextByProvider = new Map();
   }
 
-  // Cold restoration: every session starts with `host: null`, so loading a
-  // Chat or restarting Herdr never spawns a background host. Its saved native
-  // session file is only used when the person asks to continue it.
+  // Reconnect only to an existing host. Older builds already saved "stopped"
+  // on reload, but the recipient's accepted queue ticket still names that run.
+  async #reattachLatest(session) {
+    if (!session.restored || session.status !== "open" || session.promoted || session.host || session.starting) return;
+    const run = this.runById.get(session.runIds.at(-1));
+    if (!run || run.status !== "stopped" || run.steered || run.sessionClosed) return;
+    if (!run.interrupted && !this.isRunActive?.(run)) return;
+    let pending = [];
+    const starting = session.starting = this.reattachRun({
+      id: session.id, provider: session.provider, sessionFile: session.sessionFile, run,
+      onUpdate: (update, id) => {
+        if (pending) pending.push([update, id]);
+        else this.#applyUpdate(session, update, id);
+      },
+    });
+    // Bind the host before an overlapping Peek resumes from the same promise.
+    let host;
+    try {
+      host = await starting;
+    } finally {
+      if (session.starting === starting) session.starting = null;
+    }
+    if (!host) return;
+    if (this.closed || session.retired || session.promoted || session.status !== "open") {
+      host.close();
+      return;
+    }
+    session.host = host;
+    run.terminal = host.address;
+    run.status = "running";
+    for (const [update, id] of pending) this.#applyUpdate(session, update, id);
+    pending = null;
+  }
+
+  // Cold restoration never starts a background host. A saved native session
+  // file is only relaunched when the person asks to continue it.
   //
   // `state.runs` is already in dispatch order; it is kept as saved rather than
   // re-sorted by time, so runs sharing an anchor keep the order they were
@@ -1263,9 +1306,10 @@ export class DelegationController {
         id, provider, ordinal, label, sessionFile: sessionFile ?? null, status, promoted: promoted === true,
         ...(autonomous === true ? { autonomous: true } : {}),
       })),
-      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs, noFinalReply, partial }) => ({
+      runs: this.runs.map(({ id, sessionId, provider, label, ts, anchorItemId, text, status, result, error, sessionClosed, steered, imageCount, external, model, durationMs, noFinalReply, partial, promptItemId }) => ({
         id, sessionId, provider, label, ts, anchorItemId: anchorItemId ?? null, text,
         status, result: result ?? null, error: error ?? null, sessionClosed: sessionClosed === true,
+        ...(promptItemId ? { promptItemId } : {}),
         ...(noFinalReply === true ? { noFinalReply: true } : {}),
         ...(typeof partial === "string" ? { partial } : {}),
         // Optional additive fields: written only when they carry something, so a

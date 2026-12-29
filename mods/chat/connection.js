@@ -521,6 +521,7 @@ export class DelegatedHost {
         && !run.promptIds.size && !run.baseIds.has(item.id) && turnEvents.matchesPrompt(item, run));
       if (owner) {
         owner.promptIds.add(item.id);
+        this.#emit(owner, { promptItemId: item.id });
         claimedPromptIds.add(item.id);
         if (!owner.steerCandidate || owner.steerEcho && owner.steerAck) this.turnOwner = owner;
       }
@@ -691,12 +692,7 @@ export class DelegatedHost {
     if (phase === "exited") this.#markExited();
   }
 
-  async send({ runId, text, images = [], mode = "auto" }) {
-    if (this.closed) throw new NotTaken("delegated host client is closed");
-    if (this.shutdownRequested) throw new NotTaken("delegated host is shutting down");
-    text = String(text ?? "");
-    images = Array.isArray(images) ? images.map(String) : [];
-    if (!text.trim() && !images.length) throw new Error("Nothing to send");
+  #newRun(runId, text, images, mode) {
     const acceptance = deferred();
     acceptance.promise.catch(() => {});
     const run = {
@@ -711,6 +707,54 @@ export class DelegatedHost {
       errorNotice: null, lastError: null, assistantError: null, lastProgress: null, lastStream: null, finishQueued: false,
     };
     this.runs.push(run);
+    return run;
+  }
+
+  // Bind the original ticket before record() consumes the first snapshot.
+  // Earlier turns remain history and the normal event/settlement path takes over.
+  async restoreTurn({ run: saved, sessionFile }, snapshot) {
+    const { state = {} } = snapshot;
+    if (sessionFile && state.sessionFile !== sessionFile) return false;
+    // A long turn can outgrow the snapshot window. Only read back to its
+    // most recent top-level prompt, within the same bounded attach probe.
+    let { items = [], hasOlder } = snapshot;
+    const isPrompt = (item) => !item.parent && item.kind === "user";
+    let at = items.findLastIndex(isPrompt);
+    while (at < 0 && hasOlder && items.length && this.isAlive()) {
+      const before = items[0].id;
+      const page = await this.connection.req("history", { before, limit: 100 }, { timeout: REATTACH_PROBE_MS });
+      if (!page?.items?.length || page.items[0].id === before) return false;
+      at = page.items.findLastIndex(isPrompt);
+      items = [...page.items, ...items];
+      hasOlder = page.hasOlder;
+    }
+    const prompt = items[at];
+    if (!this.isAlive() || !prompt || (saved.promptItemId && saved.promptItemId !== prompt.id)) return false;
+    if (!saved.promptItemId && Number.isFinite(prompt.ts) && prompt.ts < saved.ts) return false;
+    if (!turnEvents.matchesPrompt(prompt, { text: saved.text, images: saved.imageCount })) return false;
+    const { busy, waiting } = turnEvents.activity(state);
+    const tail = turnEvents.evidence(items.slice(at + 1));
+    if (!busy && !waiting && state.phase !== "error" && !tail.final && !tail.errorNotice) return false;
+    const run = this.#newRun(saved.id, saved.text, [], "followUp");
+    run.baseIds = new Set(items.slice(0, at).map((item) => item.id));
+    run.promptIds.add(prompt.id);
+    run.startedAt = saved.ts;
+    run.accepted = run.started = true;
+    run.disposition = "started";
+    run.acceptance.resolve();
+    this.turnOwner = run;
+    this.#emit(run, { promptItemId: prompt.id });
+    this.record({ ...snapshot, items, hasOlder });
+    return true;
+  }
+
+  async send({ runId, text, images = [], mode = "auto" }) {
+    if (this.closed) throw new NotTaken("delegated host client is closed");
+    if (this.shutdownRequested) throw new NotTaken("delegated host is shutting down");
+    text = String(text ?? "");
+    images = Array.isArray(images) ? images.map(String) : [];
+    if (!text.trim() && !images.length) throw new Error("Nothing to send");
+    const run = this.#newRun(runId, text, images, mode);
     const copies = [];
     run.copies = copies;
     try {
@@ -1171,8 +1215,9 @@ async function clearSquatter(chat, owner) {
 // `exited` phase, a link that never welcomed) fails at once so the caller can
 // clear its leftover and launch a fresh one. Updates stay buffered until the
 // probe proves the host healthy, so a dying host never reaches the timeline.
-async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error, probe = false }) {
+async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error, probe = false, restore = null }) {
   const ready = deferred();
+  let restoring = restore ? [] : null;
   const buffered = [];
   let healthy = false;
   let host;
@@ -1186,7 +1231,10 @@ async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error, probe = f
     cwd: hostCwd,
     attachOnly: true,
     onRecord: (rec) => {
-      host?.record(rec);
+      if (restoring && rec.t !== "bye") {
+        if (!restoring.length && (rec.t !== "snapshot" || rec.state?.historyPending)) return;
+        restoring.push(rec);
+      } else host?.record(rec);
       if (rec.t === "snapshot") ready.resolve(rec);
     },
     onChange: () => host?.connectionChanged(),
@@ -1196,7 +1244,12 @@ async function attachHost({ cx, id, hostCwd, onUpdate, timeout, error, probe = f
   let stopWaiting = false;
   try {
     await Promise.race([
-      ready.promise,
+      restore ? ready.promise.then(async (snapshot) => {
+        if (!await host.restoreTurn(restore, snapshot)) throw new Error("The live host is on a different turn");
+        // Replay patches received while fetching the prompt in wire order.
+        for (const frame of restoring.slice(1)) host.record(frame);
+        restoring = null;
+      }) : ready.promise,
       (async () => {
         // A bounded count of ticks, not wall-clock time: the probe must end even
         // when a fake clock (or a stalled one) never advances.
@@ -1270,11 +1323,11 @@ const groupExtras = (host, connection) => ({
 // Reattach to a healthy host still running under this Chat's id; null when no
 // live terminal answers (the caller then launches a fresh one). Zero cold start:
 // no `hc run`, so no `name_taken`, and the agent's own conversation continues.
-async function reattachHost({ cx, id, hostCwd, onUpdate, role, group = null, provider = null, error, extra = null }) {
+async function reattachHost({ cx, id, hostCwd, onUpdate, role, group = null, provider = null, error, extra = null, restore = null }) {
   const live = reattachTarget(await readRegistry(id), { chat: id, role, group, provider });
   if (!live) return null;
   try {
-    const { host, connection } = await attachHost({ cx, id, hostCwd, onUpdate, timeout: REATTACH_PROBE_MS, error, probe: true });
+    const { host, connection } = await attachHost({ cx, id, hostCwd, onUpdate, timeout: REATTACH_PROBE_MS, error, probe: true, restore });
     return hostHandle({ cx, host, terminal: live.address, extra: typeof extra === "function" ? extra(host, connection) : null });
   } catch {
     return null; // a hung host is a squatter now: the caller clears it below
@@ -1401,7 +1454,17 @@ export function delegationAdapter({ cx, cwd, parentTerminal }) {
     });
   }
 
-  return { installedProviders: listProviders, now: () => Date.now(), startHost };
+  // Restoration may only attach. Never take startOrReattachHost's launch or
+  // squatter-cleanup branches while rebuilding a timeline.
+  async function reattachRun({ id, provider, sessionFile, run, onUpdate }) {
+    return reattachHost({
+      cx, id, provider, onUpdate, role: "subagent", restore: { run, sessionFile },
+      hostCwd: typeof cwd === "function" ? cwd() : cwd,
+      error: "The Delegated Session is no longer available",
+    });
+  }
+
+  return { installedProviders: listProviders, now: () => Date.now(), startHost, reattachRun };
 }
 
 /**

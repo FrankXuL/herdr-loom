@@ -517,6 +517,10 @@ export default class HerdrChat extends View {
           parentTerminal: () => this.conn.hostTerminal()?.address ?? this.conn.started?.address ?? null,
         }),
         persist: this.delegationPersist,
+        isRunActive: (run) => {
+          const active = this.sendQueue.active(delegatedRecipientId(run.sessionId));
+          return active?.runId === run.id && active.accepted && !active.stopRequested && active.phase === "running";
+        },
         // A turn continued in Peek lands where the person is reading now.
         latestAnchor: () => this.latestPrimaryItemId(),
         openTab: (target) => this.openDelegationTab(target),

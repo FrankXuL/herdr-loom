@@ -15,8 +15,8 @@
 export const SIDECAR_VERSION = 1;
 
 const RUN_STATUS = new Set(["starting", "running", "completed", "stopped", "failed"]);
-// A run the host was still serving when its sidecar was last written did not
-// survive the restart: show it as interrupted, never stuck on "running".
+// Cold history defaults to stopped. A surviving host can prove that its last
+// turn still belongs to this Chat after a mod reload.
 const INTERRUPTED = new Set(["starting", "running"]);
 const SESSION_STATUS = new Set(["open", "closed"]);
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -118,6 +118,8 @@ export function normalizeSidecar(raw, { chatId, sessionFile }) {
       anchorItemId: optionalText(entry.anchorItemId),
       text: typeof entry.text === "string" ? entry.text : "",
       status: runStatus(entry.status),
+      ...(INTERRUPTED.has(entry.status) ? { interrupted: true } : {}),
+      ...(optionalText(entry.promptItemId) ? { promptItemId: entry.promptItemId } : {}),
       result: typeof entry.result === "string" ? entry.result : null,
       error: errorText(entry.error),
       ...(entry.noFinalReply === true ? { noFinalReply: true } : {}),

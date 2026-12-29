@@ -7,6 +7,7 @@ import test from "node:test";
 import { providerStatuses } from "../runtime/providers/registry.mjs";
 import { GroupController, memberTarget } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
+import { normalizeSidecar } from "../mods/chat/sidecar.js";
 import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
@@ -2689,6 +2690,138 @@ const liveHost = (overrides = {}) => ({
 });
 const liveEntry = (id, address = "t-live") => ({
   chat: id, pid: 41, port: 4171, token: "secret", terminal: address, provider: "codex", startedAt: 1,
+});
+
+async function restoreDelegation({
+  status = "running", active = false, phase = "working", dialog = null, live = true,
+  promoted = false, closed = false, sessionFile = "/native/child", items, older, promptItemId, peekDuringAttach = false,
+} = {}) {
+  const latest = { id: "qrun-live", sessionId: LIVE_ID, provider: "codex", ts: 999, text: "continue this", status, promptItemId };
+  const scope = { chatId: "parent", sessionFile: "/native/parent" };
+  const state = normalizeSidecar({
+    version: 1, ...scope,
+    sessions: [{ id: LIVE_ID, provider: "codex", ordinal: 1, status: closed ? "closed" : "open", promoted, sessionFile: "/native/child" }],
+    runs: [{ ...latest, id: "qrun-old", text: "old", status: "completed", result: "old result" }, latest],
+  }, scope);
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }), registryEntry: (id) => liveEntry(id),
+    terminals: () => live ? [liveHost()] : [],
+    linkRecords: [{ t: "welcome", v: 1 }, { t: "snapshot", seq: 0, state: { phase, dialog, sessionFile }, hasOlder: Boolean(older), items: items ?? [
+      { id: "old", kind: "assistant", text: "earlier reply", stopReason: "stop" },
+      { id: "user", kind: "user", source: "composer", text: latest.text },
+      { id: "thinking", kind: "thinking", text: "checking", streaming: true },
+      { id: "tool", kind: "tool", title: "Run tests", status: "running" },
+    ] }],
+  });
+  let peek;
+  runtime.link.onSend = (record) => {
+    if (peekDuringAttach && record.t === "hello") peek = controller.peek(LIVE_ID);
+    if (record.op !== "history") return;
+    runtime.link.patch(1, {}, [{ id: "more", kind: "tool", title: "Next tool", status: "running" }]);
+    runtime.link.respond(record.id, { items: older, hasOlder: false });
+  };
+  const adapter = runtime.delegationAdapter({ cx: fakeCx(runtime.clock), cwd: "/work/tree", parentTerminal: "t-main" });
+  const settled = [];
+  const saves = [];
+  const controller = new DelegationController({
+    ...adapter, persist: { load: async () => state, save: (snapshot) => saves.push(snapshot) },
+    isRunActive: (run) => active && run.id === latest.id,
+    onRecipientSettled: (event) => settled.push(event),
+  });
+  await controller.setPrimarySession(scope.sessionFile);
+  return { controller, runtime, settled, saves, run: controller.runs.at(-1), peek: await peek };
+}
+
+test("reloading a live Delegation Run recovers its own progress and settles the original queue ticket once", async () => {
+  for (const options of [{}, { status: "stopped", active: true }]) {
+    const { controller, runtime, run, settled, saves } = await restoreDelegation(options);
+    assert.equal(run.status, "running");
+    assert.equal(run.terminal, "t-live");
+    assert.equal(controller.runs.length, 2);
+    assert.equal(controller.recipientState(`delegated:${LIVE_ID}`).busy, true);
+    assert.deepEqual(run.processItems.map((item) => item.id), ["thinking", "tool"]);
+    assert.equal(run.streamText, null);
+    assert.equal(saves.at(-1).runs.at(-1).status, "running");
+    assert.equal(saves.at(-1).runs.at(-1).promptItemId, "user");
+    runtime.link.patch(1, {}, [{ id: "answer", kind: "assistant", streaming: true, text: "partial" }]);
+    await until(() => run.streamText === "partial", "the reattached turn's stream");
+    runtime.link.patch(2, { phase: "idle" }, [{ id: "answer", kind: "assistant", streaming: false, text: "done", stopReason: "stop" }]);
+    runtime.link.patch(3, { phase: "idle" });
+    await until(() => run.status === "completed", "completion after reload");
+    assert.equal(run.result, "done");
+    assert.equal(controller.runs.length, 2);
+    assert.deepEqual(settled, [{ recipientId: `delegated:${LIVE_ID}`, runId: "qrun-live", status: "completed" }]);
+    assert.equal(saves.at(-1).runs.at(-1).result, "done");
+    assert.deepEqual(runtime.started, [], "no start, kill or replacement");
+    assert.equal(request(runtime.link, "send"), undefined, "no replay of the user's prompt");
+  }
+});
+
+test("recovery trusts the matched live turn and leaves cold, promoted, stopped or unrelated sessions alone", async () => {
+  for (const options of [
+    { live: false }, { promoted: true }, { closed: true }, { status: "stopped" }, { status: "completed", active: true },
+    { sessionFile: "/native/another" },
+    { promptItemId: "different-user-id" },
+    { items: [{ id: "old", kind: "user", source: "composer", text: "continue this", ts: 1 }] },
+    { items: [{ id: "another", kind: "user", source: "composer", text: "different task" }] },
+    { phase: "idle", items: [{ id: "old", kind: "assistant", text: "old reply", stopReason: "stop" }] },
+  ]) {
+    const { controller, runtime, run, settled } = await restoreDelegation(options);
+    assert.equal(run.status, options.status === "completed" ? "completed" : "stopped");
+    assert.equal(controller.sessionState(LIVE_ID).terminal, null);
+    assert.deepEqual(settled, []);
+    assert.deepEqual(runtime.started, []);
+    assert.equal(request(runtime.link, "send"), undefined);
+  }
+});
+
+test("a reloaded Delegation Run shares the reconnecting host with a concurrent Peek", async () => {
+  const { runtime, peek } = await restoreDelegation({ peekDuringAttach: true });
+  assert.equal(peek.terminal, "t-live");
+  assert.equal(runtime.links.length, 1);
+  assert.deepEqual(runtime.started, []);
+});
+
+test("a reloaded Delegation Run finds its prompt in older history and retains updates during the lookup", async () => {
+  const { controller, runtime, run } = await restoreDelegation({
+    promptItemId: "user",
+    older: [
+      { id: "earlier", kind: "assistant", text: "earlier answer" },
+      { id: "user", kind: "user", source: "composer", text: "continue this" },
+      { id: "thinking", kind: "thinking", text: "inspecting" },
+    ],
+    items: [{ id: "tool", kind: "tool", title: "Tests", status: "running" }],
+  });
+  assert.equal(run.status, "running");
+  assert.deepEqual(run.processItems.map((item) => item.id), ["thinking", "tool", "more"]);
+  assert.equal(controller.runs.length, 2);
+  assert.equal(request(runtime.link, "history").before, "tool");
+  assert.equal(request(runtime.link, "send"), undefined);
+});
+
+test("a reloaded Delegation Run keeps approval on the original card and waits for the person", async () => {
+  const dialog = { id: "approval", method: "permission", title: "Run?", choices: [{ id: "ok", kind: "allow", label: "Allow" }] };
+  const { controller, runtime, run, settled } = await restoreDelegation({ phase: "idle", dialog });
+  assert.equal(run.status, "running");
+  assert.equal(run.dialog?.id, "approval");
+  assert.equal(controller.recipientState(`delegated:${LIVE_ID}`).waiting, true);
+  assert.deepEqual(settled, []);
+  assert.equal(request(runtime.link, "dialog_answer"), undefined);
+  assert.equal(request(runtime.link, "send"), undefined);
+});
+
+test("a matching turn that finished while Chat reloaded restores the real outcome without sending", async () => {
+  for (const [stopReason, status] of [["stop", "completed"], ["aborted", "stopped"], ["error", "failed"]]) {
+    const { runtime, run, settled } = await restoreDelegation({ phase: "idle", items: [
+      { id: "u", kind: "user", source: "composer", text: "continue this" },
+      { id: "a", kind: "assistant", text: "last output", stopReason },
+    ] });
+    await until(() => settled.length === 1, "the restored final answer");
+    assert.equal(run.status, status);
+    assert.equal(settled[0].status, status);
+    assert.equal(run.result, "last output");
+    assert.equal(request(runtime.link, "send"), undefined);
+  }
 });
 
 test("a reload reattaches the still live Delegated Session host instead of starting a second one", async () => {

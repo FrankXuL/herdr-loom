@@ -130,12 +130,18 @@ test("rewind aliases retire stale Codex index rows and search only the active ro
   const oldRef = path.join(sessionRoot, `rollout-2026-12-29T12-00-00-${id}.jsonl`);
   const activeRef = path.join(sessionRoot, `rollout-2026-12-29T12-30-00-${id}_${replacementId}.jsonl`);
   await mkdir(path.dirname(oldRef), { recursive: true });
+  const assistant = (turnId, itemId, text) => [
+    { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "AgentMessage", id: itemId, text } } },
+    { type: "response_item", payload: { type: "message", id: itemId, role: "assistant", content: [{ type: "output_text", text }] } },
+  ];
   await writeFile(oldRef, jsonl(
     { type: "session_meta", payload: { id, cwd } },
     { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
     { type: "event_msg", payload: { type: "user_message", turn_id: "turn-1", text: "KEPT_PROMPT" } },
+    ...assistant("turn-1", "kept-assistant-item", "KEPT_ASSISTANT_REPLY_MARKER"),
     { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
     { type: "event_msg", payload: { type: "user_message", turn_id: "turn-2", text: "REMOVED_PROMPT_MARKER" } },
+    ...assistant("turn-2", "removed-assistant-item", "REMOVED_ASSISTANT_REPLY_MARKER"),
   ));
   await writeFile(activeRef, jsonl({ type: "session_meta", payload: { id, cwd, name: "REMOVED_TITLE_MARKER" } }));
 
@@ -154,12 +160,15 @@ test("rewind aliases retire stale Codex index rows and search only the active ro
   const kept = await searchSessions({ ...options, query: "KEPT_PROMPT" });
   assert.equal(kept.length, 1);
   assert.equal(kept[0].sessionRef, activeRef);
+  assert.equal((await searchSessions({ ...options, query: "KEPT_ASSISTANT_REPLY_MARKER" })).length, 1);
   assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_TITLE_MARKER" }), []);
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_ASSISTANT_REPLY_MARKER" }), []);
 
   await writeFile(activeRef, jsonl(
     { type: "session_meta", payload: { id, cwd, name: "REMOVED_TITLE_MARKER" } },
     { type: "event_msg", payload: { type: "task_started", turn_id: "turn-3" } },
     { type: "event_msg", payload: { type: "user_message", turn_id: "turn-3", text: "CORRECTION_MARKER" } },
+    ...assistant("turn-3", "correction-assistant-item", "CORRECTION_ASSISTANT_REPLY_MARKER"),
   ));
 
   assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_PROMPT_MARKER" }), []);
@@ -169,6 +178,9 @@ test("rewind aliases retire stale Codex index rows and search only the active ro
   assert.equal(correction[0].sessionId, id);
   assert.equal(correction[0].sessionRef, activeRef);
   assert.equal((await searchSessions({ ...options, query: "KEPT_PROMPT" })).length, 1);
+  assert.equal((await searchSessions({ ...options, query: "KEPT_ASSISTANT_REPLY_MARKER" })).length, 1);
+  assert.equal((await searchSessions({ ...options, query: "CORRECTION_ASSISTANT_REPLY_MARKER" })).length, 1);
+  assert.deepEqual(await searchSessions({ ...options, query: "REMOVED_ASSISTANT_REPLY_MARKER" }), []);
 });
 
 test("concurrent refresh requests serialize without racing SQLite session inserts", async (t) => {

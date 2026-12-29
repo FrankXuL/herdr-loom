@@ -262,15 +262,21 @@ test("Codex history preview through an old reference shows only the retained tur
   const oldRef = join(nested, `rollout-2026-12-29T12-00-00-${uuid}.jsonl`);
   const activeRef = join(nested, `rollout-2026-12-29T12-30-00-${uuid}_${replacementId}.jsonl`);
   await mkdirFor(activeRef);
-  const turn = (index, role, text) => role === "user"
-    ? line({ type: "event_msg", payload: { type: "user_message", turn_id: `turn-${index}`, text } })
-    : line({ type: "response_item", payload: { type: "message", role, turn_id: `turn-${index}`, content: [{ type: "output_text", text }] } });
+  const turn = (index, role, text) => {
+    const turnId = `turn-${index}`;
+    if (role === "user") return [line({ type: "event_msg", payload: { type: "user_message", turn_id: turnId, text } })];
+    const itemId = `assistant-item-${index}`;
+    return [
+      line({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "AgentMessage", id: itemId, text } } }),
+      line({ type: "response_item", payload: { type: "message", id: itemId, role, content: [{ type: "output_text", text }] } }),
+    ];
+  };
   await writeFile(oldRef, [
     line({ type: "session_meta", payload: { id: uuid, cwd } }),
-    turn(1, "user", "USER_1"), turn(1, "assistant", "REPLY_1"),
-    turn(2, "user", "USER_2"), turn(2, "assistant", "REPLY_2"),
-    turn(3, "user", "USER_3"), turn(3, "assistant", "REPLY_3"),
-    turn(4, "user", "REMOVED_USER_4"), turn(4, "assistant", "REMOVED_REPLY_4"),
+    ...turn(1, "user", "USER_1"), ...turn(1, "assistant", "REPLY_1"),
+    ...turn(2, "user", "USER_2"), ...turn(2, "assistant", "REPLY_2"),
+    ...turn(3, "user", "USER_3"), ...turn(3, "assistant", "REPLY_3"),
+    ...turn(4, "user", "REMOVED_USER_4"), ...turn(4, "assistant", "REMOVED_REPLY_4"),
     "",
   ].join("\n"));
   await writeFile(activeRef, line({ type: "session_meta", payload: { id: uuid, cwd, name: "REMOVED_TITLE" } }));

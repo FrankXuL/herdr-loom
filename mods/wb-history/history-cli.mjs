@@ -272,7 +272,23 @@ async function readClaude(file, retain) {
   return { ...collector, title, cwd };
 }
 
-export function parseCodexTurn(row) {
+function codexCompletedAssistantMessage(row) {
+  if (row?.type !== "event_msg") return null;
+  const payload = object(row.payload) ?? {};
+  const item = object(payload.item) ?? {};
+  if (payload.type !== "item_completed" || item.type !== "AgentMessage"
+    || typeof item.id !== "string" || !item.id
+    || typeof payload.turn_id !== "string" || !payload.turn_id) return null;
+  return { itemId: item.id, turnId: payload.turn_id };
+}
+
+function attachCodexAssistantTurnId(turn, turnId) {
+  if (!turn || turn.role !== "assistant" || typeof turnId !== "string" || !turnId) return;
+  turn.turnId = turnId;
+  turn.key = `codex:assistant:${turnId}`;
+}
+
+export function parseCodexTurn(row, agentMessageTurnIds = null) {
   const payload = object(row.payload) ?? {};
   if (row.type === "event_msg") {
     if (payload.type === "user_message") {
@@ -293,7 +309,7 @@ export function parseCodexTurn(row) {
     const blocks = Array.isArray(payload.content)
       ? payload.content.filter((part) => ["text", "input_text", "output_text"].includes(part?.type))
       : payload.content;
-    const turnId = payload.turn_id ?? row.turn_id ?? null;
+    const turnId = payload.turn_id ?? row.turn_id ?? agentMessageTurnIds?.get?.(payload.id) ?? null;
     const key = payload.role === "assistant" && typeof turnId === "string" ? `codex:assistant:${turnId}` : null;
     if (payload.role === "user") return codexUserTurn(blocks, { key, source: "response_item", turnId });
     const text = textOf(blocks);
@@ -327,6 +343,8 @@ async function readCodex(file, retain, onReadFile = null) {
   const turns = [];
   const turnIds = [];
   const seenTurnIds = new Set();
+  const agentMessageTurnIds = new Map();
+  const pendingAssistantMessages = new Map();
   let hasUserEvents = false;
   for await (const row of jsonl(file, onReadFile)) {
     if (row.type === "session_meta") {
@@ -341,9 +359,23 @@ async function readCodex(file, retain, onReadFile = null) {
       seenTurnIds.add(rowTurnId);
       turnIds.push(rowTurnId);
     }
-    const turn = parseCodexTurn(row);
+    const completed = codexCompletedAssistantMessage(row);
+    if (completed) {
+      agentMessageTurnIds.set(completed.itemId, completed.turnId);
+      for (const pending of pendingAssistantMessages.get(completed.itemId) ?? []) {
+        attachCodexAssistantTurnId(pending, completed.turnId);
+      }
+      pendingAssistantMessages.delete(completed.itemId);
+    }
+    const turn = parseCodexTurn(row, agentMessageTurnIds);
     if (!turn) continue;
     if (turn.role === "user" && turn.source === "event") hasUserEvents = true;
+    if (row.type === "response_item" && turn.role === "assistant" && !turn.turnId
+      && typeof payload.id === "string" && payload.id) {
+      const pending = pendingAssistantMessages.get(payload.id) ?? [];
+      pending.push(turn);
+      pendingAssistantMessages.set(payload.id, pending);
+    }
     turns.push(turn);
   }
   for (const turn of turns) {

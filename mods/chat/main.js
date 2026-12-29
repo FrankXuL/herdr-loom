@@ -70,6 +70,7 @@ import {
   rewindDraftScopeKey,
   rewindPointRows,
   rewindKeptAnchorIds,
+  rewindContextPreview,
   rewindPreview,
 } from "./rewind.js";
 import { Updater, quiet } from "./update.js";
@@ -1458,11 +1459,11 @@ export default class HerdrChat extends View {
     }
     const rewindCommand = /^\/rewind(?:\s+([\s\S]*))?$/i.exec(this.composer.value.trim());
     if (rewindCommand) {
+      if (this.rewindBlocked) return this.retryBlockedRewind(cx);
       if (rewindCommand[1]?.trim() || this.composer.chips.length || this.composer.quotes.length) {
         this.flash("Use /rewind on its own, without attachments or Quote Chips", cx);
         return false;
       }
-      if (this.rewindBlocked) return this.retryBlockedRewind(cx);
       return this.openRewindPicker(cx, this.composer.draft());
     }
     const localCommand = /^\/(\S+)/.exec(this.composer.value.trim())?.[1];
@@ -4117,15 +4118,41 @@ export default class HerdrChat extends View {
         await this.req("switch_session", { path: blocked.sessionFile }, cx, { timeout: 90_000 });
         const ids = await this.loadRewindTurnIds(cx, this.rewindProviderId());
         if (this.sameRewindTurnIds(ids, blocked.pending.expectedTurnIds)) {
+          if (["agy", "myflicker"].includes(blocked.pending.provider) && blocked.pending.rewindMode === "context") {
+            await this.rewindAliases.load();
+            const entry = this.rewindAliases.resolvedHistory(blocked.pending.provider, this.store.state.sessionFile ?? blocked.sessionFile);
+            const context = Array.isArray(entry?.prefix) ? rewindContextPreview(entry.prefix) : null;
+            // Restarted drafts only retain the bounded context summary. A live
+            // pending rewind still has the full preview; finishRewind compares
+            // that complete prefix with the committed alias below.
+            if (Object.hasOwn(blocked.pending, "contextReference")) {
+              if (entry?.beforeTurnId === blocked.pending.beforeTurnId && entry.mode === "context"
+                && context?.reference === blocked.pending.contextReference
+                && JSON.stringify(context.included) === JSON.stringify(blocked.pending.contextIncluded)
+                && JSON.stringify(context.omitted) === JSON.stringify(blocked.pending.contextOmitted)) {
+                blocked.pending.preview.context = context;
+              } else throw new Error("the committed context no longer matches the verified preview");
+            }
+          }
           await this.finishRewind(blocked.pending, this.store.state.sessionFile ?? blocked.pending.newSessionFile ?? blocked.sessionFile, cx);
           return;
         }
         if (this.sameRewindTurnIds(ids, blocked.pending.snapshotTurnIds)) {
           await this.removePreviousRewindDraft(blocked.pending);
+          if (blocked.pending.blockedDraftScopeKey) {
+            const restored = blocked.pending.previousRewindDraftActive
+              ? blocked.pending.draft ?? { text: "", images: [], quotes: [] }
+              : { text: "", images: [], quotes: [] };
+            const saved = await this.rewindAliases.saveDraft(blocked.pending.blockedDraftScopeKey, restored);
+            if (saved === false) throw new Error("the original draft could not be saved after confirming the rewind did not apply");
+          }
           this.composer.restoreDraft(blocked.pending.draft);
           this.rewindDraftActive = blocked.pending.previousRewindDraftActive;
           this.rewindRequiresAttachments = blocked.pending.previousRewindRequiresAttachments;
           this.rewindBlocked = null;
+          if (!blocked.pending.pauseAdded && blocked.pending.previousPause) {
+            this.sendQueue.restorePause(this.primaryQueueRecipientId, blocked.pending.previousPause);
+          }
           this.cancelRewindPending(blocked.pending);
           this.flash(`${this.providerName()} history and draft were restored.`, cx);
           return;
@@ -4296,6 +4323,51 @@ export default class HerdrChat extends View {
     });
   }
 
+  async saveBlockedRewindDraft(pending, draft = this.rewindDraftSnapshot()) {
+    const currentSessionFile = this.store.state.sessionFile ?? pending.oldSessionFile;
+    await this.rewindAliases.load();
+    const sessionFile = this.rewindAliases.resolve(pending.provider, currentSessionFile);
+    const scopeKey = rewindDraftScopeKey(pending.provider, sessionFile);
+    if (!scopeKey) throw new Error("the original rewind draft scope is unavailable");
+    const blocked = {
+      provider: pending.provider,
+      sessionFile,
+      originSessionFile: pending.oldSessionFile,
+      mode: pending.rewindMode ?? "exact",
+      beforeTurnId: pending.beforeTurnId,
+      expectedTurnIds: pending.expectedTurnIds,
+      snapshotTurnIds: pending.snapshotTurnIds,
+      keptAnchorIds: pending.keptAnchorIds ?? [],
+      originalDraft: pending.draft,
+      selectedImages: pending.selectedImageFiles ?? [],
+      expectedAttachmentCount: pending.expectedAttachmentCount ?? 0,
+      requiresAttachments: this.rewindRequiresAttachments,
+      recoveryId: pending.recoveryId ?? null,
+      pauseAdded: pending.pauseAdded === true,
+      previousPause: pending.previousPause ?? null,
+      previousRewindDraftActive: pending.previousRewindDraftActive === true,
+      previousRewindRequiresAttachments: pending.previousRewindRequiresAttachments === true,
+      contextReference: pending.contextReference ?? pending.preview?.context?.reference ?? null,
+      contextIncluded: pending.contextIncluded ?? pending.preview?.context?.included ?? null,
+      contextOmitted: pending.contextOmitted ?? pending.preview?.context?.omitted ?? null,
+    };
+    if (pending.recoveryId) {
+      const recoverySaved = await this.rewindAliases.saveRecoveryDraft(scopeKey, pending.recoveryId, pending.draft);
+      if (recoverySaved === false) throw new Error("the original unsent draft recovery could not be moved to the active session");
+    }
+    const saved = await this.rewindAliases.saveDraft(scopeKey, {
+      text: draft.text,
+      requiresAttachments: draft.requiresAttachments,
+      images: draft.images,
+      quotes: draft.quotes,
+      rewindBlocked: blocked,
+    });
+    if (saved === false) throw new Error("the draft store declined the blocked rewind checkpoint");
+    pending.blockedDraftScopeKey = scopeKey;
+    this.rewindDraftKey = scopeKey;
+    if (this.rewindBlocked?.pending === pending) this.rewindBlocked.sessionFile = sessionFile;
+  }
+
   restoreRewindDraft(scopeKey, token, cx) {
     if (token !== this.rewindDraftScopeToken || scopeKey !== this.rewindDraftKey) return;
     const saved = this.rewindAliases.draft(scopeKey);
@@ -4306,6 +4378,39 @@ export default class HerdrChat extends View {
       this.composer.restoreDraft(saved);
       this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
       if (this.rewindRequiresAttachments) this.flash("One or more original attachments still need to be added. The available files stay on the draft.", cx);
+    }
+    if (saved.rewindBlocked?.sessionFile && saved.rewindBlocked.provider === this.rewindProviderId()) {
+      const record = saved.rewindBlocked;
+      const pending = {
+        status: "blocked",
+        provider: record.provider,
+        oldSessionFile: record.originSessionFile ?? record.sessionFile,
+        rewindMode: record.mode,
+        beforeTurnId: record.beforeTurnId,
+        expectedTurnIds: record.expectedTurnIds,
+        snapshotTurnIds: record.snapshotTurnIds,
+        keptAnchorIds: record.keptAnchorIds,
+        draft: record.originalDraft,
+        preview: { text: saved.text, quotes: saved.quotes, requiresAttachments: record.requiresAttachments, context: { prefix: [] } },
+        selectedImageFiles: record.selectedImages,
+        expectedAttachmentCount: record.expectedAttachmentCount,
+        recoveryId: record.recoveryId,
+        pauseAdded: record.pauseAdded,
+        previousPause: record.previousPause,
+        previousRewindDraftActive: record.previousRewindDraftActive,
+        previousRewindRequiresAttachments: record.previousRewindRequiresAttachments,
+        contextReference: record.contextReference,
+        contextIncluded: record.contextIncluded,
+        contextOmitted: record.contextOmitted,
+        blockedDraftScopeKey: scopeKey,
+      };
+      this.rewindPending = pending;
+      this.rewindBlocked = {
+        sessionFile: record.sessionFile,
+        checking: false,
+        pending,
+      };
+      this.flash(`The previous rewind is unverified. Use /rewind to reload and verify history before sending.`, cx);
     }
     for (const draft of saved.recoveries ?? []) {
       if (this.composer.recoveries.some((entry) => entry.rewindRecoveryId === draft.id)) continue;
@@ -4320,11 +4425,22 @@ export default class HerdrChat extends View {
     const scopeKey = this.rewindDraftKey;
     if (!this.rewindDraftActive || !scopeKey) return;
     const draft = this.rewindDraftSnapshot();
-    const command = /^\/(?:new|resume)(?:\s|$)/i.test(draft.text.trim());
+    const trimmed = draft.text.trim();
+    const command = /^\/(?:new|resume)(?:\s|$)/i.test(trimmed)
+      || (this.rewindBlocked && /^\/rewind(?:\s|$)/i.test(trimmed));
     if (!command) this.rewindDraftLastSnapshot = draft;
     const token = this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
     cx?.timer?.after?.(250, (cx) => {
       if (token !== this.rewindDraftSaveToken || !this.rewindDraftActive || scopeKey !== this.rewindDraftKey) return;
+      if (this.rewindBlocked?.pending) {
+        if (command) return;
+        this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.saveBlockedRewindDraft(this.rewindBlocked.pending, draft)).catch((error) => {
+          this.log(`blocked rewind draft save failed: ${message(error)}`);
+          this.flash(`Could not save the blocked rewind draft: ${message(error)}`, cx);
+          cx.notify();
+        });
+        return;
+      }
       if (command) {
         const last = this.rewindDraftLastSnapshot;
         if (last) {
@@ -4734,6 +4850,10 @@ export default class HerdrChat extends View {
       images: attachments.images,
       quotes: pending.preview.quotes ?? [],
     });
+    if (pending.blockedDraftScopeKey && pending.blockedDraftScopeKey !== this.rewindDraftKey) {
+      const cleared = await this.rewindAliases.saveDraft(pending.blockedDraftScopeKey, { text: "", images: [], quotes: [] });
+      if (cleared === false) throw new Error("the old blocked rewind checkpoint could not be cleared");
+    }
     this.rewindBlocked = null;
     pending.status = "done";
     this.rewindPending = null;
@@ -4841,8 +4961,14 @@ export default class HerdrChat extends View {
         this.rewindDraftActive = true;
         this.rewindRequiresAttachments = attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments);
         this.composer.restoreDraft({ text: pending.preview.text, images: attachments?.images ?? [], quotes: pending.preview.quotes ?? [] });
+        let checkpointError = null;
+        try {
+          await this.saveBlockedRewindDraft(pending);
+        } catch (saveError) {
+          checkpointError = message(saveError);
+        }
         pending.status = "blocked";
-        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked; use /rewind to retry history verification. ${detail}`, cx);
+        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked; use /rewind to retry history verification. ${detail}${checkpointError ? ` The blocked draft checkpoint could not be saved: ${checkpointError}` : ""}`, cx);
         this.debug.mark();
         cx.notify();
       }

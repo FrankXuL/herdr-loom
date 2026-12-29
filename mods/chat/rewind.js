@@ -120,6 +120,52 @@ export function rewindImageDetails(value) {
 const emptyAliases = () => ({ version: 1, aliases: {}, drafts: {}, rewindHistory: {} });
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 
+function normalizeBlockedRewind(value) {
+  if (!isObject(value) || !["codex", "pi", "claude", "agy", "myflicker"].includes(value.provider)
+    || typeof value.sessionFile !== "string" || !value.sessionFile
+    || !["exact", "context"].includes(value.mode)
+    || typeof value.beforeTurnId !== "string" || !value.beforeTurnId) return null;
+  const ids = (items) => Array.isArray(items) && items.every((id) => typeof id === "string") ? [...items] : null;
+  const expectedTurnIds = ids(value.expectedTurnIds);
+  const snapshotTurnIds = ids(value.snapshotTurnIds);
+  if (!expectedTurnIds || !snapshotTurnIds || !isObject(value.originalDraft)) return null;
+  const originalDraft = normalizeComposerDraft({
+    text: value.originalDraft.text,
+    images: value.originalDraft.images,
+    quotes: value.originalDraft.quotes,
+  });
+  const selectedImages = normalizeComposerDraft({ images: value.selectedImages }).images;
+  const expectedAttachmentCount = Number.isSafeInteger(value.expectedAttachmentCount)
+    ? Math.max(0, Math.min(32, value.expectedAttachmentCount)) : 0;
+  const range = (entry) => isObject(entry) && Number.isSafeInteger(entry.count) && entry.count >= 0
+    && typeof entry.fromId === "string" && typeof entry.toId === "string"
+    ? { count: entry.count, fromId: entry.fromId, toId: entry.toId } : null;
+  return {
+    provider: value.provider,
+    sessionFile: value.sessionFile,
+    originSessionFile: typeof value.originSessionFile === "string" && value.originSessionFile ? value.originSessionFile : value.sessionFile,
+    mode: value.mode,
+    beforeTurnId: value.beforeTurnId,
+    expectedTurnIds,
+    snapshotTurnIds,
+    keptAnchorIds: ids(value.keptAnchorIds) ?? [],
+    originalDraft,
+    selectedImages,
+    expectedAttachmentCount,
+    requiresAttachments: value.requiresAttachments === true,
+    recoveryId: typeof value.recoveryId === "string" && value.recoveryId ? value.recoveryId : null,
+    pauseAdded: value.pauseAdded === true,
+    previousPause: isObject(value.previousPause) && typeof value.previousPause.status === "string"
+      ? { status: value.previousPause.status, reason: typeof value.previousPause.reason === "string" ? value.previousPause.reason : "" }
+      : null,
+    previousRewindDraftActive: value.previousRewindDraftActive === true,
+    previousRewindRequiresAttachments: value.previousRewindRequiresAttachments === true,
+    contextReference: typeof value.contextReference === "string" && value.contextReference.length <= 24_000 ? value.contextReference : null,
+    contextIncluded: range(value.contextIncluded),
+    contextOmitted: range(value.contextOmitted),
+  };
+}
+
 /** A correction draft belongs to one provider's canonical native conversation. */
 export function rewindDraftScopeKey(provider, sessionFile) {
   if (typeof provider !== "string" || !provider || typeof sessionFile !== "string" || !sessionFile) return null;
@@ -140,6 +186,7 @@ function normalizeComposerDraft(value) {
       pending: entry.pending === true,
     };
   }).filter(Boolean);
+  const rewindBlocked = normalizeBlockedRewind(draft.rewindBlocked);
   return {
     text: String(draft.text ?? "").slice(0, 256_000),
     ...(typeof draft.kind === "string" && draft.kind ? { kind: draft.kind } : {}),
@@ -148,6 +195,7 @@ function normalizeComposerDraft(value) {
     ...(typeof draft.sessionId === "string" && draft.sessionId ? { sessionId: draft.sessionId } : {}),
     images,
     quotes: Array.isArray(draft.quotes) ? draft.quotes.slice(0, 32).map(normalizeQuoteChip) : [],
+    ...(rewindBlocked ? { rewindBlocked } : {}),
   };
 }
 

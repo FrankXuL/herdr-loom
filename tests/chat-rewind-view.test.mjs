@@ -124,11 +124,11 @@ const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
   "View", "Picker", "div", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
-  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindImageDetails", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
+  "rewindPointRows", "rewindPreview", "rewindContextPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindImageDetails", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
 )(class {}, Picker, () => new FakeElement(), CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
   { codex: "Codex", pi: "Pi", claude: "Claude Code", agy: "Agy", myflicker: "MyFlicker" },
-  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindImageDetails, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
+  rewindPointRows, rewindPreview, rewindContextPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindImageDetails, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
   (value) => String(value ?? "").replace(/\s+/g, " ").trim(), (value) => String(value ?? "").split("/").at(-1),
   (count, unit) => `${count} ${count === 1 ? unit : `${unit}s`}`, () => "", (value) => value);
 
@@ -283,12 +283,12 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   return { chat, composer, queue, data, aliases, requests, admissions, flashes, attachCalls, historyReads, aliasLinks, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
 }
 
-async function bindReopenedSession(h) {
+async function bindReopenedSession(h, sessionFile = "/sessions/original.jsonl") {
   h.chat.afterState(h.cx);
   await h.settle();
   assert.equal(h.chat.rewindDraftKey, null, "a view without a native session has no rewind draft scope");
   assert.equal(h.composer.value, "", "saved rewind drafts wait until the native session file arrives");
-  h.data.state.sessionFile = "/sessions/original.jsonl";
+  h.data.state.sessionFile = sessionFile;
   h.chat.afterState(h.cx);
   await h.settle();
 }
@@ -303,7 +303,7 @@ test("/rewind opens a real turn Picker and cancel leaves the draft, history, and
   imagePoint.id = "picker-ref-4:4200~native%2Fturn-4";
   imagePoint.text = encodeRewindPointText({ text: source.text, reply: "answer 4", exact: false, requiresAttachments: true });
 
-  h.chat.send(h.cx);
+  h.chat.clientCommand("rewind", "", h.cx);
   await h.settle();
 
   assert.deepEqual(h.admissions, [], "/rewind is handled in the Chat View and never admitted as a model message");
@@ -423,7 +423,7 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
   };
   setImageTurn(2, 2200, ["/history/turn-2.png"]);
   setImageTurn(4, 4200, ["/history/turn-4-a.png", "/history/turn-4-b.png"]);
-  h.chat.send(h.cx);
+  h.chat.clientCommand("rewind", "", h.cx);
   await h.settle();
 
   const picker = h.chat.picker;
@@ -551,6 +551,199 @@ test("a blocked rewind can only verify the applied cut and keeps queued sends pa
     "/rewind retries history verification without reapplying the cut");
   assert.equal(h.admissions.length, 0);
   assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 1);
+});
+
+test("a blocked applied rewind survives restart as an unsendable selected draft until read-only verification", async () => {
+  const quote = { id: "answer:before", source: "Primary Agent", label: "Earlier context", text: "keep this quote" };
+  const imagePath = "/tmp/rewind-selected-but-missing.png";
+  const h = fixture({ initialText: "unsent original note", switchFailures: 2, attachFailures: [imagePath], quotePrompt: quote });
+  h.composer.quotes = [{ id: "answer:original", source: "Primary Agent", label: "Original quote", text: "original context" }];
+  const selectedPoint = h.originalPoints.find((point) => point.id.endsWith("native%2Fturn-4"));
+  selectedPoint.id += `#1:${encodeURIComponent(JSON.stringify([imagePath]))}`;
+  selectedPoint.text = encodeRewindPointText({ text: composeQuotedMessage("Continue", [quote]), reply: "answer 4", exact: false, requiresAttachments: true });
+  const originalRequest = h.chat.req;
+  h.chat.req = async (operation, args) => {
+    const result = await originalRequest(operation, args);
+    if (operation === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)) {
+      h.data.state.sessionFile = "/sessions/reverted-active.jsonl";
+    }
+    return result;
+  };
+  h.chat.clientCommand("rewind", "", h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked);
+  assert.equal(h.composer.value, "Continue");
+  assert.equal(h.composer.quotes[0]?.text, quote.text);
+
+  const reopened = fixture({
+    initialText: "", savedDraft: h.savedDraft(), sessionFile: null, attachFailures: [imagePath],
+    reboundRecipient: "primary:c-rewind-restarted-active",
+  });
+  const reopenedRequest = reopened.chat.req;
+  reopened.chat.req = async (operation, args) => {
+    if (operation === "send" && args?.text === CODEX_REWIND_LIST_CONTROL) return { disposition: "handled" };
+    if (operation === "fork_points") return { points: ["turn-3", "turn-2", "turn-1"].map((turn) => ({ id: `picker-${turn}~native%2F${turn}`, text: turn })) };
+    return reopenedRequest(operation, args);
+  };
+  await bindReopenedSession(reopened, "/sessions/reverted-active.jsonl");
+  assert.ok(reopened.chat.rewindBlocked, "the applied-but-unverified guard is restored on reopen");
+  assert.equal(reopened.composer.value, "Continue");
+  assert.equal(reopened.composer.quotes[0]?.text, quote.text);
+  reopened.chat.send(reopened.cx);
+  await reopened.settle();
+  assert.equal(reopened.admissions.length, 0, "restart cannot send the unverified correction into either history");
+
+  reopened.composer.set("/rewind");
+  reopened.chat.send(reopened.cx);
+  await reopened.settle();
+  assert.equal(reopened.chat.rewindBlocked, null, `${reopened.flashes.at(-1)} ${JSON.stringify(reopened.requests)}`);
+  assert.equal(reopened.composer.value, "Continue");
+  assert.equal(reopened.composer.quotes[0]?.text, quote.text);
+  assert.equal(reopened.composer.chips.length, 0);
+  assert.equal(reopened.chat.rewindRequiresAttachments, true);
+  assert.match(reopened.flashes.at(-1), /unavailable|need to be added/i);
+  assert.equal(reopened.savedDraft().recoveries[0].text, "unsent original note");
+  assert.equal(reopened.admissions.length, 0);
+});
+
+test("a blocked rewind that did not apply restores the original draft and clears its restart checkpoint", async () => {
+  const queued = { id: "queued-after-restart", text: "keep queued" };
+  const quote = { id: "original:quote", source: "Primary Agent", label: "Original", text: "original quote" };
+  const originalImage = { path: "/tmp/original-draft.png", size: { w: 400, h: 300 } };
+  const h = fixture({ queueItems: [queued], initialText: "unfinished original", applyFailureBeforeCut: true, switchFailures: 3 });
+  h.composer.chips = [originalImage];
+  h.composer.quotes = [quote];
+  h.queue.state.paused = { status: "stopped", reason: "user pause" };
+  h.chat.clientCommand("rewind", "", h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked);
+
+  const reopened = fixture({ initialText: "", savedDraft: h.savedDraft(), sessionFile: null, queueItems: [queued] });
+  const originalRequest = reopened.chat.req;
+  reopened.chat.req = async (operation, args) => {
+    if (operation === "send" && args?.text === CODEX_REWIND_LIST_CONTROL) return { disposition: "handled" };
+    if (operation === "fork_points") return { points: ["turn-6", "turn-5", "turn-4", "turn-3", "turn-2", "turn-1"].map((turn) => ({ id: `picker-${turn}~native%2F${turn}`, text: turn })) };
+    return originalRequest(operation, args);
+  };
+  await bindReopenedSession(reopened);
+  assert.ok(reopened.chat.rewindBlocked);
+  reopened.composer.set("/rewind");
+  reopened.chat.send(reopened.cx);
+  await reopened.settle();
+
+  assert.equal(reopened.chat.rewindBlocked, null);
+  assert.equal(reopened.composer.value, "unfinished original");
+  assert.deepEqual(reopened.composer.chips, [originalImage]);
+  assert.deepEqual(reopened.composer.quotes, [quote]);
+  assert.deepEqual(reopened.queue.state.paused, { status: "stopped", reason: "user pause" });
+  assert.deepEqual(reopened.queue.state.items, [queued]);
+  assert.equal(reopened.savedDraft().rewindBlocked, undefined);
+  assert.equal(reopened.admissions.length, 0);
+  assert.equal(reopened.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 0);
+});
+
+test("a restarted context rewind stays blocked when committed prefix differs from the saved bounded preview", async () => {
+  const h = fixture({ provider: "myflicker", capabilities: { myflickerRewind: true }, initialText: "unsent original", switchFailures: 2 });
+  const originalRequest = h.chat.req;
+  h.chat.req = async (operation, args) => {
+    const result = await originalRequest(operation, args);
+    if (operation === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX.replace("codex", "myflicker"))) {
+      h.data.state.sessionFile = "/sessions/myflicker-reverted-active.jsonl";
+    }
+    return result;
+  };
+  h.chat.clientCommand("rewind", "", h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked);
+
+  const reopened = fixture({ provider: "myflicker", capabilities: { myflickerRewind: true }, initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+  reopened.aliases.resolvedHistory = () => ({
+    sourcePath: "/sessions/original.jsonl", sourceId: "source", replacementId: "replacement",
+    beforeTurnId: "native/turn-4", mode: "context",
+    prefix: [{ id: "native/turn-3", text: "changed prior text", reply: "changed prior answer" }],
+  });
+  const reopenedRequest = reopened.chat.req;
+  reopened.chat.req = async (operation, args) => {
+    if (operation === "send" && args?.text === CODEX_REWIND_LIST_CONTROL.replace("codex", "myflicker")) return { disposition: "handled" };
+    if (operation === "fork_points") return { points: ["turn-3", "turn-2", "turn-1"].map((turn) => ({ id: `picker-${turn}~native%2F${turn}`, text: turn })) };
+    return reopenedRequest(operation, args);
+  };
+  await bindReopenedSession(reopened, "/sessions/myflicker-reverted-active.jsonl");
+  assert.ok(reopened.chat.rewindBlocked);
+  assert.equal(reopened.composer.value, "Continue");
+  reopened.composer.set("/rewind");
+  reopened.chat.send(reopened.cx);
+  await reopened.settle();
+  assert.ok(reopened.chat.rewindBlocked, "mismatched committed context cannot clear the send guard");
+  assert.equal(reopened.composer.value, "/rewind");
+  assert.equal(reopened.admissions.length, 0);
+  assert.match(reopened.flashes.at(-1), /does not match|no longer matches the verified preview/);
+});
+
+test("an in-memory context rewind retry uses the full preview and can finish after reconnect", async () => {
+  const replacement = "/sessions/myflicker-reverted-active.jsonl";
+  let aliasCommitted = false;
+  const h = fixture({
+    provider: "myflicker",
+    capabilities: { myflickerRewind: true },
+    initialText: "unsent original",
+    switchFailures: 2,
+    nextSessionFile: replacement,
+    reboundRecipient: "primary:c-rewind-context-retry",
+  });
+  h.aliases.resolve = (_provider, file) => aliasCommitted && file === "/sessions/original.jsonl" ? replacement : file;
+  h.aliases.resolvedHistory = (provider, reference) => {
+    const pending = h.chat.rewindPending;
+    return {
+      sourcePath: "/sessions/original.jsonl",
+      replacementPath: replacement,
+      beforeTurnId: pending?.beforeTurnId,
+      mode: "context",
+      prefix: pending?.preview?.context?.prefix ?? [],
+    };
+  };
+  const originalRequest = h.chat.req;
+  h.chat.req = async (operation, args, ...rest) => {
+    const result = await originalRequest(operation, args, ...rest);
+    if (operation === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX.replace("codex", "myflicker"))) {
+      aliasCommitted = true;
+    }
+    return result;
+  };
+  h.chat.clientCommand("rewind", "", h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked, "both apply-time switch attempts failed");
+  assert.equal(h.chat.rewindBlocked.sessionFile, replacement,
+    "the blocked checkpoint follows the Host-committed replacement alias");
+  assert.equal(h.savedDraft().rewindBlocked.originSessionFile, "/sessions/original.jsonl");
+  assert.equal(h.savedDraft().rewindBlocked.sessionFile, replacement,
+    "the saved retry target remains distinct from the native origin path");
+  assert.equal(Object.hasOwn(h.chat.rewindBlocked.pending, "contextReference"), false,
+    "the live pending rewind retains its full preview rather than the restart summary fields");
+
+  h.composer.set("/rewind");
+  h.chat.send(h.cx);
+  await h.settle();
+
+  assert.equal(h.chat.rewindBlocked, null, h.flashes.at(-1));
+  assert.equal(h.data.state.sessionFile, replacement);
+  assert.ok(h.requests.some(({ op, args }) => op === "switch_session" && args.path === replacement),
+    "retry switches to the freshly resolved canonical path");
+  assert.equal(h.composer.value, "Continue");
+  assert.match(h.flashes.at(-1), /Rewind complete/);
+  assert.equal(h.admissions.length, 0, "verification restores an editable draft without sending it");
 });
 
 test("blocked recovery restores the original draft when reloaded history is unchanged", async () => {

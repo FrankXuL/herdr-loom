@@ -194,6 +194,7 @@ export function menuView(menu, t, o) {
 export class Picker {
   constructor(kind, title, items, onChoose, {
     hint = null,
+    notice = null,
     scopes = null,
     empty = "Nothing matches",
     onQuery = null,
@@ -211,6 +212,7 @@ export class Picker {
     this.kind = kind;
     this.title = title;
     this.hint = hint;
+    this.notice = notice;
     this.scopes = scopes;
     this.empty = empty;
     this.onQuery = onQuery;
@@ -520,6 +522,7 @@ export class Picker {
       .when(Boolean(sub.subtitle), (e) => e.child(div().px(8).text_size(11).text_color(t.dim).child(sub.subtitle)))
       .when(Boolean(this.scopes), (e) => e.child(this.scopeTabs(t)))
       .child(buildInputWrap(Boolean(sub.searchable)))
+      .when(typeof sub.body === "function", (e) => e.child(sub.body(t)))
       .when(!this.loading && listNodes.length > 0, (e) => e.child(v_flex().gap(1).children(listNodes)))
       .when(this.loading || items.length === 0, (e) => e.child(div().px(8).py(8).text_size(12).text_color(t.dim).child(emptyLabel)))
       .when(Boolean(errorText), (e) => e.child(
@@ -599,6 +602,8 @@ export class Picker {
       .child(h_flex().px(6).pt(2).gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(this.title))
         .when(Boolean(this.hint), (e) => e.child(div().text_size(11).text_color(t.dim).child(this.hint)))
         .child(div().id("picker-close").flex_none().cursor_pointer().text_color(t.dim).on_click((_e, cx) => { cx.stop_propagation(); actions("herdrchat_escape", cx); }).child(icon("x", 12))))
+      .when(Boolean(this.notice), (e) => e.child(div().id("picker-notice").px(8).py(6).rounded(8)
+        .bg(alpha(t.background ?? t.surface, 0.55)).text_size(11).text_color(t.muted).whitespace_normal().child(this.notice)))
       .when(Boolean(this.scopes), (e) => e.child(this.scopeTabs(t)))
       .when(activeSections.length > 0, (e) => e.child(
         v_flex().id("picker-sections").gap(6).px(6).py(6).rounded(8)

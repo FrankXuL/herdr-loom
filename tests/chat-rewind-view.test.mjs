@@ -736,7 +736,6 @@ test("all five rewind entry points stay unavailable without their matching provi
     assert.equal(h.chat.rewindProviderId(), null, `${provider} has no active rewind wrapper`);
     assert.equal(h.chat.canRewindItem(target), false, `${provider} hover action is unavailable`);
     assert.equal(h.chat.openRewindForItem(target, h.cx), false);
-    h.chat.openRewindPicker(h.cx);
     h.chat.send(h.cx);
     await h.settle();
     assert.equal(h.requests.length, 0, `${provider} slash command sends no rewind control`);
@@ -1204,6 +1203,47 @@ test("confirmed Codex rewind restores the selected native image, not an ambiguou
   assert.equal(reopened.admissions.length, 1);
   assert.deepEqual(reopened.admissions[0].images.map(({ path }) => path), ["/attached/native-turn-4.png"]);
   assert.equal(reopened.admissions[0].images.length, 1, "the ordinary editable send carries the restored image once");
+});
+
+test("confirmed Pi rewind restores only its native embedded image and warns when the temporary copy is missing", async () => {
+  const nativeImagePath = "/tmp/herdr-chat-pi-rewind-images/native-turn-4.png";
+  const nativeImageRef = `#1:${encodeURIComponent(JSON.stringify([nativeImagePath]))}`;
+  for (const missing of [false, true]) {
+    const h = fixture({
+      provider: "pi", capabilities: { piRewind: true }, initialText: "",
+      attachFailures: missing ? [nativeImagePath] : [],
+    });
+    const point = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
+    point.id = `picker-ref-4:4200~native%2Fturn-4${nativeImageRef}`;
+    point.text = `Continue${rewindImageMarker("pi")}`;
+    h.chat.openRewindPicker(h.cx);
+    await h.settle();
+    const target = h.chat.picker.all.find((row) => row.turn === 4);
+    assert.equal(rewindImageDetails(target.value).imageCount, 1);
+    h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+    h.chat.picker.choose(0, h.cx, { via: "click" });
+    await h.settle();
+
+    if (missing) {
+      assert.deepEqual(h.composer.chips, []);
+      assert.equal(h.savedDraft().requiresAttachments, true);
+      assert.match(h.flashes.at(-1), /original attachments are unavailable/);
+      const reopened = fixture({ provider: "pi", capabilities: { piRewind: true }, initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+      await bindReopenedSession(reopened);
+      assert.match(reopened.flashes.at(-1), /original attachments still need to be added/);
+      assert.equal(reopened.composer.value, "Continue");
+    } else {
+      assert.deepEqual(h.attachCalls, [nativeImagePath]);
+      assert.deepEqual(h.composer.chips.map(({ path }) => path), ["/attached/native-turn-4.png"]);
+      assert.equal(h.savedDraft().requiresAttachments, false);
+      const reopened = fixture({ provider: "pi", capabilities: { piRewind: true }, initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+      await bindReopenedSession(reopened);
+      reopened.composer.set("corrected continuation");
+      reopened.chat.send(reopened.cx);
+      await reopened.settle();
+      assert.deepEqual(reopened.admissions[0].images.map(({ path }) => path), ["/attached/native-turn-4.png"]);
+    }
+  }
 });
 
 test("confirmed Agy exact replacement uses the Host-committed alias without rewriting the cutpoint", async () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, statSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
   enhancePiRewindAdapter,
 } from "../runtime/herdr-chat/host/pi-rewind.js";
 import registerPiRewindExtension from "../runtime/herdr-chat/host/pi-rewind-extension.mjs";
+import { rewindImageDetails } from "../mods/chat/rewind.js";
 
 function entry(id, parentId, role, text) {
   return {
@@ -41,6 +42,8 @@ function harness({
   onInternalPrompt = null,
   rewindCommand = "herdr-pi-rewind-00000000000000000000000000000001",
   enhance = true,
+  imageCacheDir,
+  temporaryImageTtlMs,
 } = {}) {
   const requests = [];
   let nextRef = 0;
@@ -87,7 +90,11 @@ function harness({
       return [{ name: rewindCommand ?? "", description: "internal" }, { name: "help", description: "Help" }];
     },
   };
-  if (enhance) enhancePiRewindAdapter(adapter, { createRef: () => String(++nextRef).padStart(32, "0") });
+  if (enhance) enhancePiRewindAdapter(adapter, {
+    createRef: () => String(++nextRef).padStart(32, "0"),
+    ...(imageCacheDir ? { imageCacheDir } : {}),
+    ...(temporaryImageTtlMs ? { temporaryImageTtlMs } : {}),
+  });
   return { adapter, requests, entries: () => sessionEntries, replaceEntries: (next) => { sessionEntries = [...next]; } };
 }
 
@@ -149,9 +156,94 @@ test("repeated Pi inputs keep distinct native refs and image-bearing entries car
 
   assert.equal(points.length, 2);
   assert.notEqual(points[0].id, points[1].id);
-  assert.equal(points[0].id, "00000000000000000000000000000001~user-2");
+  assert.equal(points[0].id, "00000000000000000000000000000001~user-2#1:%5B%5D");
   assert.equal(points[1].id, "00000000000000000000000000000002~user-1");
   assert.equal(points[0].text, `Continue${PI_REWIND_IMAGE_MARKER}`);
+});
+
+test("Pi materializes only the confirmed native image after verifying its exact entry", async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "herdr-pi-rewind-images-"));
+  const imageCacheDir = path.join(tempRoot, "cache");
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const png = Buffer.from("synthetic verified Pi image");
+  const imageContent = (data) => [{ type: "text", text: "inspect" }, { type: "image", data: data.toString("base64"), mimeType: "image/png" }];
+  const user1 = entry("user-1", "session-1", "user", "kept image");
+  user1.message.content = imageContent(Buffer.from("kept image bytes"));
+  const user2 = entry("user-2", "assistant-1", "user", "Continue");
+  user2.message.content = imageContent(png);
+  user2.message.content.push({ type: "image", data: "not-base64!", mimeType: "image/png" });
+  const { adapter } = harness({
+    entries: [
+      { type: "session", id: "session-1", parentId: null },
+      user1,
+      entry("assistant-1", "user-1", "assistant", "reply one"),
+      user2,
+      entry("assistant-2", "user-2", "assistant", "reply two"),
+    ],
+    forkMessages: [{ entryId: "user-2", text: "Continue" }, { entryId: "user-1", text: "kept image" }],
+    imageCacheDir,
+    temporaryImageTtlMs: 50,
+    onInternalPrompt: async ({ message }, liveEntries) => {
+      const match = /^\/herdr-pi-rewind-[a-f\d]{32} ([^ ]+) ([^ ]+)$/iu.exec(message);
+      assert.ok(match);
+      const operationId = decodeURIComponent(match[1]);
+      const targetId = decodeURIComponent(match[2]);
+      const target = liveEntries.find((item) => item.id === targetId);
+      liveEntries.push({ type: "custom", id: `marker-${operationId}`, parentId: target.parentId,
+        customType: "herdr-pi-rewind", data: { operationId, targetId } });
+    },
+  });
+
+  await adapter.start();
+  await adapter.prompt({ text: PI_REWIND_LIST_CONTROL, images: [] });
+  const points = await adapter.forkPoints();
+  const selected = points.find((point) => decodeURIComponent(point.id.slice(point.id.indexOf("~") + 1).split("#")[0]) === "user-2");
+  const unselected = points.find((point) => decodeURIComponent(point.id.slice(point.id.indexOf("~") + 1).split("#")[0]) === "user-1");
+  const selectedFile = rewindImageDetails(selected.id).imageFiles[0].path;
+  const unselectedFile = rewindImageDetails(unselected.id).imageFiles[0].path;
+  assert.equal(rewindImageDetails(selected.id).imageCount, 2);
+  assert.equal(rewindImageDetails(selected.id).imageFiles.length, 1, "only the decodable embedded block gets a temporary path");
+  assert.equal(existsSync(selectedFile), false, "listing allocates only an opaque path and writes no image file");
+  assert.equal(existsSync(imageCacheDir), false, "listing does not create a cache directory");
+  assert.equal(existsSync(unselectedFile), false);
+
+  await adapter.prompt({ text: `${PI_REWIND_CONTROL_PREFIX}${selected.id}`, images: [] });
+  assert.equal(existsSync(selectedFile), true);
+  assert.equal(existsSync(unselectedFile), false, "unselected native images are never materialized");
+  assert.deepEqual(await readFile(selectedFile), png);
+  assert.equal(statSync(imageCacheDir).mode & 0o777, 0o700);
+  assert.equal(statSync(selectedFile).mode & 0o777, 0o600);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(existsSync(selectedFile), false, "the unreferenced local copy is removed by its short timer");
+});
+
+test("Pi rewind without an embedded image never touches the temporary image cache", async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "herdr-pi-rewind-empty-"));
+  const imageCacheDir = path.join(tempRoot, "cache");
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const { adapter } = harness({
+    entries: [
+      { type: "session", id: "session-1", parentId: null },
+      entry("user-1", "session-1", "user", "text only"),
+      entry("assistant-1", "user-1", "assistant", "reply"),
+    ],
+    forkMessages: [{ entryId: "user-1", text: "text only" }],
+    imageCacheDir,
+    onInternalPrompt: async ({ message }, liveEntries) => {
+      const [, operationId, targetId] = /^\/herdr-pi-rewind-[a-f\d]{32} ([^ ]+) ([^ ]+)$/iu.exec(message);
+      const target = liveEntries.find((item) => item.id === decodeURIComponent(targetId));
+      liveEntries.push({ type: "custom", id: `marker-${operationId}`, parentId: target.parentId,
+        customType: "herdr-pi-rewind", data: { operationId, targetId: target.id } });
+    },
+  });
+
+  await adapter.start();
+  await adapter.prompt({ text: PI_REWIND_LIST_CONTROL, images: [] });
+  const [point] = await adapter.forkPoints();
+  assert.equal(rewindImageDetails(point.id), null);
+  assert.equal(existsSync(imageCacheDir), false);
+  await adapter.prompt({ text: `${PI_REWIND_CONTROL_PREFIX}${point.id}`, images: [] });
+  assert.equal(existsSync(imageCacheDir), false);
 });
 
 test("a confirmed Pi rewind navigates to the selected input and verifies its persisted active path", async () => {

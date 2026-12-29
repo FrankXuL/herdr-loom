@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import { chmod, lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 // NUL keeps Host control messages outside Pi's command and model paths.
@@ -56,10 +59,25 @@ function sameIds(left, right) {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
-function hasImageContent(entry) {
+function imageContent(entry) {
   const content = entry?.message?.content;
-  return Array.isArray(content) && content.some((part) => part && typeof part === "object"
-    && ["image", "input_image", "image_url"].includes(part.type));
+  return Array.isArray(content) ? content.filter((part) => part && typeof part === "object"
+    && ["image", "input_image", "image_url"].includes(part.type)) : [];
+}
+
+function usableImageData(part) {
+  if (typeof part?.data !== "string" || !part.data || part.data.length > 32 * 1024 * 1024
+    || !/^[A-Za-z0-9+/]+={0,2}$/u.test(part.data)) return false;
+  return ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(part.mimeType);
+}
+
+function imageExtension(mimeType) {
+  return ({ "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" })[mimeType] ?? null;
+}
+
+function sameImageContent(left, right) {
+  return left.length === right.length && left.every((part, index) => part.type === right[index]?.type
+    && part.mimeType === right[index]?.mimeType && part.data === right[index]?.data);
 }
 
 function messageTimestampMs(entry) {
@@ -68,7 +86,11 @@ function messageTimestampMs(entry) {
 }
 
 /** Add Pi's persistent active-path rewind without changing the bundled Host. */
-export function enhancePiRewindAdapter(adapter, { createRef = () => randomUUID().replaceAll("-", "") } = {}) {
+export function enhancePiRewindAdapter(adapter, {
+  createRef = () => randomUUID().replaceAll("-", ""),
+  imageCacheDir = join(tmpdir(), "herdr-chat-pi-rewind-images"),
+  temporaryImageTtlMs = 120_000,
+} = {}) {
   if (!adapter || typeof adapter.prompt !== "function" || typeof adapter.forkPoints !== "function"
     || typeof adapter.fork !== "function" || !adapter.opts || typeof adapter.opts !== "object") return adapter;
   if (adapter.herdrPiRewind) return adapter;
@@ -157,10 +179,20 @@ export function enhancePiRewindAdapter(adapter, { createRef = () => randomUUID()
         throw new Error("Pi rewind could not create a unique selection reference");
       }
       const timestampMs = messageTimestampMs(entry);
-      const id = `${ref}${timestampMs === null ? "" : `:${timestampMs}`}~${encodeURIComponent(point.id)}`;
-      selected.set(id, { ref, sessionFile, entryId: point.id, snapshotIds });
+      const images = imageContent(entry);
+      const imageFiles = images.flatMap((part) => {
+        const extension = imageExtension(part.mimeType);
+        return usableImageData(part) && extension
+          ? [{ path: resolve(imageCacheDir, `${randomUUID().replaceAll("-", "")}${extension}`) }]
+          : [];
+      });
+      const imageRef = images.length
+        ? `#${images.length}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}`
+        : "";
+      const id = `${ref}${timestampMs === null ? "" : `:${timestampMs}`}~${encodeURIComponent(point.id).replaceAll("~", "%7E")}${imageRef}`;
+      selected.set(id, { ref, sessionFile, entryId: point.id, snapshotIds, images, imageFiles });
       const text = String(point.text ?? "");
-      points.push({ ...point, id, text: `${text}${hasImageContent(entry) ? PI_REWIND_IMAGE_MARKER : ""}` });
+      points.push({ id, text: `${text}${images.length ? PI_REWIND_IMAGE_MARKER : ""}` });
     }
     return points;
   };
@@ -195,6 +227,9 @@ export function enhancePiRewindAdapter(adapter, { createRef = () => randomUUID()
     if (targetIndex < 0 || target?.type !== "message" || target.message?.role !== "user") {
       throw new Error("The Pi rewind point is no longer an active user message");
     }
+    if (!sameImageContent(imageContent(target), selection.images)) {
+      throw new Error("The Pi history changed; load the rewind list again");
+    }
 
     if (!extensionCommand || adapter.capabilities?.piRewind !== true) {
       throw new Error("Pi rewind is unavailable because its native extension is not loaded");
@@ -222,6 +257,31 @@ export function enhancePiRewindAdapter(adapter, { createRef = () => randomUUID()
         }
         verifiedPath = { sessionFile: selection.sessionFile, ids: actualIds };
         needsReload = false;
+        if (selection.imageFiles.length) {
+          let cacheReady = false;
+          try {
+            try { await mkdir(imageCacheDir, { mode: 0o700 }); }
+            catch (error) { if (error?.code !== "EEXIST") throw error; }
+            const directory = await lstat(imageCacheDir);
+            if (!directory.isDirectory() || directory.isSymbolicLink()
+              || (typeof process.getuid === "function" && directory.uid !== process.getuid())) throw new Error("Pi rewind image cache is not private");
+            await chmod(imageCacheDir, 0o700);
+            cacheReady = true;
+          } catch {}
+          if (cacheReady) for (let index = 0; index < selection.imageFiles.length; index++) {
+            const file = selection.imageFiles[index];
+            const image = selection.images.filter(usableImageData)[index];
+            try {
+              await writeFile(file.path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
+              const timer = setTimeout(() => {
+                unlink(file.path).catch(() => {});
+              }, temporaryImageTtlMs);
+              timer.unref?.();
+            } catch (error) {
+              if (error?.code !== "EEXIST") await unlink(file.path).catch(() => {});
+            }
+          }
+        }
         return { disposition: "handled" };
       } catch (error) {
         needsReload = true;

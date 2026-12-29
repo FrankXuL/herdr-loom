@@ -43,7 +43,7 @@ function extractMethod(name) {
 
 const mainMethods = new Function(
   "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "providerId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "providerId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "persistRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
 )(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex");
 
 let nextViewId = 0;
@@ -143,6 +143,12 @@ test("a rewind correction stays with its native session across /new and restores
   await cx.flush();
   assert.equal(view.composer.value, "edit the rewound turn");
   assert.equal(view.rewindDraftActive, true);
+
+  view.composer.value = "/new";
+  const persistCx = { notify() {}, timer: { after(_ms, callback) { callback(persistCx); return { cancel() {} }; } } };
+  view.persistRewindDraft(persistCx);
+  await view.rewindDraftSaving;
+  assert.equal(aliases.draft(originalKey).text, "edit the rewound turn", "the /new command does not replace the saved correction");
 
   view.syncRewindDraftScope("/sessions/new.jsonl", cx);
   await cx.flush();

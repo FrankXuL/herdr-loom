@@ -5,6 +5,8 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveRewindSession } from "../chat/rewind.js";
+import { readRewindAliases } from "../wb-history/history-cli.mjs";
 import { readHerdrLayout, runWithInput } from "../wb-session-restore/state-cli.mjs";
 import { providerForTerminal, providerSessionId } from "../wb-session-restore/state.js";
 
@@ -572,9 +574,10 @@ export async function searchLive({
   return unique.map(cleanRow);
 }
 
-function exactMatch(row, provider, sessionId, sessionRef) {
+function exactMatch(row, provider, sessionId, sessionRef, aliases) {
   if (!row.provider || row.provider !== provider) return false;
-  return Boolean((sessionId && row.sessionId === sessionId) || (sessionRef && row.sessionRef === sessionRef));
+  const rowRef = row.sessionRef ? resolveRewindSession(aliases, provider, row.sessionRef) : null;
+  return Boolean((sessionId && row.sessionId === sessionId) || (sessionRef && rowRef === sessionRef));
 }
 
 /** Find one currently live terminal by a provider's stable session id or reference. */
@@ -594,6 +597,8 @@ export async function findLiveExact({
   const root = path.resolve(String(appHome));
   const providers = await providerRecords(root);
   const requestedProvider = normalizeProvider(rawProvider, providers);
+  const rewindAliases = await readRewindAliases(root);
+  const resolvedWantedRef = wantedRef ? resolveRewindSession(rewindAliases, requestedProvider, wantedRef) : null;
   const parallel = clamp(concurrency, 1, 12, MAX_CONCURRENCY);
   const rows = await collectRows({
     env,
@@ -604,14 +609,20 @@ export async function findLiveExact({
     stateCliFallback: true,
     providerFilter: requestedProvider,
   });
-  const matches = rows.filter(({ row }) => exactMatch(row, requestedProvider, wantedId, wantedRef));
+  const matches = rows.filter(({ row }) => exactMatch(row, requestedProvider, wantedId, resolvedWantedRef, rewindAliases));
   if (!matches.length) return [];
   const selected = matches.map(({ row }) => row).sort((a, b) => {
     if (a.isChat !== b.isChat) return a.isChat ? -1 : 1;
-    const aRef = wantedRef && a.sessionRef === wantedRef ? 1 : 0;
-    const bRef = wantedRef && b.sessionRef === wantedRef ? 1 : 0;
+    const aRef = resolvedWantedRef && resolveRewindSession(rewindAliases, requestedProvider, a.sessionRef) === resolvedWantedRef ? 1 : 0;
+    const bRef = resolvedWantedRef && resolveRewindSession(rewindAliases, requestedProvider, b.sessionRef) === resolvedWantedRef ? 1 : 0;
     if (aRef !== bRef) return bRef - aRef;
     return compareRows(a, b, "");
   })[0];
-  return [cleanRow({ ...selected, snippet: "", output: "" })];
+  const selectedRef = selected.sessionRef ? resolveRewindSession(rewindAliases, requestedProvider, selected.sessionRef) : null;
+  return [cleanRow({
+    ...selected,
+    ...(selectedRef ? { sessionRef: selectedRef, ...(selected.sessionFile ? { sessionFile: selectedRef } : {}) } : {}),
+    snippet: "",
+    output: "",
+  })];
 }

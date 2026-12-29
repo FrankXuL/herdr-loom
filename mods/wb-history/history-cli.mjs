@@ -11,6 +11,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { groupFileName, normalizeGroupSnapshot } from "../chat/groups.js";
 import { stripGroupContext } from "../chat/group-context.js";
+import { REWIND_SESSION_ALIASES_FILE, resolveRewindSession } from "../chat/rewind.js";
 
 const execFile = promisify(nodeExecFile);
 const HISTORY_DRIVERS = new Set(["claude-jsonl", "codex-jsonl", "agy-jsonl", "pi-jsonl", "myflicker-jsonl"]);
@@ -40,6 +41,34 @@ async function providerContext(appHome = defaultAppHome()) {
     providerModule("history-paths", appHome),
   ]);
   return { appHome, providers: registry.providerStatuses({ appHome }), paths };
+}
+
+export async function readRewindAliases(appHome = defaultAppHome()) {
+  try {
+    const raw = await fs.readFile(path.join(appHome, "data", "herdr-chat", REWIND_SESSION_ALIASES_FILE), "utf8");
+    const parsed = json(raw);
+    if (!object(parsed) || parsed.version !== 1 || !object(parsed.aliases)) {
+      throw new Error("The rewind session map has an unsupported format");
+    }
+    return parsed;
+  } catch (error) {
+    if (error?.code === "ENOENT") return { version: 1, aliases: {} };
+    throw error;
+  }
+}
+
+export function rewindTargets(aliases, provider) {
+  const map = aliases?.aliases?.[provider];
+  if (!object(map)) return new Set();
+  return new Set(Object.values(map)
+    .filter((reference) => typeof reference === "string" && reference)
+    .map((reference) => resolveRewindSession(aliases, provider, reference)));
+}
+
+function rewindSources(aliases, provider, target) {
+  const map = aliases?.aliases?.[provider];
+  if (!object(map)) return [];
+  return Object.keys(map).filter((reference) => resolveRewindSession(aliases, provider, reference) === target);
 }
 
 function historyProviders(providers) {
@@ -137,7 +166,7 @@ function makeTurnCollector(retain) {
     turns,
     get messageCount() { return messageCount; },
     get firstMessage() { return firstMessage; },
-    add(role, rawText, key = null) {
+    add(role, rawText, key = null, turnId = null) {
       const text = String(rawText ?? "").trim();
       if (!text) return;
       if (key && seen.has(key)) {
@@ -145,7 +174,7 @@ function makeTurnCollector(retain) {
         if (existing) existing.text = mergeAssistantText(existing.text, text);
         return;
       }
-      const item = { role, text, key };
+      const item = { role, text, key, ...(typeof turnId === "string" && turnId ? { turnId } : {}) };
       if (key) seen.set(key, retain > 0 ? item : null);
       if (role === "user" && !firstMessage) firstMessage = text;
       messageCount++;
@@ -188,7 +217,8 @@ export function encodeClaudeProject(cwd) {
   return encoded;
 }
 
-async function* jsonl(file) {
+async function* jsonl(file, onReadFile = null) {
+  onReadFile?.(file);
   const input = createReadStream(file, { encoding: "utf8" });
   const lines = createInterface({ input, crlfDelay: Infinity });
   try {
@@ -289,17 +319,27 @@ function codexUserTurn(value, metadata) {
   return text ? { role: "user", text, ...metadata } : null;
 }
 
-async function readCodex(file, retain) {
+async function readCodex(file, retain, onReadFile = null) {
   const collector = makeTurnCollector(retain);
   let cwd = null;
   let title = null;
+  let id = null;
   const turns = [];
+  const turnIds = [];
+  const seenTurnIds = new Set();
   let hasUserEvents = false;
-  for await (const row of jsonl(file)) {
+  for await (const row of jsonl(file, onReadFile)) {
     if (row.type === "session_meta") {
       const payload = object(row.payload) ?? {};
       if (!cwd && typeof payload.cwd === "string") cwd = payload.cwd;
+      id ??= typeof payload.id === "string" && payload.id ? payload.id : null;
       title = title ?? payload.name ?? payload.title ?? null;
+    }
+    const payload = object(row.payload) ?? {};
+    const rowTurnId = payload.turn_id ?? row.turn_id;
+    if (typeof rowTurnId === "string" && rowTurnId && !seenTurnIds.has(rowTurnId)) {
+      seenTurnIds.add(rowTurnId);
+      turnIds.push(rowTurnId);
     }
     const turn = parseCodexTurn(row);
     if (!turn) continue;
@@ -308,9 +348,71 @@ async function readCodex(file, retain) {
   }
   for (const turn of turns) {
     if (turn.role === "user" && hasUserEvents && turn.source !== "event") continue;
-    collector.add(turn.role, turn.text, turn.key);
+    collector.add(turn.role, turn.text, turn.key, turn.turnId);
   }
-  return { ...collector, title: typeof title === "string" && title.trim() ? title.trim() : null, cwd };
+  return { ...collector, id, title: typeof title === "string" && title.trim() ? title.trim() : null, cwd, turnIds };
+}
+
+function mergeCodexTurnLists(...lists) {
+  const output = [];
+  const keyed = new Map();
+  for (const turns of lists) {
+    for (const turn of turns) {
+      const key = typeof turn.turnId === "string" && turn.turnId ? `${turn.turnId}\u0000${turn.role}` : null;
+      const existing = key ? keyed.get(key) : null;
+      if (existing) {
+        if (turn.role === "assistant") existing.text = mergeAssistantText(existing.text, turn.text);
+        continue;
+      }
+      const item = { ...turn };
+      output.push(item);
+      if (key) keyed.set(key, item);
+    }
+  }
+  return output;
+}
+
+async function readCodexVisible(file, aliases, retain, visiting = new Set(), onReadFile = null) {
+  const metadata = object(aliases?.rewindHistory?.codex?.[file]);
+  if (!metadata) return readCodex(file, retain, onReadFile);
+  const current = await readCodex(file, Number.MAX_SAFE_INTEGER, onReadFile);
+  let source = null;
+  let prefix = [];
+  let prefixTurnIds = [];
+  let historyValid = false;
+  const sourcePath = typeof metadata?.sourcePath === "string" ? metadata.sourcePath : null;
+  const beforeTurnId = typeof metadata?.beforeTurnId === "string" ? metadata.beforeTurnId : null;
+  if (sourcePath && beforeTurnId && !visiting.has(file) && !visiting.has(sourcePath)) {
+    const nextVisiting = new Set(visiting).add(file);
+    source = await readCodexVisible(sourcePath, aliases, Number.MAX_SAFE_INTEGER, nextVisiting, onReadFile);
+    const anchor = source.turnIds.indexOf(beforeTurnId);
+    if (source.historyValid !== false && anchor >= 0) {
+      prefixTurnIds = source.turnIds.slice(0, anchor);
+      const retained = new Set(prefixTurnIds);
+      prefix = source.turns.filter((turn) => retained.has(turn.turnId));
+      historyValid = true;
+    }
+  }
+  const visibleTurns = mergeCodexTurnLists(prefix, current.turns);
+  const visibleTurnIds = [...new Set([...prefixTurnIds, ...current.turnIds])];
+  const collector = makeTurnCollector(retain);
+  for (const turn of visibleTurns) {
+    const key = turn.key ?? (turn.turnId ? `codex:${turn.role}:${turn.turnId}` : null);
+    collector.add(turn.role, turn.text, key, turn.turnId);
+  }
+  return {
+    ...collector,
+    id: current.id ?? source?.id ?? codexIdFromPath(file),
+    title: metadata ? null : current.title ?? null,
+    cwd: current.cwd ?? source?.cwd ?? null,
+    turnIds: visibleTurnIds,
+    historyValid,
+  };
+}
+
+/** Read the visible Codex transcript at a canonical path, reconstructing exact retained turn prefixes. */
+export async function readCodexVisibleSession(ref, aliases = null, retain = 0, onReadFile = null) {
+  return readCodexVisible(ref, aliases, retain, new Set(), onReadFile);
 }
 
 function isCodexSubagentMeta(payload) {
@@ -331,11 +433,12 @@ async function readCodexMeta(file) {
     if (row.type !== "session_meta") continue;
     const payload = object(row.payload) ?? {};
     return {
+      id: typeof payload.id === "string" && payload.id ? payload.id : null,
       cwd: typeof payload.cwd === "string" ? payload.cwd : null,
       subagent: isCodexSubagentMeta(payload),
     };
   }
-  return { cwd: null, subagent: false };
+  return { id: null, cwd: null, subagent: false };
 }
 
 function stripAgyUserRequest(text) {
@@ -561,28 +664,65 @@ function codexIdFromPath(file) {
   return /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(file)?.[1] ?? null;
 }
 
-async function listCodex(cwd, sessionsRoot, provider = "codex") {
+async function listCodex(cwd, sessionsRoot, provider = "codex", aliases = null) {
   const codexRoot = path.dirname(sessionsRoot);
   const [index, files] = await Promise.all([readCodexIndex(codexRoot), findCodexRollouts(sessionsRoot)]);
+  const targets = rewindTargets(aliases, provider);
+  const fileRefs = new Set(files.map((file) => path.resolve(file)));
   const sessions = [];
   for (const sessionRef of files) {
+    if (resolveRewindSession(aliases, provider, sessionRef) !== sessionRef) continue;
     const id = codexIdFromPath(sessionRef);
     if (!id) continue;
     const meta = await readCodexMeta(sessionRef);
     if (meta.subagent || !meta.cwd || !await sameCwd(meta.cwd, cwd)) continue;
-    const data = await readCodex(sessionRef, 0);
-    const indexed = index.get(id);
+    const data = await readCodexVisibleSession(sessionRef, aliases, 0);
+    const sessionId = data.id ?? meta.id ?? id;
+    const rewindAlias = targets.has(sessionRef);
+    const indexed = rewindAlias ? null : index.get(sessionId) ?? index.get(id);
     const mtime = await statUpdatedAt(sessionRef);
     sessions.push({
-      id,
+      id: sessionId,
       provider,
       cwd,
-      title: data.title ?? indexed?.title ?? null,
+      title: rewindAlias ? null : data.title ?? indexed?.title ?? null,
       firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
-      updatedAt: Math.max(indexed?.updatedAt ?? 0, mtime),
+      updatedAt: rewindAlias ? mtime : Math.max(indexed?.updatedAt ?? 0, mtime),
       messageCount: data.messageCount,
       sessionRef,
+      rewindAlias,
     });
+  }
+  const aliasMap = aliases?.aliases?.[provider];
+  if (object(aliasMap)) {
+    const sessionRoot = path.resolve(sessionsRoot);
+    const emitted = new Set(sessions.map((session) => path.resolve(session.sessionRef)));
+    for (const sourceRef of Object.keys(aliasMap)) {
+      const sessionRef = resolveRewindSession(aliases, provider, sourceRef);
+      const source = path.resolve(sourceRef);
+      const target = path.resolve(sessionRef);
+      const relativeSource = path.relative(sessionRoot, source);
+      if (target === source || fileRefs.has(target) || emitted.has(target) || !fileRefs.has(source)
+        || !relativeSource || relativeSource === ".." || relativeSource.startsWith(`..${path.sep}`) || path.isAbsolute(relativeSource)) continue;
+      const meta = await readCodexMeta(sourceRef);
+      const data = await readCodexVisibleSession(sessionRef, aliases, 0);
+      const sessionCwd = data.cwd ?? meta.cwd;
+      if (meta.subagent || !sessionCwd || !await sameCwd(sessionCwd, cwd)) continue;
+      const id = meta.id ?? data.id ?? codexIdFromPath(sourceRef) ?? codexIdFromPath(sessionRef);
+      if (!id) continue;
+      sessions.push({
+        id,
+        provider,
+        cwd,
+        title: null,
+        firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
+        updatedAt: await statUpdatedAt(sourceRef),
+        messageCount: data.messageCount,
+        sessionRef,
+        rewindAlias: true,
+      });
+      emitted.add(target);
+    }
   }
   return sessions;
 }
@@ -1035,10 +1175,11 @@ async function suppressedSession(suppressed) {
   };
 }
 
-function sessionMatchesQuery(session, query) {
+function sessionMatchesQuery(session, query, aliasRefs = []) {
   if (!query) return true;
   const needle = query.toLocaleLowerCase();
   return [session.id, session.provider, session.cwd, session.title, session.firstMessage, session.sessionRef, session.body,
+    ...aliasRefs,
     ...(session.members ?? []).map((member) => member.label)]
     .some((value) => String(value ?? "").toLocaleLowerCase().includes(needle));
 }
@@ -1049,6 +1190,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
   const kind = normalizeProvider(provider);
   const max = Number(limit);
   if (!Number.isSafeInteger(max) || max < 1) throw new Error("--limit must be a positive integer");
+  const aliases = await readRewindAliases(appHome);
   const context = registryContext ?? await providerContext(appHome);
   const records = historyProviders(context.providers);
   const selected = kind === GROUP_PROVIDER ? [] : kind === "all" ? records : records.filter((record) => record.id === kind);
@@ -1060,7 +1202,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
       const root = roots[0];
       const driver = record.history.driver;
       if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id);
-      if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id);
+      if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id, aliases);
       if (driver === "agy-jsonl") {
         const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
         return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
@@ -1076,11 +1218,15 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
     })),
   ]);
   const hidden = await suppressedSession(groupData.suppressed);
+  const targets = new Map(records.map((record) => [record.id, rewindTargets(aliases, record.id)]));
   const needle = String(query ?? "").trim();
   const sessions = [];
   for (const session of results.flat()) {
-    if (isEmptySession(session) || await hidden(session)) continue;
-    if (sessionMatchesQuery(session, needle)) sessions.push(session);
+    const canonical = resolveRewindSession(aliases, session.provider, session.sessionRef);
+    if (canonical !== session.sessionRef || await hidden(session)) continue;
+    const rewindAlias = session.rewindAlias === true || targets.get(session.provider)?.has(session.sessionRef) === true;
+    if (isEmptySession(session) && !rewindAlias) continue;
+    if (sessionMatchesQuery(session, needle, rewindSources(aliases, session.provider, session.sessionRef))) sessions.push(session);
   }
   if (kind === "all" || kind === GROUP_PROVIDER) {
     for (const row of await groupRows(groupData.groups, normalizedCwd)) {
@@ -1088,6 +1234,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
     }
   }
   return sessions
+    .map(({ rewindAlias, ...session }) => session)
     .sort((a, b) => b.updatedAt - a.updatedAt || a.provider.localeCompare(b.provider)
       || String(a.id ?? a.sessionRef ?? "").localeCompare(String(b.id ?? b.sessionRef ?? "")))
     .slice(0, max);
@@ -1187,18 +1334,20 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
   const context = registryContext ?? await providerContext(appHome);
   const record = historyProviders(context.providers).find((item) => item.id === kind);
   if (!record) throw new Error(`preview requires a provider with a supported history driver: ${kind}`);
+  const aliases = await readRewindAliases(appHome);
+  const resolvedRef = resolveRewindSession(aliases, kind, ref);
   const driver = record.history.driver;
-  let transcript = ref;
+  let transcript = resolvedRef;
   let agySource = null;
   if (driver === "agy-jsonl") {
-    agySource = await agyPreviewPath(ref, home, env, historyRoot(record, { home, env }));
+    agySource = await agyPreviewPath(resolvedRef, home, env, historyRoot(record, { home, env }));
     transcript = agySource?.transcript ?? null;
   }
   let visible = [];
   if (transcript) {
     let data = null;
     if (driver === "claude-jsonl") data = await readClaude(transcript, count);
-    else if (driver === "codex-jsonl") data = await readCodex(transcript, count);
+    else if (driver === "codex-jsonl") data = await readCodexVisibleSession(transcript, aliases, count);
     else if (driver === "agy-jsonl") data = await readAgy(transcript, count);
     else if (driver === "pi-jsonl") data = await readPi(transcript, count);
     else if (driver === "myflicker-jsonl") data = await readMyFlicker(transcript, count);

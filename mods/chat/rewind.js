@@ -489,15 +489,17 @@ export class RewindSessionAliases {
     return this.saveDraft(chatId, { text: "", requiresAttachments: false });
   }
 
-  async link(provider, from, to, metadata = null) {
+  async link(provider, from, to, metadata = null, onCommit = null) {
     if (!this.loaded) await this.load();
     for (let attempt = 0; attempt < 5; attempt++) {
+      const previousText = this.expected;
       const next = linkRewindSession(this.state, provider, from, to, metadata);
       const text = JSON.stringify(next);
       try {
         await this.io.write(this.file, text, this.expected);
         this.state = next;
         this.expected = text;
+        if (typeof onCommit === "function") onCommit({ previousText, text });
         return this.resolve(provider, from);
       } catch (error) {
         if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
@@ -507,6 +509,40 @@ export class RewindSessionAliases {
       }
     }
     throw new Error("Could not save the rewind session map");
+  }
+
+  /** Link a replacement and return a compare-and-swap rollback for a staged provider commit. */
+  async linkReversible(provider, from, to, metadata = null) {
+    let committed = null;
+    const reference = await this.link(provider, from, to, metadata, (snapshot) => { committed = snapshot; });
+    if (!committed) throw new Error("The rewind session map did not commit its replacement link");
+    const store = this;
+    let active = true;
+    return {
+      reference,
+      async rollback() {
+        if (!active) return true;
+        if (!store.loaded || store.expected !== committed.text) {
+          await store.load();
+          if (store.expected !== committed.text) return false;
+        }
+        const restoredText = committed.previousText ?? JSON.stringify(emptyAliases());
+        try {
+          await store.io.write(store.file, restoredText, committed.text);
+        } catch (error) {
+          if (error?.conflict === true || error?.code === "ESTALE") {
+            await store.load();
+            return false;
+          }
+          throw error;
+        }
+        store.state = normalizeAliases(JSON.parse(restoredText));
+        store.expected = restoredText;
+        store.loaded = true;
+        active = false;
+        return true;
+      },
+    };
   }
 }
 

@@ -22,7 +22,7 @@
  */
 import { spawn } from "node:child_process";
 import { createReadStream, readFileSync, statSync } from "node:fs";
-import { appendFile, mkdir, open, readdir, stat } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -402,6 +402,102 @@ async function localTranscriptFile(adapter, sessionId) {
   const { myflickerSessionFile } = await historyPathsModule();
   return myflickerSessionFile(cwd, sessionId, historyOptions(adapter));
 }
+function rewindTimestamp(row) {
+  const value = row?.timestamp ?? row?.occurredAt;
+  const parsed = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+function messageHasAttachments(row) {
+  const content = row?.content;
+  return Array.isArray(content) && content.some((part) => part && typeof part === "object"
+    && (["image", "input_image", "image_url", "file", "input_file"].includes(part.type)
+      || typeof part.mimeType === "string" && part.mimeType.startsWith("image/")));
+}
+function finalChannel(channel, role) {
+  const value = text(channel)?.toLowerCase();
+  if (!value) return true;
+  if (role === "user") return ["user", "input"].includes(value);
+  return ["final", "answer", "output"].includes(value);
+}
+function hiddenMessage(row, role) {
+  const metadata = row?.metadata && typeof row.metadata === "object" ? row.metadata : {};
+  if ([row?.isMeta, row?.isCompactSummary, row?.isSidechain, row?.isHidden, row?.hidden,
+    metadata.isMeta, metadata.isCompactSummary, metadata.isSidechain, metadata.isHidden, metadata.hidden].includes(true)) return true;
+  if (text(row?.visibility)?.toLowerCase() === "hidden" || text(metadata.visibility)?.toLowerCase() === "hidden") return true;
+  return !finalChannel(row?.channel ?? metadata.channel, role);
+}
+function toolMessage(row, role) {
+  const normalizedRole = text(role)?.toLowerCase();
+  if (["tool", "tool_call", "tool-call", "tool_result", "tool-result"].includes(normalizedRole)) return true;
+  if (row?.toolCallId || row?.tool_call_id || row?.toolResult || row?.tool_result
+    || (Array.isArray(row?.toolCalls) && row.toolCalls.length)
+    || (Array.isArray(row?.tool_calls) && row.tool_calls.length)) return true;
+  return Array.isArray(row?.content) && row.content.some((part) => ["tool_call", "tool-call", "tool_use", "tool-use", "tool_result", "tool-result"].includes(part?.type));
+}
+function completedAssistantText(row) {
+  if (row?.isFinal === false || row?.final === false || row?.completed === false) return "";
+  const status = text(row?.status ?? row?.metadata?.status)?.toLowerCase();
+  if (["pending", "running", "in_progress", "streaming", "failed", "cancelled", "canceled", "error"].includes(status)) return "";
+  const finish = text(row?.finishReason ?? row?.finish_reason ?? row?.stopReason ?? row?.stop_reason)?.toLowerCase();
+  if (["tool_call", "tool_calls", "tool_use", "function_call", "handoff"].includes(finish)) return "";
+  const raw = typeof row?.text === "string" ? row.text : contentText(row?.content, "assistant");
+  return stripInjectedContext(raw);
+}
+async function nativeRewindPoints(adapter, sessionId) {
+  const file = await localTranscriptFile(adapter, sessionId);
+  let transcript;
+  try {
+    transcript = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+  const points = [];
+  const ids = new Set();
+  let lastUser = null;
+  for (const line of transcript.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const role = text(row?.role)?.toLowerCase();
+    if (row?.type !== "message" || hiddenMessage(row, role)) continue;
+    if (role === "user") {
+      if (toolMessage(row, role)) {
+        if (lastUser) lastUser.reply = "";
+        continue;
+      }
+      const id = typeof row.id === "string" && row.id ? row.id : typeof row.uuid === "string" ? row.uuid : "";
+      if (!id || (typeof row.id === "string" && typeof row.uuid === "string" && row.id !== row.uuid) || ids.has(id)) {
+        throw new Error("MyFlicker returned a user transcript record without a unique stable native ID");
+      }
+      ids.add(id);
+      const raw = typeof row.text === "string" ? row.text : contentText(row.content, "user");
+      const userText = stripInjectedContext(raw);
+      if (!userText && !messageHasAttachments(row)) continue;
+      const timestampMs = rewindTimestamp(row);
+      const point = {
+        id,
+        text: userText,
+        reply: "",
+        exact: false,
+        requiresAttachments: messageHasAttachments(row),
+        ...(timestampMs === null ? {} : { timestampMs }),
+      };
+      points.push(point);
+      lastUser = point;
+      continue;
+    }
+    if (role === "assistant" && lastUser) {
+      if (toolMessage(row, role)) {
+        lastUser.reply = "";
+        continue;
+      }
+      const reply = completedAssistantText(row);
+      if (reply) lastUser.reply = reply;
+    }
+  }
+  return points.filter((point) => point.reply);
+}
 
 /** Append one `custom-title` row; a transcript without a trailing newline keeps its last row intact. */
 async function appendCustomTitle(file, sessionId, name) {
@@ -464,11 +560,12 @@ function stripInjectedContext(value) {
   return content.replace(UNCLOSED_LEADING_CONTEXT_RE, "").trim();
 }
 
-function contentText(value) {
+function contentText(value, role = null) {
   if (typeof value === "string") return value;
   if (!Array.isArray(value)) return "";
   return value
-    .filter((part) => ["text", "input_text", "output_text", "plain_text"].includes(part?.type) && typeof part.text === "string")
+    .filter((part) => ["text", "input_text", "output_text", "plain_text"].includes(part?.type)
+      && typeof part.text === "string" && finalChannel(part.channel ?? part.metadata?.channel, role))
     .map((part) => part.text)
     .join("\n");
 }
@@ -693,6 +790,13 @@ export const myflickerAcpExtension = {
     if (result?.outcome === "promptRequired") throw new Error(`${adapter.name} became idle before the steering message was delivered.`);
     if (result?.outcome === "failed") throw new Error(`${adapter.name} could not deliver the steering message.`);
     throw new Error(`${adapter.name} returned an unrecognized steering result.`);
+  },
+
+  async rewindPoints(adapter, sessionId) {
+    if (typeof sessionId !== "string" || !sessionId || adapter.sessionId !== sessionId) {
+      throw new Error("The MyFlicker session changed while reading native rewind points");
+    }
+    return nativeRewindPoints(adapter, sessionId);
   },
 
   /**

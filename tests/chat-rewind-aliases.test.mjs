@@ -84,6 +84,35 @@ test("Claude replacement aliases atomically retain pending native cutpoint and c
   assert.equal(aliases.resolve("claude", sourcePath), replacementPath);
 });
 
+test("a staged exact replacement alias can roll back after a provider commit race", async () => {
+  const sourcePath = "/sessions/agy-source.db";
+  const replacementPath = "/sessions/agy-replacement.db";
+  const aliases = store();
+  await aliases.load();
+  await aliases.saveDraft(rewindDraftScopeKey("agy", sourcePath), { text: "original source draft" });
+
+  const staged = await aliases.linkReversible("agy", sourcePath, replacementPath, {
+    mode: "exact",
+    sourceId: "source-session",
+    replacementId: "replacement-session",
+    beforeTurnId: "stable-assistant-id",
+    draft: { text: "selected correction", images: [], quotes: [] },
+  });
+  assert.equal(staged.reference, replacementPath);
+  assert.equal(aliases.resolve("agy", sourcePath), replacementPath);
+  assert.equal(aliases.draft(rewindDraftScopeKey("agy", replacementPath)).text, "selected correction");
+
+  assert.equal(await staged.rollback(), true);
+  assert.equal(aliases.resolve("agy", sourcePath), sourcePath);
+  assert.equal(aliases.history("agy", replacementPath), null);
+  const restoredDraft = aliases.draft(rewindDraftScopeKey("agy", sourcePath));
+  assert.equal(restoredDraft.text, "original source draft");
+  assert.deepEqual(restoredDraft.images, []);
+  assert.deepEqual(restoredDraft.quotes, []);
+  assert.deepEqual(restoredDraft.recoveries, []);
+  assert.equal(aliases.draft(rewindDraftScopeKey("agy", replacementPath)), null);
+});
+
 test("rewind image markers are provider-specific and keep the Codex default signature", () => {
   assert.equal(rewindImageMarker("claude"), "\u0000herdr-loom:claude-rewind:image:v1");
   assert.equal(rewindImageMarker("pi"), "\u0000herdr-loom:pi-rewind:image:v1");

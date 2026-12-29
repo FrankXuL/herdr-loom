@@ -38,7 +38,16 @@ test("builds native and ACP factories from registry metadata and effective comma
     const agyTuiSession = () => { throw new Error("native Agy continue contract"); };
     const nativeHooks = {
       pi: { create: (opts) => ({ ...opts, kind: "pi" }), tuiSession: piTuiSession },
-      agy: { create: (opts) => ({ ...opts, kind: "agy" }), tuiSession: agyTuiSession },
+      agy: {
+        create: (opts) => ({
+          ...opts,
+          kind: "agy",
+          async prompt() { return { disposition: "started" }; },
+          onNotification() {},
+          emit() {},
+        }),
+        tuiSession: agyTuiSession,
+      },
     };
     const providers = await loadProviderFactories({ appHome, nativeHooks });
     assert.deepEqual(Object.keys(providers), ["pi", "agy", "myflicker", "custom-acp"]);
@@ -58,10 +67,37 @@ test("builds native and ACP factories from registry metadata and effective comma
     const agyAdapter = providers.agy.create({ cwd: "/work", args: [] });
     assert.equal(agyAdapter.id, "agy");
     assert.equal(agyAdapter.name, "Antigravity Custom");
+    assert.equal(agyAdapter.capabilities.agyRewind, true);
+    assert.equal(typeof agyAdapter.acpRewind.listPoints, "function");
+    assert.match(agyAdapter.acpRewind.sessionRef("synthetic-session"), /synthetic-session\.db$/);
     assert.equal(providers.agy.tuiSession, agyTuiSession);
     assert.equal(providers.myflicker.command, "myflicker-binary");
     assert.equal(providers.myflicker.executable, "/tmp/myflicker-binary");
     assert.equal(providers.myflicker.label, "MyFlicker Custom");
+    const myflickerAdapter = providers.myflicker.create({ cwd: "/work", args: [] });
+    assert.equal(myflickerAdapter.capabilities.myflickerRewind, true);
+    assert.equal(myflickerAdapter.capabilities.fork, false);
+    assert.equal(typeof myflickerAdapter.fork, "function");
+    await assert.rejects(myflickerAdapter.fork({ id: "unconfirmed" }), (error) => error.code === "unsupported-cut");
+    myflickerAdapter.sessionId = "native-session";
+    myflickerAdapter.acpRewind = {
+      listPoints: async (sessionId) => {
+        assert.equal(sessionId, "native-session");
+        return [
+          { id: "native-user-1", text: "first question", reply: "first answer", exact: false },
+          { id: "native-user-2", text: "second question", reply: "second answer", exact: false },
+        ];
+      },
+    };
+    const sent = [];
+    myflickerAdapter.proc = { request: (...args) => { sent.push(args); } };
+    assert.deepEqual(await myflickerAdapter.prompt({ text: "\0herdr-loom:myflicker-rewind:list:v1", images: [] }), { disposition: "handled" });
+    const points = await myflickerAdapter.forkPoints();
+    assert.equal(points.length, 2);
+    assert.match(points[0].id, /~native-user-1$/);
+    assert.match(points[0].text, /^\0herdr-loom:rewind-point:v1:/);
+    assert.match(points.reverse()[0].id, /~native-user-2$/, "Host reverses the chronological provider rows for newest-first display");
+    assert.deepEqual(sent, []);
     assert.equal(providers["custom-acp"].command, "custom-agent-binary");
     assert.equal(providers["custom-acp"].executable, "/tmp/custom-agent-binary");
     const registryDefault = providers["custom-acp"].create({ cwd: "/work", args: [], command: providers["custom-acp"].command });

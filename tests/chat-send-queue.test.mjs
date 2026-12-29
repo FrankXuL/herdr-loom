@@ -988,12 +988,115 @@ test("only explicit Send now steers, and a rejected steer restores the prior Pri
   assert.equal(view.primaryQueueAttempt?.runId, active.runId);
 });
 
+function childView(backing, { peekMode = true, ...options } = {}) {
+  const chat = "sub-session";
+  return Object.assign(primaryView({ backing, ...options }), {
+    chat, queueOwnerChatId: chat, sub: { address: "agent-terminal" }, peekMode,
+    peekRecipientId: delegatedRecipientId(chat),
+    peekRecipientTarget: { kind: "session", sessionId: chat, provider: "myflicker", label: "myflicker" },
+  });
+}
+
+function finishedChildTurn(view, stopReason = "stop") {
+  view.store.items = view.store.state.items = [
+    { id: "previous-user", kind: "user", source: "composer", text: "previous" },
+    { id: "previous-answer", kind: "assistant", streaming: false, stopReason },
+  ];
+}
+
+test("a reopened Peek releases a previously accepted turn and dispatches only one pending head across views", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const peek = childView(backing);
+  const recipient = peek.peekRecipientId;
+  const queue = peek.sendQueue;
+  const enqueue = (text) => queue.enqueue(recipient, { route: "delegated", target: peek.peekRecipientTarget, text });
+  // Persisted before Peek recorded a transcript boundary, including a previous Send now.
+  enqueue("first");
+  queue.accept(recipient, queue.beginNext(recipient).runId);
+  const previous = enqueue("previous");
+  queue.accept(recipient, queue.beginSteer(recipient, previous.id).runId);
+  const pending = enqueue("resume here");
+  const tail = enqueue("wait for next completion");
+  const other = delegatedRecipientId("other-session");
+  const untouched = queue.enqueue(other, { text: "another recipient" });
+  const cx = sendCx();
+  finishedChildTurn(peek);
+  peek.observePrimaryQueue(cx);
+  assert.equal(queue.active(recipient).itemId, previous.id, "an idle patch alone cannot settle another view's turn");
+  peek.observePrimaryQueue(cx, { snapshot: true });
+  peek.observePrimaryQueue(cx, { snapshot: true });
+  await cx.flush();
+  assert.deepEqual(peek.calls.map(({ args }) => args), [{ text: "resume here", mode: "followUp" }]);
+  assert.equal(queue.active(recipient).itemId, pending.id);
+  peek.close();
+
+  const tab = childView(backing, { peekMode: false });
+  finishedChildTurn(tab);
+  tab.observePrimaryQueue(cx, { snapshot: true });
+  await cx.flush();
+  assert.equal(tab.calls.length, 0, "the same snapshot cannot release the new head before it starts working");
+  assert.equal(queue.active(recipient).itemId, pending.id);
+  assert.deepEqual(queue.list(recipient).map((item) => item.id), [tail.id]);
+  tab.store.items.push({ id: "next-user", kind: "user", source: "composer", text: pending.text },
+    { id: "next-answer", kind: "assistant", streaming: false, stopReason: "stop" });
+  tab.observePrimaryQueue(cx, { snapshot: true });
+  await cx.flush();
+  assert.deepEqual(tab.calls.map(({ args }) => args.text), [tail.text]);
+  assert.deepEqual(queue.list(other), [untouched]);
+});
+
+test("a child reopened after completion with no backlog sends a fresh message immediately", async () => {
+  const backing = { value: { version: 1, recipients: {} } };
+  const owner = childView(backing);
+  const cx = sendCx();
+  owner.composer.value = "previous";
+  owner.send(cx);
+  await cx.flush();
+  owner.close();
+  const peek = childView(backing);
+  finishedChildTurn(peek);
+  peek.observePrimaryQueue(cx, { snapshot: true });
+  peek.composer.value = "fresh after reopen";
+  peek.send(cx);
+  await cx.flush();
+  assert.deepEqual(peek.calls.map(({ args }) => args.text), ["fresh after reopen"]);
+});
+
+test("a reopened Peek preserves the backlog on Stop, failure, pending approval or unconfirmed delivery", async () => {
+  for (const scenario of [
+    { stopReason: "aborted", paused: "stopped" },
+    { stopReason: "error", paused: "failed" },
+    { notice: true, paused: "failed" },
+    { uncertain: true, paused: "uncertain" },
+    { dispatching: true }, { dialog: true }, { disposition: "queued" }, { disposition: "pending" },
+    { held: true }, { unfinished: true },
+  ]) {
+    const peek = childView();
+    const recipient = peek.peekRecipientId;
+    const queue = peek.sendQueue;
+    queue.enqueue(recipient, { text: "previous" });
+    const { runId } = queue.beginNext(recipient);
+    if (scenario.uncertain) queue.fail(recipient, runId, { uncertain: true });
+    else if (!scenario.dispatching) queue.accept(recipient, runId, { disposition: scenario.disposition });
+    const pending = queue.enqueue(recipient, { text: "do not send" });
+    const cx = sendCx();
+    finishedChildTurn(peek, scenario.stopReason);
+    if (scenario.dialog) peek.store.state.dialog = { method: "permission" };
+    if (scenario.held) peek.store.held = true;
+    if (scenario.unfinished) peek.store.items.at(-1).streaming = true;
+    if (scenario.notice) peek.store.items.push({ id: "failed", kind: "notice", level: "error", source: "host" });
+    peek.observePrimaryQueue(cx, { snapshot: true });
+    await cx.flush();
+    assert.equal(peek.calls.length, 0);
+    assert.equal(queue.list(recipient).at(-1).id, pending.id);
+    assert.equal(queue.stateFor(recipient).paused?.status, scenario.paused);
+    if (!scenario.paused || scenario.uncertain) assert.equal(queue.active(recipient).runId, runId);
+    else assert.equal(queue.active(recipient), null);
+  }
+});
+
 test("an independent subagent Connection observes its round and drains its own shared recipient queue", async () => {
-  const view = primaryView({ phase: "working" });
-  view.chat = "sub-session";
-  view.sub = { address: "agent-terminal" };
-  view.peekRecipientId = delegatedRecipientId(view.chat);
-  view.peekRecipientTarget = { kind: "session", sessionId: view.chat, provider: "codex", label: "Codex #1" };
+  const view = childView(undefined, { phase: "working", peekMode: false });
   const recipient = view.peekRecipientId;
   const cx = sendCx();
   view.composer.value = "sent from independent tab";

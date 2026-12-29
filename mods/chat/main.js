@@ -2536,21 +2536,31 @@ export default class HerdrChat extends View {
     let attempt = this.primaryQueueAttempt;
     const { busy, waiting } = turnEvents.activity(this.store.state);
     const phase = hostStopped ? "exited" : this.store.state.phase;
-    if (!attempt && (!this.sub || busy || waiting) && (snapshot || scopeChanged || busy || waiting)
+    if (!attempt && (snapshot || scopeChanged || busy || waiting)
       && ["idle", "working", "compacting", "error", "exited"].includes(this.store.state.phase)) {
       const existing = this.sendQueue.active(recipientId);
       const recoveredDisposition = existing?.waitReason === "host-queue" ? "queued"
         : existing?.waitReason === "confirmation" ? "pending" : null;
       const recoveredQueued = recoveredDisposition === "queued";
-      const final = !busy && !waiting && existing?.accepted && !recoveredQueued
-        ? turnEvents.evidence(this.store.items).final : null;
+      // A Peek or tab may have closed before its turn finished. Another view can still
+      // own a live dispatch, so only a fresh snapshot with a terminal result can release it.
+      const restoringChild = this.sub && !busy && !waiting;
+      if (restoringChild && (!snapshot || this.store.held || !existing?.accepted || recoveredQueued)) return;
+      const boundaryIndex = existing?.boundaryItemId
+        ? this.store.items.findIndex((item) => item.id === existing.boundaryItemId) : -1;
+      const baseIds = boundaryIndex >= 0
+        ? new Set(this.store.items.slice(0, boundaryIndex + 1).map((item) => item.id)) : null;
+      const evidence = !busy && !waiting && existing?.accepted && !recoveredQueued
+        ? turnEvents.evidence(this.store.items, restoringChild ? { baseIds, baseStreamingIds: existing.baseStreamingIds } : {}) : null;
+      if (restoringChild && phase === "idle" && !existing.stopRequested && !evidence?.final && !evidence?.errorNotice) return;
       const restoredEvent = turnEvents.decideTurn({
         phase,
         waiting,
         busySeen: Boolean(existing?.observed || existing?.accepted && !recoveredQueued),
         accepted: Boolean(existing?.observed || existing?.accepted && !recoveredQueued),
         disposition: recoveredDisposition,
-        final,
+        final: evidence?.final,
+        errorNotice: restoringChild ? evidence?.errorNotice : null,
         error: this.store.state.phase === "error" ? this.store.state.error : null,
         stopRequested: hostStopped || existing?.stopRequested === true,
         queued: recoveredQueued,
@@ -2566,12 +2576,7 @@ export default class HerdrChat extends View {
       }
       const active = restored?.active ?? this.sendQueue.active(recipientId);
       if (active && restored?.action === "running") {
-        const boundaryIndex = active.boundaryItemId
-          ? this.store.items.findIndex((item) => item.id === active.boundaryItemId) : -1;
-        const boundaryKnown = boundaryIndex >= 0;
-        const restoredBaseIds = boundaryKnown
-          ? new Set(this.store.items.slice(0, boundaryIndex + 1).map((item) => item.id))
-          : new Set(this.store.items.map((item) => item.id));
+        const restoredBaseIds = baseIds ?? new Set(this.store.items.map((item) => item.id));
         const restoredStreamingIds = Array.isArray(active.baseStreamingIds)
           ? new Set(active.baseStreamingIds)
           : new Set(this.store.items.filter((item) => item.kind === "assistant" && item.streaming).map((item) => item.id));
@@ -2698,6 +2703,10 @@ export default class HerdrChat extends View {
       this.sendQueue.confirm(recipientId, attempt.runId, {
         waiting,
         reason: waiting ? "approval" : null,
+        ...(this.sub && attempt.boundaryItemId ? {
+          boundaryItemId: attempt.boundaryItemId,
+          baseStreamingIds: [...attempt.baseStreamingIds],
+        } : {}),
       });
       attempt.queueConfirmed = true;
     }

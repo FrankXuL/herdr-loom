@@ -336,7 +336,7 @@ export class SendQueueCoordinator {
     return true;
   }
 
-  confirm(recipientId, runId, { waiting = false, reason = null } = {}) {
+  confirm(recipientId, runId, { waiting = false, reason = null, boundaryItemId = null, baseStreamingIds = [] } = {}) {
     const state = this.#state();
     const key = this.#ackKey(state, this.#key(recipientId), runId);
     const entry = copy(this.#entry(state, key));
@@ -345,6 +345,10 @@ export class SendQueueCoordinator {
     entry.active.accepted = true;
     entry.active.phase = waiting ? "waiting" : "running";
     entry.active.waitReason = waiting ? (reason ?? "approval") : null;
+    if (boundaryItemId) {
+      entry.active.boundaryItemId = boundaryItemId;
+      entry.active.baseStreamingIds = baseStreamingIds;
+    }
     delete entry.active.prompt;
     if (entry.paused?.status === "uncertain") {
       entry.paused = copy(entry.active.pausedBefore ?? null);

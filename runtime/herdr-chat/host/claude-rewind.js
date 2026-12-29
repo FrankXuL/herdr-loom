@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { claudeRewindImageContent, materializeRewindImageFiles, rewindImageFilesForContent, usableRewindImage } from "./rewind-images.js";
 import {
   CODEX_REWIND_CONTROL_PREFIX,
   CODEX_REWIND_LIST_CONTROL,
@@ -13,6 +15,7 @@ export const CLAUDE_REWIND_CONTROL_PREFIX = CODEX_REWIND_CONTROL_PREFIX.replace(
 export const CLAUDE_REWIND_IMAGE_MARKER = CODEX_REWIND_IMAGE_MARKER.replace("codex-rewind", "claude-rewind");
 
 const LIST_WINDOW_MS = 10_000;
+const IMAGE_CACHE_DIR = join(tmpdir(), "herdr-chat-rewind-images");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 let aliasWriteTail = Promise.resolve();
 
@@ -40,6 +43,23 @@ function timestampMs(value) {
 function userEvents(history) {
   return (Array.isArray(history) ? history : [])
     .filter((event) => event?.type === "user_message" && typeof event.text === "string" && !/^\/compact(?:\s|$)/.test(event.text));
+}
+
+async function nativeImageIndex(path) {
+  const text = await textAt(path);
+  const index = new Map();
+  if (typeof text !== "string") return index;
+  for (const line of text.split(/\r?\n/u)) {
+    if (!line) continue;
+    let record;
+    try { record = JSON.parse(line); } catch { continue; }
+    if (record?.type === "user" && typeof record.uuid === "string") index.set(record.uuid, claudeRewindImageContent(record));
+  }
+  return index;
+}
+
+async function nativeImagesAt(path, nativeId) {
+  return (await nativeImageIndex(path)).get(nativeId) ?? [];
 }
 
 function cleanPointText(text) {
@@ -320,16 +340,27 @@ export function enhanceClaudeRewindAdapter(adapter, {
     if (!current.visiblePath || !current.visibleId) return [];
     const snapshot = pointSnapshot(current.points);
     selected.clear();
-    return current.points.map((point) => {
+    const imageIndex = current.points.some((point) => String(point.text ?? "").includes(CLAUDE_REWIND_IMAGE_MARKER))
+      ? await nativeImageIndex(current.forkSourcePath) : new Map();
+    const listed = [];
+    for (const point of current.points) {
       const ref = createRef();
       if (typeof ref !== "string" || !UUID.test(ref) || selected.has(ref)) {
         throw new Error("Claude rewind could not create a unique replacement session ID");
       }
+      const allImages = imageIndex.get(point.id) ?? [];
+      const images = allImages.filter(usableRewindImage);
+      const imageFiles = rewindImageFilesForContent(images, IMAGE_CACHE_DIR);
       const timestampedRef = Number.isSafeInteger(point.timestampMs) ? `${ref}:${point.timestampMs}` : ref;
-      const id = `${timestampedRef}~${encodeURIComponent(point.id)}`;
-      selected.set(id, { ...current, ref, nativeId: point.id, text: point.text, timestampMs: point.timestampMs ?? null, snapshot });
-      return { id, text: point.text };
-    });
+      const requiresAttachments = String(point.text ?? "").includes(CLAUDE_REWIND_IMAGE_MARKER) || allImages.length > 0;
+      const imageCount = Math.max(allImages.length, requiresAttachments ? 1 : 0);
+      const imageRef = imageCount ? `#${imageCount}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}` : "";
+      const id = `${timestampedRef}~${encodeURIComponent(point.id)}${imageRef}`;
+      selected.set(id, { ...current, ref, nativeId: point.id, text: point.text, timestampMs: point.timestampMs ?? null, snapshot, nativeImages: allImages, images, imageFiles, imageCount });
+      const cleanText = cleanPointText(point.text);
+      listed.push({ id, text: `${cleanText}${requiresAttachments ? `${cleanText ? "\n" : ""}${CLAUDE_REWIND_IMAGE_MARKER}` : ""}` });
+    }
+    return listed;
   };
 
   adapter.fork = function forkWithClaudeRewindPoint(point) {
@@ -357,6 +388,12 @@ export function enhanceClaudeRewindAdapter(adapter, {
     }
     const targetIndex = current.points.findIndex((point) => point.id === selection.nativeId);
     if (targetIndex < 0) throw new Error("The selected Claude message is no longer in this session");
+    if (selection.imageCount) {
+      const latestImages = await nativeImagesAt(selection.forkSourcePath, selection.nativeId);
+      if (JSON.stringify(latestImages) !== JSON.stringify(selection.nativeImages)) {
+        throw new Error("The selected Claude attachments changed; load the rewind list again");
+      }
+    }
     const replacementPath = sessionPathNear(selection.forkSourcePath, selection.ref);
     const previousFork = adapter.forked;
     holdSessionEvents = true;
@@ -394,6 +431,7 @@ export function enhanceClaudeRewindAdapter(adapter, {
       };
       const store = await aliasStore();
       await store.link("claude", selection.visiblePath, replacementPath, metadata);
+      await materializeRewindImageFiles(selection.images, selection.imageFiles, { imageCacheDir: IMAGE_CACHE_DIR });
       rewindPathAlias = { from: selection.visiblePath, to: replacementPath, replacementId: selection.ref };
       publishSession(replacementPath);
       return { disposition: "handled" };

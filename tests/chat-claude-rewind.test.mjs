@@ -1,15 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { RewindSessionAliases, rewindDraftScopeKey } from "../mods/chat/rewind.js";
+import { RewindSessionAliases, rewindDraftScopeKey, rewindImageDetails } from "../mods/chat/rewind.js";
 import { loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
 import {
   CLAUDE_REWIND_CONTROL_PREFIX,
   CLAUDE_REWIND_LIST_CONTROL,
+  CLAUDE_REWIND_IMAGE_MARKER,
   enhanceClaudeRewindAdapter,
 } from "../runtime/herdr-chat/host/claude-rewind.js";
 
@@ -221,6 +222,84 @@ test("Claude rewind exposes opaque one-time point ids only after Loom asks for i
   const prompt = { text: "normal message", images: [] };
   assert.deepEqual(await adapter.prompt(prompt), { disposition: "started" });
   assert.deepEqual(forwarded, [prompt]);
+});
+
+test("Claude rewind binds embedded images to the selected native user UUID", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const firstId = randomUUID();
+  const secondId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const imageA = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("image A").toString("base64") } };
+  const imageB = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("image B").toString("base64") } };
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, [
+    { type: "user", uuid: firstId, message: { role: "user", content: [{ type: "text", text: "Continue" }, imageA] } },
+    { type: "user", uuid: secondId, message: { role: "user", content: [{ type: "text", text: "Continue" }, imageB] } },
+  ].map((record) => JSON.stringify(record)).join("\n"), "utf8");
+  const adapter = {
+    capabilities: { fork: true }, sessionId: sourceId, file: sourcePath,
+    async prompt() { return { disposition: "started" }; },
+    async forkPoints() { return [{ id: firstId, text: "Continue" }, { id: secondId, text: "Continue" }]; },
+    async fork() {}, async restart() {}, async switchSession() {}, async start() {}, async history() { return [
+      { type: "user_message", text: "Continue", images: 1 }, { type: "user_message", text: "Continue", images: 1 },
+    ]; }, emit() {},
+  };
+  enhanceClaudeRewindAdapter(adapter, { ...config, createRef: () => randomUUID() });
+  await adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const points = await adapter.forkPoints();
+  const details = points.map((point) => rewindImageDetails(point.id));
+  assert.deepEqual(details.map((detail) => detail?.imageCount ?? 0), [1, 1]);
+  assert.notEqual(details[0].imageFiles[0].path, details[1].imageFiles[0].path);
+  await assert.rejects(readFile(details[1].imageFiles[0].path), { code: "ENOENT" }, "loading candidates does not write image files");
+  assert.ok(points[1].text.includes(CLAUDE_REWIND_IMAGE_MARKER));
+});
+
+test("Claude keeps the missing attachment marker when its native image record is unavailable", async (t) => {
+  const config = await configured(t);
+  const nativeId = randomUUID();
+  const adapter = {
+    capabilities: { fork: true }, sessionId: randomUUID(), file: "/missing/source.jsonl",
+    async prompt() { return { disposition: "started" }; },
+    async forkPoints() { return [{ id: nativeId, text: "Continue" }]; },
+    async fork() {}, async restart() {}, async switchSession() {}, async start() {},
+    async history() { return [{ type: "user_message", text: "Continue", images: 1 }]; }, emit() {},
+  };
+  enhanceClaudeRewindAdapter(adapter, { ...config, createRef: () => randomUUID() });
+  await adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const [point] = await adapter.forkPoints();
+  const details = rewindImageDetails(point.id);
+  assert.equal(details.imageCount, 1);
+  assert.deepEqual(details.imageFiles, []);
+  assert.ok(point.text.includes(CLAUDE_REWIND_IMAGE_MARKER));
+});
+
+test("Claude materializes only the confirmed UUID image through the private rewind cache", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const nativeId = randomUUID();
+  const replacementId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("selected B").toString("base64") } };
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, JSON.stringify({ type: "user", uuid: nativeId, message: { role: "user", content: [image] } }), "utf8");
+  const adapter = {
+    capabilities: { fork: true }, sessionId: sourceId, file: sourcePath, forked: null,
+    async prompt() { return { disposition: "started" }; },
+    async forkPoints() { return [{ id: nativeId, text: "Continue" }]; },
+    async fork(id) { assert.equal(id, nativeId); this.historyEvents = []; await this.restart(join(dirname(sourcePath), `${replacementId}.jsonl`)); },
+    async restart(path) { this.file = path; this.sessionId = replacementId; this.emit({ type: "session", file: path }); },
+    async switchSession(path) { this.file = path; this.sessionId = sourceId; },
+    historyEvents: [{ type: "user_message", text: "Continue", images: 1 }],
+    async start() {}, async history() { return this.historyEvents; }, emit() {},
+  };
+  enhanceClaudeRewindAdapter(adapter, { ...config, createRef: () => replacementId });
+  await adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const [point] = await adapter.forkPoints();
+  const imagePath = rewindImageDetails(point.id).imageFiles[0].path;
+  await adapter.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${point.id}`, images: [] });
+  assert.equal(await readFile(imagePath, "utf8"), "selected B");
+  assert.equal((await stat(imagePath)).mode & 0o777, 0o600);
 });
 
 

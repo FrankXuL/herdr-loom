@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
-import { chmod, lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { materializeRewindImageFiles, rewindImageFilesForContent, usableRewindImage } from "./rewind-images.js";
 
 // NUL keeps Host control messages outside Pi's command and model paths.
 export const PI_REWIND_CONTROL_PREFIX = "\u0000herdr-loom:pi-rewind:apply:v1:";
@@ -63,16 +63,6 @@ function imageContent(entry) {
   const content = entry?.message?.content;
   return Array.isArray(content) ? content.filter((part) => part && typeof part === "object"
     && ["image", "input_image", "image_url"].includes(part.type)) : [];
-}
-
-function usableImageData(part) {
-  if (typeof part?.data !== "string" || !part.data || part.data.length > 32 * 1024 * 1024
-    || !/^[A-Za-z0-9+/]+={0,2}$/u.test(part.data)) return false;
-  return ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(part.mimeType);
-}
-
-function imageExtension(mimeType) {
-  return ({ "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" })[mimeType] ?? null;
 }
 
 function sameImageContent(left, right) {
@@ -180,12 +170,7 @@ export function enhancePiRewindAdapter(adapter, {
       }
       const timestampMs = messageTimestampMs(entry);
       const images = imageContent(entry);
-      const imageFiles = images.flatMap((part) => {
-        const extension = imageExtension(part.mimeType);
-        return usableImageData(part) && extension
-          ? [{ path: resolve(imageCacheDir, `${randomUUID().replaceAll("-", "")}${extension}`) }]
-          : [];
-      });
+      const imageFiles = rewindImageFilesForContent(images.filter(usableRewindImage), imageCacheDir);
       const imageRef = images.length
         ? `#${images.length}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}`
         : "";
@@ -257,31 +242,7 @@ export function enhancePiRewindAdapter(adapter, {
         }
         verifiedPath = { sessionFile: selection.sessionFile, ids: actualIds };
         needsReload = false;
-        if (selection.imageFiles.length) {
-          let cacheReady = false;
-          try {
-            try { await mkdir(imageCacheDir, { mode: 0o700 }); }
-            catch (error) { if (error?.code !== "EEXIST") throw error; }
-            const directory = await lstat(imageCacheDir);
-            if (!directory.isDirectory() || directory.isSymbolicLink()
-              || (typeof process.getuid === "function" && directory.uid !== process.getuid())) throw new Error("Pi rewind image cache is not private");
-            await chmod(imageCacheDir, 0o700);
-            cacheReady = true;
-          } catch {}
-          if (cacheReady) for (let index = 0; index < selection.imageFiles.length; index++) {
-            const file = selection.imageFiles[index];
-            const image = selection.images.filter(usableImageData)[index];
-            try {
-              await writeFile(file.path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
-              const timer = setTimeout(() => {
-                unlink(file.path).catch(() => {});
-              }, temporaryImageTtlMs);
-              timer.unref?.();
-            } catch (error) {
-              if (error?.code !== "EEXIST") await unlink(file.path).catch(() => {});
-            }
-          }
-        }
+        await materializeRewindImageFiles(selection.images.filter(usableRewindImage), selection.imageFiles, { imageCacheDir, temporaryImageTtlMs });
         return { disposition: "handled" };
       } catch (error) {
         needsReload = true;

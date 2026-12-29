@@ -294,6 +294,80 @@ test("a failed Agy exact cutpoint gets a fresh context-only reference on the nex
   assert.equal(state.adapter.sessionId, "source-session");
 });
 
+test("Agy context retry retains only the same verified cutpoint image after ACP drops replayed image data", async () => {
+  const imageB = Buffer.from("verified image B").toString("base64");
+  const points = [
+    { id: "assistant-before-one", text: "first", reply: "reply one", exact: true, requiresAttachments: false },
+    { id: "assistant-before-two", text: "same request", reply: "reply two", exact: true, requiresAttachments: true,
+      imageBlocks: [
+        { type: "image", data: "", mimeType: "image/png" },
+        { type: "image", data: imageB, mimeType: "image/jpeg" },
+      ] },
+  ];
+  const state = fixtureAdapter(points);
+  state.adapter.id = "agy";
+  state.adapter.acpRewind.applyExact = async () => { throw Object.assign(new Error("verified fork history omitted the selected image"), { code: "unsupported-native-cut" }); };
+  const aliases = { async load() {}, async link() {} };
+  let sequence = 0;
+  enhanceAcpRewindAdapter(state.adapter, { provider: "agy", helpers: helpers(), aliasStore: aliases, createRef: () => `retry-image-${++sequence}` });
+  await state.adapter.prompt({ id: "list-1", text: acpRewindListControl("agy"), images: [] });
+  const firstRows = await state.adapter.forkPoints();
+  await assert.rejects(
+    state.adapter.prompt({ id: "apply-exact", text: `${acpRewindApplyPrefix("agy")}${firstRows[1].id}`, images: [] }),
+    (error) => error.code === "unsupported-cut",
+  );
+
+  points[1] = { id: "assistant-before-two", text: "same request", reply: "reply two", exact: false, requiresAttachments: false };
+  await state.adapter.prompt({ id: "list-2", text: acpRewindListControl("agy"), images: [] });
+  const secondRows = await state.adapter.forkPoints();
+  const target = secondRows[1];
+  const image = rewindImageDetails(target.id);
+  assert.equal(decodeRewindPointText(target.text).requiresAttachments, true);
+  assert.equal(image.imageCount, 2);
+  await assert.rejects(readFile(image.imageFiles[0].path), { code: "ENOENT" }, "context retry list does not materialize the image");
+  await assert.rejects(readFile(image.imageFiles[1].path), { code: "ENOENT" }, "context retry list does not materialize the image");
+
+  await state.adapter.prompt({ id: "apply-context", text: `${acpRewindApplyPrefix("agy")}${target.id}`, images: [] });
+
+  assert.equal(state.adapter.sessionId, "replacement-session-1");
+  await assert.rejects(readFile(image.imageFiles[0].path), { code: "ENOENT" }, "an empty earlier MIME slot stays missing");
+  assert.deepEqual(await readFile(image.imageFiles[1].path), Buffer.from(imageB, "base64"));
+  assert.deepEqual(state.sent, [], "the corrected draft remains unsent after context apply");
+});
+
+test("Agy failed exact image is not reused after its native session or cut content changes", async () => {
+  for (const changed of ["session", "text", "reply"]) {
+    const points = [
+      { id: "assistant-before-one", text: "first", reply: "reply one", exact: true, requiresAttachments: false },
+      { id: "assistant-before-two", text: "same request", reply: "reply two", exact: true, requiresAttachments: true,
+        imageBlocks: [{ type: "image", data: Buffer.from("verified image B").toString("base64"), mimeType: "image/png" }] },
+    ];
+    const state = fixtureAdapter(points);
+    state.adapter.id = "agy";
+    state.adapter.acpRewind.applyExact = async () => { throw Object.assign(new Error("fork omitted image"), { code: "unsupported-native-cut" }); };
+    enhanceAcpRewindAdapter(state.adapter, {
+      provider: "agy", helpers: helpers(), aliasStore: { async load() {}, async link() {} },
+      createRef: (() => { let n = 0; return () => `discard-${changed}-${++n}`; })(),
+    });
+    await state.adapter.prompt({ text: acpRewindListControl("agy"), images: [] });
+    const first = await state.adapter.forkPoints();
+    await assert.rejects(state.adapter.prompt({ text: `${acpRewindApplyPrefix("agy")}${first[1].id}`, images: [] }));
+    if (changed === "session") {
+      state.adapter.sessionId = "another-session";
+      points[1] = { id: "assistant-before-two", text: "same request", reply: "reply two", exact: true, requiresAttachments: false };
+    } else points[1] = {
+      id: "assistant-before-two",
+      text: changed === "text" ? "edited request" : "same request",
+      reply: changed === "reply" ? "edited reply" : "reply two",
+      exact: false, requiresAttachments: false,
+    };
+    await state.adapter.prompt({ text: acpRewindListControl("agy"), images: [] });
+    const retry = (await state.adapter.forkPoints())[1];
+    assert.equal(decodeRewindPointText(retry.text).requiresAttachments, false, changed);
+    assert.equal(rewindImageDetails(retry.id), null, changed);
+  }
+});
+
 test("an Agy commit race rolls back the saved alias and hides the uncommitted fork", async () => {
   const points = [
     { id: "assistant-before-one", text: "first", reply: "reply one", exact: true, requiresAttachments: false },

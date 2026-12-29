@@ -130,6 +130,22 @@ export function enhanceAcpRewindAdapter(adapter, {
   let recoveredSessionRef = null;
   let suppressSessionEvents = false;
   const failedExact = new Set();
+  // Agy may omit user image chunks when the rejected exact history is replayed.
+  // Keep only the latest failed selection until its same native cut is retried.
+  let failedExactImage = null;
+  function rememberFailedExactImages(selection) {
+    if (provider !== "agy" || selection.mode !== "exact") return;
+    const blocks = selection.nativeImageBlocks.map((block) => ({ ...block }));
+    if (!blocks.some(usableRewindImage) && !selection.point.requiresAttachments) return;
+    failedExactImage = {
+      sourceSessionId: selection.sourceSessionId,
+      stableId: selection.stableId,
+      text: selection.nativePointText,
+      reply: selection.nativePointReply,
+      blocks,
+      requiresAttachments: selection.point.requiresAttachments,
+    };
+  }
   async function helperApi() {
     if (helpers && typeof helpers === "object") return helpers;
     if (!rewindModuleUrl) throw categoryError("provider-error", "The rewind helper module is unavailable");
@@ -170,15 +186,28 @@ export function enhanceAcpRewindAdapter(adapter, {
     listingUntil = 0;
     selected.clear();
     const { sourceSessionId, points } = await listNativePoints();
+    if (failedExactImage && failedExactImage.sourceSessionId !== sourceSessionId) failedExactImage = null;
     const api = await helperApi();
     const snapshot = stableSnapshot(points);
     const sourceRef = referenceFor(adapter, sourceSessionId);
     const result = [];
+    let failedImageSeen = false;
     for (const point of points) {
       if (!point || typeof point.id !== "string" || !point.id || typeof point.text !== "string") {
         throw categoryError("provider-error", "The provider returned a rewind point without a stable native id");
       }
       const exact = provider === "agy" && point.exact === true && !failedExact.has(`${sourceSessionId}\u0000${point.id}`);
+      const nativeImageBlocks = Array.isArray(point.imageBlocks) ? point.imageBlocks : [];
+      const nativeImageRefs = Array.isArray(point.imageRefs) ? point.imageRefs : [];
+      const failedImage = provider === "agy" && failedExactImage?.sourceSessionId === sourceSessionId
+        && failedExactImage.stableId === point.id && failedExact.has(`${sourceSessionId}\u0000${point.id}`)
+        ? failedExactImage : null;
+      if (failedImage) failedImageSeen = true;
+      const reuseFailedImages = failedImage && point.text === failedImage.text
+        && (typeof point.reply === "string" ? point.reply : "") === failedImage.reply
+        && nativeImageBlocks.length === 0 && nativeImageRefs.length === 0;
+      if (failedImage && !reuseFailedImages) failedExactImage = null;
+      const restoreImageBlocks = reuseFailedImages ? failedImage.blocks : nativeImageBlocks;
       const clean = typeof api.cleanRewindPointText === "function"
         ? api.cleanRewindPointText(point.text, provider)
         : { text: point.text, requiresAttachments: point.requiresAttachments === true };
@@ -186,13 +215,12 @@ export function enhanceAcpRewindAdapter(adapter, {
         text: clean.text,
         reply: api.stripRewindContext(typeof point.reply === "string" ? point.reply : ""),
         exact,
-        requiresAttachments: point.requiresAttachments === true || clean.requiresAttachments === true,
+        requiresAttachments: point.requiresAttachments === true || clean.requiresAttachments === true
+          || Boolean(reuseFailedImages && failedImage.requiresAttachments),
       };
-      const nativeImageBlocks = Array.isArray(point.imageBlocks) ? point.imageBlocks : [];
-      const nativeImageRefs = Array.isArray(point.imageRefs) ? point.imageRefs : [];
       const imageTypes = nativeImageRefs.length
         ? nativeImageRefs.map((ref) => ref?.mimeType)
-        : nativeImageBlocks.map((block) => block?.mimeType);
+        : restoreImageBlocks.map((block) => block?.mimeType);
       const imageFiles = rewindImageFilesForMimeTypes(imageTypes, REWIND_IMAGE_CACHE);
       let fileIndex = 0;
       const imageFileSlots = imageTypes.map((mimeType) => {
@@ -200,7 +228,7 @@ export function enhanceAcpRewindAdapter(adapter, {
         return fileIndex++;
       });
       const pointId = makePointId(createRef, point);
-      const imageCount = Math.max(nativeImageBlocks.length, nativeImageRefs.length);
+      const imageCount = Math.max(restoreImageBlocks.length, nativeImageRefs.length);
       const id = imageCount ? `${pointId}#${imageCount}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}` : pointId;
       if (selected.has(id)) throw categoryError("provider-error", "The provider returned duplicate rewind references");
       selected.set(id, {
@@ -213,11 +241,15 @@ export function enhanceAcpRewindAdapter(adapter, {
         point: normalized,
         nativeImageBlocks,
         nativeImageRefs,
+        restoreImageBlocks,
+        nativePointText: point.text,
+        nativePointReply: typeof point.reply === "string" ? point.reply : "",
         imageFiles,
         imageFileSlots,
       });
       result.push({ id, text: api.encodeRewindPointText(normalized) });
     }
+    if (failedExactImage?.sourceSessionId === sourceSessionId && !failedImageSeen) failedExactImage = null;
     return result;
   };
   async function prefixBefore(points, index, api) {
@@ -293,6 +325,7 @@ export function enhanceAcpRewindAdapter(adapter, {
       result = await adapter.acpRewind.applyExact({ sourceSessionId: originalSessionId, pointId: selection.stableId });
     } catch (error) {
       failedExact.add(`${originalSessionId}\u0000${selection.stableId}`);
+      rememberFailedExactImages(selection);
       const rejectedId = typeof error?.rejectedSessionId === "string" ? error.rejectedSessionId : null;
       const rejectedRef = (typeof error?.rejectedSessionRef === "string" && error.rejectedSessionRef)
         || (rejectedId && typeof adapter.acpRewind?.sessionRef === "function" ? adapter.acpRewind.sessionRef(rejectedId) : null);
@@ -333,6 +366,7 @@ export function enhanceAcpRewindAdapter(adapter, {
       await result.commit();
     } catch (error) {
       failedExact.add(`${originalSessionId}\u0000${selection.stableId}`);
+      rememberFailedExactImages(selection);
       let rollbackComplete = true;
       try {
         const store = staged?.store ?? await aliases();
@@ -562,7 +596,7 @@ export function enhanceAcpRewindAdapter(adapter, {
         sourceSessionId: selection.sourceSessionId,
         imageRefs: currentImageRefs,
       })
-      : selection.nativeImageBlocks;
+      : selection.restoreImageBlocks;
     const result = selection.mode === "exact"
       ? await applyExact(selection, sourceRef, points, index, api)
       : await applyContext(selection, sourceRef, points, index, api);
@@ -577,6 +611,7 @@ export function enhanceAcpRewindAdapter(adapter, {
       }
       await materializeRewindImageFiles(alignedImages, alignedFiles, { imageCacheDir: REWIND_IMAGE_CACHE });
     }
+    if (failedExactImage && adapter.sessionId !== failedExactImage.sourceSessionId) failedExactImage = null;
     return result;
   }
   if (originalStart) {

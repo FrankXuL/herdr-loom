@@ -43,7 +43,7 @@ function extractMethod(name) {
 
 const mainMethods = new Function(
   "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "providerId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "persistRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
+`return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "caps", "providerId", "rewindProviderId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "persistRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
 )(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex");
 
 let nextViewId = 0;
@@ -130,6 +130,7 @@ test("a rewind correction stays with its native session across /new and restores
   const originalKey = rewindDraftScopeKey("codex", "/sessions/original.jsonl");
   await aliases.saveDraft(originalKey, { text: "edit the rewound turn" });
   const view = primaryView();
+  view.store.state.capabilities.codexRewind = true;
   Object.assign(view, {
     provider: "codex", rewindAliases: aliases, rewindDraftActive: false,
     rewindDraftSaving: Promise.resolve(), rewindDraftKey: null,

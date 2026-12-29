@@ -147,7 +147,7 @@ function timeline(turns = 6) {
   }).flat();
 }
 
-function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null } = {}) {
+function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null, attachFailures = [] } = {}) {
   const activeCapabilities = capabilities ?? (provider === "codex" ? { codexRewind: true } : {});
   const listControl = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", `${provider}-rewind`);
   const controlPrefix = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", `${provider}-rewind`);
@@ -162,6 +162,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   const requests = [];
   const admissions = [];
   const flashes = [];
+  const attachCalls = [];
   const historyReads = [];
   const aliasLinks = [];
   const data = {
@@ -261,6 +262,11 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
         return { disposition: "handled" };
       }
       if (op === "fork_points") return { points: activePoints };
+      if (op === "attach_image") {
+        attachCalls.push(args.path);
+        if (attachFailures.includes(args.path)) throw new Error("original file is missing");
+        return { path: `/attached/${String(args.path).split("/").at(-1)}`, size: 800 };
+      }
       if (op === "switch_session") {
         const kept = activePoints.length;
         data.items = timeline(kept);
@@ -270,7 +276,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
       throw new Error(`Unexpected Chat request: ${op}`);
     },
   });
-  return { chat, composer, queue, data, aliases, requests, admissions, flashes, historyReads, aliasLinks, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
+  return { chat, composer, queue, data, aliases, requests, admissions, flashes, attachCalls, historyReads, aliasLinks, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
 }
 
 async function bindReopenedSession(h) {
@@ -285,6 +291,13 @@ async function bindReopenedSession(h) {
 
 test("/rewind opens a real turn Picker and cancel leaves the draft, history, and queued messages unchanged", async () => {
   const h = fixture({ queueItems: [{ id: "queued-1", text: "keep me queued" }] });
+  const source = h.data.items.find((item) => item.id === "u-4");
+  source.ts = 4200;
+  source.images = 1;
+  source.imagePaths = ["/history/cancelled.png"];
+  const imagePoint = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
+  imagePoint.id = "picker-ref-4:4200~native%2Fturn-4";
+  imagePoint.text = encodeRewindPointText({ text: source.text, reply: "answer 4", exact: false, requiresAttachments: true });
 
   h.chat.send(h.cx);
   await h.settle();
@@ -312,6 +325,7 @@ test("/rewind opens a real turn Picker and cancel leaves the draft, history, and
   assert.equal(h.data.items.length, 12, "cancelling leaves all six turns visible");
   assert.equal(h.queue.state.items[0].text, "keep me queued");
   assert.equal(h.queue.state.paused, null, "cancelling restores the queue's prior state");
+  assert.deepEqual(h.attachCalls, [], "cancelling never copies selected images into the Host");
   assert.equal(h.requests.some(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)), false);
 });
 
@@ -391,6 +405,20 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
   const quoteChip = { id: "reply:prior", source: "Primary Agent", label: "Earlier config", text: "Keep the existing workspace changes." };
   const expectedQuote = parseQuotedMessage(composeQuotedMessage("Continue", [quoteChip])).quotes[0];
   const h = fixture({ quotePrompt: quoteChip, queueItems: [{ id: "queued-1", text: "wait for my correction" }] });
+  const selectedBody = h.originalPoints.find((point) => point.id.endsWith("native%2Fturn-4")).text;
+  const setImageTurn = (turn, timestampMs, paths) => {
+    const source = h.data.items.find((item) => item.id === `u-${turn}`);
+    source.text = selectedBody;
+    source.ts = timestampMs;
+    source.images = paths.length;
+    source.imagePaths = paths;
+    source.imageSizes = paths.map(() => 800);
+    const point = h.originalPoints.find((candidate) => candidate.id.endsWith(`native%2Fturn-${turn}`));
+    point.id = `picker-ref-${turn}:${timestampMs}~native%2Fturn-${turn}`;
+    point.text = encodeRewindPointText({ text: selectedBody, reply: `answer-${turn}`, exact: false, requiresAttachments: true });
+  };
+  setImageTurn(2, 2200, ["/history/turn-2.png"]);
+  setImageTurn(4, 4200, ["/history/turn-4-a.png", "/history/turn-4-b.png"]);
   h.chat.send(h.cx);
   await h.settle();
 
@@ -408,17 +436,29 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
   assert.deepEqual(h.data.items.map((item) => item.id), ["u-1", "a-1", "u-2", "a-2", "u-3", "a-3"]);
   assert.equal(h.composer.value, "Continue", "the selected fourth prompt is returned to the Composer");
   assert.deepEqual(h.composer.quotes, [expectedQuote], "the turn's Quote Chip returns as a composer chip");
+  assert.deepEqual(h.attachCalls, ["/history/turn-4-a.png", "/history/turn-4-b.png"],
+    "the native timestamp selects the correct image turn despite a duplicate body");
+  assert.deepEqual(h.composer.chips.map(({ path }) => path), ["/attached/turn-4-a.png", "/attached/turn-4-b.png"]);
   assert.equal(h.queue.state.items[0].text, "wait for my correction");
   assert.equal(h.queue.state.paused?.status, "rewind", "confirming preserves the paused queue for explicit continuation");
   assert.equal(h.admissions.length, 0, "confirmation itself never sends the restored prompt");
   assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 1,
     "a repeated confirmation cannot truncate the session twice");
-  assert.deepEqual(h.savedDraft(), { text: "Continue", requiresAttachments: false, quotes: [expectedQuote], recoveries: [] });
+  assert.deepEqual(h.savedDraft(), {
+    text: "Continue", requiresAttachments: false,
+    images: [
+      { path: "/attached/turn-4-a.png", size: 800 },
+      { path: "/attached/turn-4-b.png", size: 800 },
+    ],
+    quotes: [expectedQuote], recoveries: [],
+  });
 
   const reopened = fixture({ initialTurns: 3, initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
   await bindReopenedSession(reopened);
   assert.deepEqual(reopened.data.items.map((item) => item.id), ["u-1", "a-1", "u-2", "a-2", "u-3", "a-3"]);
   assert.equal(reopened.composer.value, "Continue", "the unsubmitted edit is available after the Chat view is recreated");
+  assert.deepEqual(reopened.composer.chips.map(({ path }) => path), ["/attached/turn-4-a.png", "/attached/turn-4-b.png"],
+    "the attached files return with the saved editable draft after a restart");
   assert.deepEqual(reopened.composer.quotes, [expectedQuote], "the saved Quote Chip is still editable after the Chat reopens");
   reopened.composer.set("Continue, but with the corrected detail");
   assert.equal(reopened.composer.value, "Continue, but with the corrected detail");
@@ -540,6 +580,59 @@ test("the hovered duplicate prompt opens a distinguishable picker and never gues
   assert.equal(h.data.items.length, 12);
   assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
     "cancel leaves the session untouched");
+});
+
+test("the message rewind button carries the selected attachment through the shared confirmation flow", async () => {
+  const h = fixture({ initialText: "" });
+  const source = h.data.items.find((item) => item.id === "u-4");
+  source.ts = 4200;
+  source.images = 1;
+  source.imagePaths = ["/history/selected-button.png"];
+  source.imageSizes = [900];
+  const point = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
+  point.id = "picker-ref-4:4200~native%2Fturn-4";
+  point.text = encodeRewindPointText({ text: source.text, reply: "reply /hidden/payload.png", exact: false, requiresAttachments: true });
+
+  assert.equal(h.chat.openRewindForItem(source, h.cx), true);
+  await h.settle();
+  assert.equal(h.chat.picker.kind, "rewind-confirm", "the button uses the exact timestamp, text and image count to select one turn");
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.deepEqual(h.attachCalls, ["/history/selected-button.png"], "only the Host timeline image path is copied");
+  assert.deepEqual(h.composer.chips.map(({ path }) => path), ["/attached/selected-button.png"]);
+  assert.equal(h.savedDraft().text, source.text);
+  assert.equal(h.admissions.length, 0, "restoring the selected attachment does not send the draft");
+});
+
+test("ambiguous native timestamp and body never assign a clicked message's image to another turn", async () => {
+  const h = fixture({ initialText: "" });
+  const source = h.data.items.find((item) => item.id === "u-4");
+  source.text = "same visible body";
+  source.ts = 4200;
+  source.images = 1;
+  source.imagePaths = ["/history/only-u4.png"];
+  const encode = (turn) => {
+    const point = h.originalPoints.find((item) => item.id.endsWith(`native%2Fturn-${turn}`));
+    point.id = `picker-ref-${turn}:4200~native%2Fturn-${turn}`;
+    point.text = encodeRewindPointText({ text: source.text, reply: `answer-${turn}`, exact: false, requiresAttachments: true });
+  };
+  encode(4);
+  encode(2);
+
+  h.chat.openRewindForItem(source, h.cx);
+  await h.settle();
+  assert.equal(h.chat.picker.kind, "rewind", "a duplicate native timestamp/body keeps manual selection open");
+  const otherTurn = h.chat.picker.all.findIndex((row) => row.turn === 2);
+  h.chat.picker.choose(otherTurn, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.deepEqual(h.attachCalls, [], "the clicked row's file is not assigned to the other native cut");
+  assert.deepEqual(h.composer.chips, []);
+  assert.equal(h.savedDraft().requiresAttachments, true, "uncertain files remain reported as missing");
+  assert.match(h.flashes.at(-1), /original attachments are unavailable/);
+  assert.equal(h.admissions.length, 0);
 });
 
 test("a hovered message opens its preview only when native timestamp and text identify one cutpoint", async () => {
@@ -734,7 +827,7 @@ test("Agy uses a verified exact point and waits for explicit confirmation before
   const confirmationText = textIn(h.chat.picker.view(theme, () => {}, { width: 240 }));
   assert.match(confirmationText, /3 kept · 3 removed/);
   assert.match(confirmationText, /Files unchanged/);
-  assert.match(confirmationText, /editable draft; it is not sent automatically/i,
+  assert.match(confirmationText, /editable draft\. It is not sent automatically/i,
     "long draft details do not hide the no-auto-send notice");
   assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false,
     "choosing an exact point only opens its confirmation");
@@ -830,8 +923,9 @@ test("context confirmation exposes the exact bounded reference, omitted range an
   assert.match(fullPreview, /included-final-reply-2/);
   assert.match(fullPreview, /included-final-reply-3/);
   assert.doesNotMatch(fullPreview, /omitted-oldest-turn|tool-secret-from-removed-turn/);
-  assert.match(fullPreview, /tools, approvals and previous attachments are not restored/i);
-  assert.match(fullPreview, /re-add its attachment/i);
+  assert.match(fullPreview, /Tools and approvals are not restored\. Earlier attachments are not included/i);
+  assert.match(fullPreview, /Selected message attachments are restored when available/i);
+  assert.match(fullPreview, /selected attachment files are checked after confirmation/i);
 
   h.chat.picker.choose(null, h.cx, { via: "enter" });
   assert.equal(h.chat.picker.kind, "rewind-confirm", "Enter returns from the preview to explicit confirmation");
@@ -962,7 +1056,69 @@ test("MyFlicker context replacement with an empty prefix still checks the select
 
   assert.notEqual(h.chat.rewindBlocked, null, "an empty prefix cannot hide a changed context cutpoint");
   assert.equal(h.admissions.length, 0, "the selected first-turn draft is not admitted after the cutpoint mismatch");
-  assert.match(h.flashes.at(-1), /sending is blocked/);
+  assert.match(h.flashes.at(-1), /Sending is blocked/);
+});
+
+test("rewind keeps available selected images and reports partial or missing files", async () => {
+  for (const scenario of [
+    {
+      label: "partial",
+      failures: ["/history/turn-4-b.png"],
+      available: ["/attached/turn-4-a.png"],
+      notice: /Some original attachments are unavailable/,
+    },
+    {
+      label: "all missing",
+      failures: ["/history/turn-4-a.png", "/history/turn-4-b.png"],
+      available: [],
+      notice: /The original attachments are unavailable/,
+    },
+  ]) {
+    const h = fixture({ initialText: "", attachFailures: scenario.failures });
+    const source = h.data.items.find((item) => item.id === "u-4");
+    source.ts = 4200;
+    source.text = "prompt 4";
+    source.images = 2;
+    source.imagePaths = ["/history/turn-4-a.png", "/history/turn-4-b.png"];
+    source.imageSizes = [700, 800];
+    const point = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
+    point.id = "picker-ref-4:4200~native%2Fturn-4";
+    point.text = encodeRewindPointText({ text: "prompt 4", reply: "answer 4", exact: false, requiresAttachments: true });
+
+    h.chat.clientCommand("rewind", "", h.cx);
+    await h.settle();
+    const target = h.chat.picker.all.find((row) => row.turn === 4);
+    assert.deepEqual({
+      timestamp: rewindPointTimestampMs(target.value), sourceTimestamp: source.ts,
+      text: target.text, sourceText: source.text, rowHasImage: target.requiresAttachments,
+      sourceImageCount: h.chat.rewindItemAttachmentCount(source), sameSession: h.data.state.sessionFile === h.chat.rewindPending.oldSessionFile,
+      canRewind: h.chat.canRewindItem(source),
+    }, {
+      timestamp: 4200, sourceTimestamp: 4200, text: "prompt 4", sourceText: "prompt 4", rowHasImage: true,
+      sourceImageCount: 2, sameSession: true, canRewind: true,
+    }, scenario.label);
+    assert.equal(h.chat.rewindTimelineItemForRow(target, h.chat.rewindPending)?.id, "u-4", `${scenario.label}: timestamp, text and attachment count map the selected timeline row`);
+    h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+    h.chat.picker.choose(0, h.cx, { via: "click" });
+    await h.settle();
+
+    assert.deepEqual(h.attachCalls, ["/history/turn-4-a.png", "/history/turn-4-b.png"], `${scenario.label}: selected files are offered to attach_image`);
+    assert.deepEqual(h.composer.chips.map(({ path }) => path), scenario.available, scenario.label);
+    assert.equal(h.savedDraft().requiresAttachments, true, `${scenario.label}: missing files remain marked for the editable draft`);
+    assert.deepEqual(h.savedDraft().images.map(({ path }) => path), scenario.available, `${scenario.label}: available files persist`);
+    assert.equal(h.composer.value, "prompt 4", `${scenario.label}: the text remains editable`);
+    assert.equal(h.admissions.length, 0, `${scenario.label}: restoring images never sends the draft`);
+    assert.match(h.flashes.at(-1), scenario.notice, `${scenario.label}: the user is told what could not be restored`);
+    if (scenario.label === "partial") {
+      const reopened = fixture({ initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+      await bindReopenedSession(reopened);
+      assert.equal(reopened.composer.value, "prompt 4", "the partially restored text remains editable after restart");
+      assert.deepEqual(reopened.composer.chips.map(({ path }) => path), scenario.available,
+        "available images remain attached to the draft after restart");
+      assert.match(reopened.flashes.at(-1), /original attachments still need to be added/);
+      assert.equal(reopened.admissions.length, 0);
+    }
+  }
 });
 
 test("confirmed Agy exact replacement uses the Host-committed alias without rewriting the cutpoint", async () => {
@@ -1028,7 +1184,7 @@ test("Agy exact replacement with a changed cutpoint cannot commit the selected d
 
   assert.notEqual(h.chat.rewindBlocked, null, "a replacement committed at another cutpoint blocks sending");
   assert.equal(h.admissions.length, 0, "the selected turn is not admitted as a send after the cutpoint mismatch");
-  assert.match(h.flashes.at(-1), /sending is blocked/);
+  assert.match(h.flashes.at(-1), /Sending is blocked/);
 });
 
 test("a failed Agy exact apply reloads a fresh context choice and never applies it without new confirmation", async () => {
@@ -1119,7 +1275,7 @@ test("turn rows and previews remove the active provider's attachment marker", as
   assert.equal(row.requiresAttachments, true);
   h.chat.picker.choose(h.chat.picker.all.indexOf(row), h.cx, { via: "click" });
   const confirmationText = textIn(h.chat.picker.view(theme, () => {}, { width: 560 }));
-  assert.match(confirmationText, /Re-add its attachment before sending/);
+  assert.match(confirmationText, /selected attachment files are checked after confirmation/);
   h.chat.picker.choose(1, h.cx, { via: "click" });
   await h.settle();
   assert.equal(h.requests.some(({ args }) => String(args?.text ?? "").includes(":apply:v1:")), false);

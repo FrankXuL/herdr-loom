@@ -4133,7 +4133,7 @@ export default class HerdrChat extends View {
     const selected = users.findIndex((item) => item.id === sourceItem?.id);
     const brief = (item) => {
       const text = String(stripClientEnvelopes(item?.text ?? "")).replace(/\s+/g, " ").trim()
-        || (item?.images?.length ? "(an image)" : "(empty message)");
+        || (this.rewindItemAttachmentCount(item) ? "(an image)" : "(empty message)");
       return text.length > 34 ? `${text.slice(0, 33).trimEnd()}…` : text;
     };
     const parts = [`Clicked: “${brief(sourceItem)}”`];
@@ -4143,16 +4143,53 @@ export default class HerdrChat extends View {
     return parts.join(" · ");
   }
 
+  rewindItemAttachmentFiles(item) {
+    const files = Array.isArray(item?.imageFiles)
+      ? item.imageFiles
+      : Array.isArray(item?.imagePaths)
+        ? item.imagePaths.map((path, index) => ({ path, size: item.imageSizes?.[index] }))
+        : [];
+    return files.filter((file) => typeof file?.path === "string" && file.path.trim()).map((file) => ({
+      path: file.path,
+      size: Number.isFinite(file.size) && file.size >= 0 ? file.size : null,
+    }));
+  }
+
+  rewindItemAttachmentCount(item) {
+    const declared = typeof item?.images === "number"
+      ? item.images
+      : Array.isArray(item?.images) ? item.images.length : 0;
+    return Math.max(Number.isSafeInteger(declared) && declared > 0 ? declared : 0, this.rewindItemAttachmentFiles(item).length);
+  }
+
   rewindSourceMatch(rows, sourceItem, pending) {
     if (!sourceItem || !this.canRewindItem(sourceItem)
       || this.store.state.sessionFile !== pending.oldSessionFile
       || !Number.isSafeInteger(sourceItem.ts) || sourceItem.ts < 0) return null;
     const visibleText = (value) => String(stripClientEnvelopes(value ?? "")).replace(/\s+/g, " ").trim();
     const sourceText = visibleText(sourceItem.text);
-    const sourceHasAttachments = Boolean(sourceItem.images?.length);
+    const sourceHasAttachments = this.rewindItemAttachmentCount(sourceItem) > 0;
     const matches = rows.filter((row) => rewindPointTimestampMs(row.value) === sourceItem.ts
       && visibleText(row.text) === sourceText
       && Boolean(row.requiresAttachments) === sourceHasAttachments);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  rewindTimelineItemForRow(row, pending) {
+    if (!row || this.store.state.sessionFile !== pending.oldSessionFile) return null;
+    const timestampMs = rewindPointTimestampMs(row.value);
+    if (timestampMs === null) return null;
+    const visibleText = (value) => String(stripClientEnvelopes(value ?? "")).replace(/\s+/g, " ").trim();
+    const text = visibleText(row.text);
+    const hasAttachments = Boolean(row.requiresAttachments);
+    const nativeMatches = (pending.rows ?? []).filter((candidate) => rewindPointTimestampMs(candidate.value) === timestampMs
+      && visibleText(candidate.text) === text
+      && Boolean(candidate.requiresAttachments) === hasAttachments);
+    if (nativeMatches.length !== 1 || nativeMatches[0].value !== row.value) return null;
+    const matches = this.store.items.filter((item) => this.canRewindItem(item)
+      && item.ts === timestampMs
+      && visibleText(item.text) === text
+      && (this.rewindItemAttachmentCount(item) > 0) === hasAttachments);
     return matches.length === 1 ? matches[0] : null;
   }
 
@@ -4228,7 +4265,7 @@ export default class HerdrChat extends View {
       this.rewindRequiresAttachments = saved.requiresAttachments === true;
       this.composer.restoreDraft(saved);
       this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
-      if (this.rewindRequiresAttachments) this.flash("The restored rewind draft needs its original attachment added again", cx);
+      if (this.rewindRequiresAttachments) this.flash("One or more original attachments still need to be added. The available files stay on the draft.", cx);
     }
     for (const draft of saved.recoveries ?? []) {
       if (this.composer.recoveries.some((entry) => entry.rewindRecoveryId === draft.id)) continue;
@@ -4323,7 +4360,7 @@ export default class HerdrChat extends View {
       previousPause: queue.paused,
       pauseAdded: false,
       draft,
-      sourceItem,
+      sourceItem: null,
       row: null,
       keptAnchorIds: [],
       rows: [],
@@ -4333,7 +4370,7 @@ export default class HerdrChat extends View {
     };
     if (queue.items.length && !queue.paused) {
       pending.pauseAdded = this.sendQueue.pause(this.primaryQueueRecipientId, "rewind", "Rewind is in progress");
-      if (!pending.pauseAdded) return this.flash("The queued messages changed; try /rewind again", cx);
+      if (!pending.pauseAdded) return this.flash("The queued messages changed. Try /rewind again.", cx);
     }
     this.rewindPending = pending;
     const picker = new Picker("rewind", `Loading ${this.providerName()} turns…`, [], () => {}, { loading: true, empty: `No ${this.providerName()} turns to rewind` });
@@ -4373,10 +4410,10 @@ export default class HerdrChat extends View {
               })
             : null;
           if (contextMode && contextPrefix.some((turn) => !turn.id)) {
-            return this.flash(`That ${this.providerName()} context has no stable turn IDs; load the list again`, cx);
+            return this.flash(`That ${this.providerName()} context has no stable turn IDs. Load the list again.`, cx);
           }
           let preview = rewindPreview(row, pending.provider, contextPrefix);
-          if (!preview) return this.flash("That rewind choice is invalid; load the list again", cx);
+          if (!preview) return this.flash("That rewind choice is invalid. Load the list again.", cx);
           const visibleText = stripClientEnvelopes(preview.text);
           const parsed = visibleText.includes(QUOTE_HEADER) ? parseQuotedMessage(visibleText) : null;
           preview = {
@@ -4388,7 +4425,7 @@ export default class HerdrChat extends View {
           const beforeTurnId = codexRewindTurnId(row.value);
           const expectedTurnIds = rows.slice(selectedIndex + 1).map((candidate) => codexRewindTurnId(candidate.value));
           if (selectedIndex < 0 || !beforeTurnId || expectedTurnIds.length !== preview.keep || expectedTurnIds.some((id) => !id)) {
-            return this.flash(`That rewind choice no longer has a stable ${this.providerName()} turn ID; load the list again`, cx);
+            return this.flash(`That rewind choice no longer has a stable ${this.providerName()} turn ID. Load the list again.`, cx);
           }
           pending.row = row;
           pending.preview = preview;
@@ -4398,7 +4435,7 @@ export default class HerdrChat extends View {
           pending.expectedTurnIds = expectedTurnIds;
           pending.status = "confirming";
           const target = preview.text ? `Draft: ${preview.text}` : "This turn has no text to restore";
-          const attachments = preview.requiresAttachments ? " · Re-add its attachment before sending" : "";
+          const attachments = preview.requiresAttachments ? " · selected attachment files are checked after confirmation" : "";
           const contextRangeLabel = (range) => {
             if (!range) return null;
             const from = contextPrefix.findIndex((turn) => turn.id === range.fromId);
@@ -4427,13 +4464,13 @@ export default class HerdrChat extends View {
           const contextSendNotice = contextMode
             ? (context.reference
               ? "Prior text is appended once after your correction on your next manual send."
-              : "No prior text will be appended; your correction stays a draft until you send it.")
-            : "The selected message returns as an editable draft; it is not sent automatically.";
+              : "No prior text will be appended. Your correction stays a draft until you send it.")
+            : "The selected message returns as an editable draft. It is not sent automatically.";
           const contextWarnings = contextMode
-            ? `${contextSendNotice} ${context.reference ? "Only earlier user text and final replies are carried." : "No earlier user text or final replies are carried."} Tools, approvals and previous attachments are not restored. Files remain unchanged.`
+            ? `${contextSendNotice} ${context.reference ? "Only earlier user text and final replies are carried." : "No earlier user text or final replies are carried."} Tools and approvals are not restored. Earlier attachments are not included. Selected message attachments are restored when available. Files remain unchanged.`
             : contextSendNotice;
           const contextNotice = contextMode
-            ? `${contextSummary} · ${contextSendNotice} Tools, approvals and attachments are not restored.`
+            ? `${contextSummary} · ${contextSendNotice} Tools and approvals are not restored. Earlier attachments are not included.`
             : contextSendNotice;
           const openContextPreview = (cx) => {
             const previewPicker = new Picker(
@@ -4461,7 +4498,7 @@ export default class HerdrChat extends View {
                 value: "confirm",
                 label: "Start new chat",
                 meta: `Keep ${preview.keep} · remove ${preview.remove}`,
-                detail: `${target}${attachments} · tools, approvals and previous attachments won't be restored`,
+                detail: `${target}${attachments} · tools and approvals won't be restored. Selected attachments are checked after confirmation.`,
               },
               {
                 value: "preview",
@@ -4503,13 +4540,16 @@ export default class HerdrChat extends View {
             {
               empty: "Choose confirm or cancel",
               hint: contextMode ? "Next send only · files unchanged" : "Files unchanged",
-              notice: contextMode ? contextNotice : "The selected message returns as an editable draft; it is not sent automatically.",
+              notice: contextMode ? contextNotice : "The selected message returns as an editable draft. It is not sent automatically.",
             },
           );
           this.openPicker(confirm, cx);
         };
         const sourceMatch = sourceItem ? this.rewindSourceMatch(rows, sourceItem, pending) : null;
-        if (sourceMatch) return picker.onChoose(sourceMatch, cx);
+        if (sourceMatch) {
+          pending.sourceItem = sourceItem;
+          return picker.onChoose(sourceMatch, cx);
+        }
         this.debug.mark();
         cx.notify();
       } catch (error) {
@@ -4565,6 +4605,23 @@ export default class HerdrChat extends View {
       && actual.every((id, index) => id === expected[index]);
   }
 
+  async restoreRewindAttachments(pending, cx) {
+    if (pending.attachmentRestore) return pending.attachmentRestore;
+    const images = [];
+    for (const file of pending.selectedImageFiles ?? []) {
+      try {
+        const attached = await this.req("attach_image", { path: file.path }, cx);
+        if (typeof attached?.path !== "string" || !attached.path.trim()) continue;
+        images.push({
+          path: attached.path,
+          size: Number.isFinite(attached.size) && attached.size >= 0 ? attached.size : file.size,
+        });
+      } catch {}
+    }
+    const expected = Number.isSafeInteger(pending.expectedAttachmentCount) ? pending.expectedAttachmentCount : 0;
+    return (pending.attachmentRestore = { images, missing: Math.max(0, expected - images.length) });
+  }
+
   async finishRewind(pending, newSessionFile, cx) {
     const hostManagedAlias = pending.provider === "agy" || pending.provider === "myflicker";
     if (hostManagedAlias) {
@@ -4617,6 +4674,7 @@ export default class HerdrChat extends View {
     const cutTimestamp = rewindPointTimestampMs(pending.row?.value);
     const delegationOptions = cutTimestamp === null ? undefined : { cutTimestamp };
     await this.delegation?.rewindPrimarySession?.(newSessionFile, new Set(pending.keptAnchorIds), delegationOptions);
+    const attachments = await this.restoreRewindAttachments(pending, cx);
     this.primarySessionFile = newSessionFile;
     this.rewindBlocked = null;
     this.rewindDraftScopeToken += 1;
@@ -4624,19 +4682,27 @@ export default class HerdrChat extends View {
     this.rewindDraftKey = rewindDraftScopeKey(pending.provider, this.rewindAliases.resolve(pending.provider, newSessionFile));
     this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
     this.rewindDraftActive = false;
-    this.rewindRequiresAttachments = pending.preview.requiresAttachments;
-    this.composer.restoreDraft({ text: pending.preview.text, images: [], quotes: pending.preview.quotes ?? [] });
+    this.rewindRequiresAttachments = attachments.missing > 0;
+    this.composer.restoreDraft({ text: pending.preview.text, images: attachments.images, quotes: pending.preview.quotes ?? [] });
     this.rewindDraftActive = true;
     this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
     await this.rewindAliases.saveDraft(this.rewindDraftKey, {
       text: pending.preview.text,
-      requiresAttachments: pending.preview.requiresAttachments,
+      requiresAttachments: attachments.missing > 0,
+      images: attachments.images,
       quotes: pending.preview.quotes ?? [],
     });
     pending.status = "done";
     this.rewindPending = null;
-    if (pending.preview.requiresAttachments) this.flash("Rewind complete · add the original attachment before sending", cx);
-    else this.flash("Rewind complete · edit the restored message and send when ready", cx);
+    if (attachments.missing && attachments.images.length) {
+      this.flash("Some original attachments are unavailable. The available files stay on the editable draft.", cx);
+    } else if (attachments.missing) {
+      this.flash("The original attachments are unavailable. The text draft stays editable.", cx);
+    } else if (attachments.images.length) {
+      this.flash("Rewind complete. The selected attachments are ready in the editable draft.", cx);
+    } else {
+      this.flash("Rewind complete. Edit the restored message and send it when ready.", cx);
+    }
     this.debug.mark();
     cx.notify();
   }
@@ -4647,7 +4713,7 @@ export default class HerdrChat extends View {
     if (reason || (this.store.state.sessionFile ?? null) !== pending.oldSessionFile) {
       this.cancelRewindPending(pending);
       this.picker = null;
-      this.flash(reason ?? `The ${this.providerName()} session changed; load the rewind list again`, cx);
+      this.flash(reason ?? `The ${this.providerName()} session changed. Load the rewind list again.`, cx);
       cx.notify();
       return;
     }
@@ -4656,6 +4722,15 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => {
       try {
         pending.keptAnchorIds = await this.loadRewindAnchorIds(pending, cx);
+        const sourceMatch = this.rewindSourceMatch(pending.rows, pending.sourceItem, pending);
+        if (!sourceMatch || sourceMatch.value !== pending.row?.value) {
+          pending.sourceItem = this.rewindTimelineItemForRow(pending.row, pending);
+        }
+        pending.selectedImageFiles = this.rewindItemAttachmentFiles(pending.sourceItem);
+        pending.expectedAttachmentCount = Math.max(
+          this.rewindItemAttachmentCount(pending.sourceItem),
+          pending.preview.requiresAttachments ? 1 : 0,
+        );
         await this.savePreviousRewindDraft(pending);
       } catch (error) {
         if (this.rewindPending === pending) {
@@ -4679,7 +4754,7 @@ export default class HerdrChat extends View {
         if (!hostManagedAlias) {
           const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
           if (!this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
-            throw new Error(`${this.providerName()} history did not match the selected cut; sending is blocked until it is reloaded`);
+            throw new Error(`${this.providerName()} history did not match the selected cut. Sending is blocked until it is reloaded.`);
           }
         }
         await this.finishRewind(pending, this.store.state.sessionFile ?? pending.newSessionFile ?? pending.oldSessionFile, cx);
@@ -4704,7 +4779,7 @@ export default class HerdrChat extends View {
             this.picker = null;
             if (pending.provider === "agy" && pending.rewindMode === "exact"
               && (this.store.state.sessionFile ?? null) === pending.oldSessionFile) {
-              this.flash("Agy exact rewind was not applied; review a text-only rebuild", cx);
+              this.flash("Agy exact rewind was not applied. Review a text-only rebuild.", cx);
               this.openRewindPicker(cx, pending.draft, pending.sourceItem);
               return;
             }
@@ -4718,10 +4793,11 @@ export default class HerdrChat extends View {
         }
         this.rewindBlocked = { sessionFile: pending.oldSessionFile, at: Date.now() };
         this.rewindDraftActive = true;
-        this.rewindRequiresAttachments = pending.preview.requiresAttachments;
-        this.composer.restoreDraft({ text: pending.preview.text, images: [], quotes: pending.preview.quotes ?? [] });
+        const attachments = pending.attachmentRestore;
+        this.rewindRequiresAttachments = attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments);
+        this.composer.restoreDraft({ text: pending.preview.text, images: attachments?.images ?? [], quotes: pending.preview.quotes ?? [] });
         this.rewindPending = null;
-        this.flash(`${this.providerName()} rewind could not be verified; sending is blocked until the session is reloaded. ${detail}`, cx);
+        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked until the session is reloaded. ${detail}`, cx);
         this.debug.mark();
         cx.notify();
       }

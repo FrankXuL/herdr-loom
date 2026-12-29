@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdir, mkdtemp, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -243,8 +243,14 @@ test("search indexes all built-in transcript providers and custom providers with
   await writeFile(codexIndexFile, jsonl({ id: uuid, title }));
   await writeFile(files.pi, jsonl(
     { type: "session", id: "pi-session", cwd, name: title },
-    { type: "message", message: { role: "user", content: "pi user text" } },
-    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "marble pi marker" }] } },
+    { type: "message", id: "pi-user-1", parentId: "pi-session", message: { role: "user", content: "pi user text" } },
+    { type: "message", id: "pi-assistant-1", parentId: "pi-user-1", message: { role: "assistant", content: [{ type: "text", text: "marble pi marker retained" }] } },
+    { type: "message", id: "pi-user-2", parentId: "pi-assistant-1", message: { role: "user", content: "PI_REWIND_REMOVED_USER" } },
+    { type: "message", id: "pi-assistant-2", parentId: "pi-user-2", message: { role: "assistant", content: "PI_REWIND_REMOVED_ONLY_MARKER" } },
+    {
+      type: "custom", id: "pi-rewind-marker", parentId: "pi-assistant-1", customType: "herdr-pi-rewind",
+      data: { version: 1, operationId: "11111111111111111111111111111111", targetId: "pi-user-2" },
+    },
   ));
   await writeFile(files.myflicker, jsonl(
     { type: "message", role: "user", cwd, text: "myflicker user text" },
@@ -292,6 +298,14 @@ test("search indexes all built-in transcript providers and custom providers with
   const results = await searchSessions({ appHome, home, env, query: "marble", cwd });
   assert.deepEqual(new Set(results.map((result) => result.provider)), new Set(["claude", "codex", "agy", "pi", "myflicker", "custom"]));
   assert.equal(results.length, 6);
+  assert.equal((await searchSessions({ appHome, home, env, query: "marble pi marker retained", cwd, provider: "pi" })).length, 1);
+  assert.equal((await searchSessions({ appHome, home, env, query: "PI_REWIND_REMOVED_ONLY_MARKER", cwd, provider: "pi" })).length, 0);
+  await appendFile(files.pi, jsonl(
+    { type: "message", id: "pi-user-repaired", parentId: "pi-rewind-marker", message: { role: "user", content: "PI_REPAIR_R4" } },
+    { type: "message", id: "pi-assistant-repaired", parentId: "pi-user-repaired", message: { role: "assistant", content: "PI_REPAIRED_REPLY_R4" } },
+  ));
+  assert.equal((await searchSessions({ appHome, home, env, query: "PI_REWIND_REMOVED_ONLY_MARKER", cwd, provider: "pi" })).length, 0);
+  assert.equal((await searchSessions({ appHome, home, env, query: "PI_REPAIR_R4", cwd, provider: "pi" })).length, 1);
   assert.equal((await searchSessions({ appHome, home, env, query: "fixture title", cwd, provider: "codex" }))[0].title, title);
   await writeFile(codexIndexFile, jsonl({ id: uuid, title: "Renamed Codex session" }));
   assert.equal((await searchSessions({ appHome, home, env, query: "fixture title", cwd, provider: "codex" })).length, 0);
@@ -310,6 +324,51 @@ test("search indexes all built-in transcript providers and custom providers with
     { role: "user", text: "db-only agy request" },
     { role: "assistant", text: "db-only cobalt needle" },
   ]);
+});
+
+test("Pi search reads custom flat session roots and keeps default project-directory discovery", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-pi-session-dir-home-"));
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-omnisearch-pi-session-dir-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+
+  const cwd = path.join(home, "pi-project");
+  const otherCwd = path.join(home, "other-project");
+  await Promise.all([mkdir(cwd), mkdir(otherCwd)]);
+  const defaultRoot = path.join(home, ".pi", "agent", "sessions");
+  const defaultRef = path.join(defaultRoot, "--encoded-pi-project--", "default.jsonl");
+  const defaultFlatRef = path.join(defaultRoot, "ignored-flat.jsonl");
+  await mkdir(path.dirname(defaultRef), { recursive: true });
+  await writeFile(defaultRef, jsonl(
+    { type: "session", id: "pi-default", cwd },
+    { type: "message", message: { role: "user", content: "PI_DEFAULT_LAYOUT" } },
+  ));
+  await writeFile(defaultFlatRef, jsonl(
+    { type: "session", id: "pi-default-flat", cwd },
+    { type: "message", message: { role: "user", content: "PI_DEFAULT_FLAT_IGNORED" } },
+  ));
+  assert.deepEqual(await indexSessions({ appHome, home, env: {} }), { indexed: 1, updated: 0, skipped: 0, removed: 0 });
+  assert.equal((await searchSessions({ appHome, home, env: {}, query: "PI_DEFAULT_LAYOUT", cwd, provider: "pi" })).length, 1);
+  assert.deepEqual(await searchSessions({ appHome, home, env: {}, query: "PI_DEFAULT_FLAT_IGNORED", cwd, provider: "pi" }), []);
+
+  const sessionRoot = path.join(home, "custom-pi-sessions");
+  await mkdir(sessionRoot);
+  await writeFile(path.join(sessionRoot, "custom.jsonl"), jsonl(
+    { type: "session", id: "pi-custom", cwd },
+    { type: "message", message: { role: "user", content: "PI_CUSTOM_FLAT" } },
+  ));
+  await writeFile(path.join(sessionRoot, "other.jsonl"), jsonl(
+    { type: "session", id: "pi-other", cwd: otherCwd },
+    { type: "message", message: { role: "user", content: "PI_OTHER_CWD" } },
+  ));
+  const env = { PI_CODING_AGENT_SESSION_DIR: sessionRoot };
+  await indexSessions({ appHome, home, env });
+  const custom = await searchSessions({ appHome, home, env, query: "PI_CUSTOM_FLAT", cwd, provider: "pi" });
+  assert.equal(custom.length, 1);
+  assert.equal(custom[0].sessionId, "pi-custom");
+  assert.deepEqual(await searchSessions({ appHome, home, env, query: "PI_OTHER_CWD", cwd, provider: "pi" }), []);
 });
 
 test("search matches and highlights title, first message, full body, and cwd with multi-word AND queries", async (t) => {

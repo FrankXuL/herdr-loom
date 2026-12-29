@@ -286,6 +286,110 @@ test("Pi history reads session JSONL, filters by cwd, and previews user and assi
   }
 });
 
+test("Pi history reads flat sessions from the configured session directory and still restricts default roots", async () => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-pi-session-dir-"));
+  try {
+    const cwd = join(home, "pi-project");
+    const otherCwd = join(home, "other-project");
+    await Promise.all([mkdir(cwd), mkdir(otherCwd)]);
+    const normalizedCwd = await realpath(cwd);
+    const normalizedOtherCwd = await realpath(otherCwd);
+    const defaultRoot = join(home, ".pi", "agent", "sessions");
+    const defaultRef = join(defaultRoot, "--encoded-pi-project--", "default.jsonl");
+    const defaultFlatRef = join(defaultRoot, "ignored-flat.jsonl");
+    await Promise.all([mkdirFor(defaultRef), mkdir(defaultRoot, { recursive: true })]);
+    await writeFile(defaultRef, [
+      line({ type: "session", id: "pi-default", cwd: normalizedCwd }),
+      line({ type: "message", message: { role: "user", content: "PI_DEFAULT_LAYOUT" } }),
+      "",
+    ].join("\n"));
+    await writeFile(defaultFlatRef, line({ type: "session", id: "pi-default-flat", cwd: normalizedCwd }));
+    assert.deepEqual((await listSessions({ cwd, provider: "pi", home, env: {}, runCommand: failAgy })).map((session) => session.id), ["pi-default"]);
+
+    const sessionRoot = join(home, "custom-pi-sessions");
+    const customRef = join(sessionRoot, "custom.jsonl");
+    const otherRef = join(sessionRoot, "other.jsonl");
+    await mkdir(sessionRoot, { recursive: true });
+    await writeFile(customRef, [
+      line({ type: "session", id: "pi-custom", cwd: normalizedCwd }),
+      line({ type: "message", message: { role: "user", content: "PI_CUSTOM_FLAT" } }),
+      "",
+    ].join("\n"));
+    await writeFile(otherRef, [
+      line({ type: "session", id: "pi-other", cwd: normalizedOtherCwd }),
+      line({ type: "message", message: { role: "user", content: "PI_OTHER_CWD" } }),
+      "",
+    ].join("\n"));
+    const env = { PI_CODING_AGENT_SESSION_DIR: sessionRoot };
+    const sessions = await listSessions({ cwd, provider: "pi", home, env, runCommand: failAgy });
+    assert.deepEqual(sessions.map((session) => session.id), ["pi-custom"]);
+    assert.deepEqual((await previewSession({ provider: "pi", ref: customRef, turns: 4, home })).turns, [
+      { role: "user", text: "PI_CUSTOM_FLAT" },
+    ]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("Pi history and preview follow the persisted rewind branch across a repaired send", async () => {
+  const home = await mkdtemp(join(tmpdir(), "wb-history-pi-rewind-"));
+  try {
+    const cwd = join(home, "pi-project");
+    await mkdir(cwd);
+    const normalizedCwd = await realpath(cwd);
+    const ref = join(home, ".pi", "agent", "sessions", "--encoded-pi-project--", "pi-rewind.jsonl");
+    await mkdirFor(ref);
+    const rows = [line({ type: "session", version: 3, id: "pi-rewind-session", cwd: normalizedCwd })];
+    let parentId = "pi-rewind-session";
+    for (let round = 1; round <= 6; round += 1) {
+      const userId = `u${round}`;
+      const assistantId = `a${round}`;
+      rows.push(line({
+        type: "message", id: userId, parentId, cwd: normalizedCwd,
+        message: { role: "user", content: [{ type: "text", text: round === 2 || round === 4 ? "Continue" : `PI_USER_R${round}` }] },
+      }));
+      rows.push(line({
+        type: "message", id: assistantId, parentId: userId, cwd: normalizedCwd,
+        message: { role: "assistant", content: [{ type: "text", text: `PI_REPLY_R${round}` }] },
+      }));
+      parentId = assistantId;
+    }
+    rows.push(line({
+      type: "custom", id: "rewind-marker", parentId: "a3", customType: "herdr-pi-rewind",
+      data: { version: 1, operationId: "11111111111111111111111111111111", targetId: "u4" },
+    }));
+    await writeFile(ref, `${rows.join("\n")}\n`);
+
+    const sessions = await listSessions({ cwd, provider: "pi", home, runCommand: failAgy });
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].messageCount, 6);
+    assert.equal(sessions[0].firstMessage, "PI_USER_R1");
+    assert.deepEqual((await previewSession({ provider: "pi", ref, turns: 8, home })).turns, [
+      { role: "user", text: "PI_USER_R1" },
+      { role: "assistant", text: "PI_REPLY_R1" },
+      { role: "user", text: "Continue" },
+      { role: "assistant", text: "PI_REPLY_R2" },
+      { role: "user", text: "PI_USER_R3" },
+      { role: "assistant", text: "PI_REPLY_R3" },
+    ]);
+
+    await writeFile(ref, `${rows.join("\n")}\n${line({
+      type: "message", id: "u4-repaired", parentId: "rewind-marker", cwd: normalizedCwd,
+      message: { role: "user", content: [{ type: "text", text: "PI_REPAIR_R4" }] },
+    })}\n${line({
+      type: "message", id: "a4-repaired", parentId: "u4-repaired", cwd: normalizedCwd,
+      message: { role: "assistant", content: [{ type: "text", text: "PI_REPAIRED_REPLY_R4" }] },
+    })}\n`);
+    assert.deepEqual((await previewSession({ provider: "pi", ref, turns: 8, home })).turns.slice(-2), [
+      { role: "user", text: "PI_REPAIR_R4" },
+      { role: "assistant", text: "PI_REPAIRED_REPLY_R4" },
+    ]);
+    assert.equal((await listSessions({ cwd, provider: "pi", home, runCommand: failAgy }))[0].messageCount, 8);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("CLI can include Registry-driven history filters without changing its legacy array output", async () => {
   const home = await mkdtemp(join(tmpdir(), "wb-history-registry-"));
   try {

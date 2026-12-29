@@ -8,6 +8,7 @@ import { enhanceAgyAdapter } from "./agy-orchestrator.js";
 import { enhanceCodexAsyncQuestionsAdapter } from "./codex-async-questions.js";
 import { enhanceCodexRewindAdapter } from "./codex-rewind.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
+import { enhancePiRewindAdapter } from "./pi-rewind.js";
 
 const CODEX_ASYNC_QUESTIONS_ENV = "HERDR_CHAT_CODEX_ASYNC_QUESTIONS";
 
@@ -111,6 +112,7 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
             const withQuestions = codexAsyncQuestionsEnabled ? enhanceCodexAsyncQuestionsAdapter(enhanced) : enhanced;
             return enhanceCodexRewindAdapter(withQuestions);
           }
+          if (provider.id === "pi") return enhancePiRewindAdapter(adapter);
           if (provider.id === "agy") return enhanceAgyAdapter(adapter);
           return adapter;
         },

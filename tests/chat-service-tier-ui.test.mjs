@@ -264,7 +264,6 @@ test("active service tier summary reserves footer status space at the same width
   ];
   const render = (tiers, serviceTier) => {
     const view = {
-      sub: "peek",
       store: { state: { model: { name: "Codex" }, capabilities: { serviceTiers: tiers, extensionUi: true }, serviceTier } },
       providerId: () => "codex",
       providerName: () => "Codex",
@@ -272,7 +271,7 @@ test("active service tier summary reserves footer status space at the same width
       visibleStatuses: () => statuses,
       hiddenStatuses: () => [],
     };
-    footerControls(view, theme, { width: 710 });
+    footerControls(view, theme, { width: 760 });
     return view;
   };
   const base = render([], "default");

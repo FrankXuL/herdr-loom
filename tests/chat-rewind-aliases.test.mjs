@@ -8,6 +8,7 @@ import {
   rewindDraftScopeKey,
   rewindImageMarker,
   rewindPointRows,
+  rewindPointTimestampMs,
   rewindPreview,
 } from "../mods/chat/rewind.js";
 
@@ -32,6 +33,7 @@ test("Claude replacement aliases atomically retain pending native cutpoint and c
   const replacementId = "33333333-3333-4333-8333-333333333333";
   const aliases = store();
   await aliases.load();
+  await aliases.saveDraft(rewindDraftScopeKey("claude", sourcePath), { text: "older unsent draft" });
 
   await aliases.link("claude", sourcePath, replacementPath, {
     sourceId,
@@ -39,6 +41,8 @@ test("Claude replacement aliases atomically retain pending native cutpoint and c
     beforeAssistantId: "44444444-4444-4444-8444-444444444444",
     replacementId,
     pending: true,
+    forkSourcePath: "/sessions/native-source.jsonl",
+    forkSourceId: "55555555-5555-4555-8555-555555555555",
     draft: { text: "corrected prompt", images: [], quotes: [] },
   });
 
@@ -50,6 +54,8 @@ test("Claude replacement aliases atomically retain pending native cutpoint and c
     sourceId,
     beforeAssistantId: "44444444-4444-4444-8444-444444444444",
     replacementId,
+    forkSourcePath: "/sessions/native-source.jsonl",
+    forkSourceId: "55555555-5555-4555-8555-555555555555",
     pending: true,
   });
   assert.deepEqual(aliases.recovery("claude", sourcePath), {
@@ -58,10 +64,14 @@ test("Claude replacement aliases atomically retain pending native cutpoint and c
     sourceId,
     beforeAssistantId: "44444444-4444-4444-8444-444444444444",
     replacementId,
+    forkSourcePath: "/sessions/native-source.jsonl",
+    forkSourceId: "55555555-5555-4555-8555-555555555555",
     pending: true,
     replacementPath,
   });
-  assert.equal(aliases.draft(rewindDraftScopeKey("claude", replacementPath)).text, "corrected prompt");
+  const draft = aliases.draft(rewindDraftScopeKey("claude", replacementPath));
+  assert.equal(draft.text, "corrected prompt");
+  assert.equal(draft.recoveries.at(-1).text, "older unsent draft", "the previous Composer draft remains recoverable");
 
   await aliases.link("claude", sourcePath, replacementPath, {
     sourceId,
@@ -89,6 +99,13 @@ test("rewind image markers are provider-specific and keep the Codex default sign
   assert.equal(row.text, "fix");
   assert.equal(row.requiresAttachments, true);
   assert.equal(rewindPreview(row, "pi").text, "fix");
+});
+
+test("rewind timestamps are parsed only from the optional ref prefix", () => {
+  assert.equal(rewindPointTimestampMs("33333333-3333-4333-8333-333333333333:1798553702123~native-id"), 1798553702123);
+  assert.equal(rewindPointTimestampMs("33333333-3333-4333-8333-333333333333~native-id"), null);
+  assert.equal(rewindPointTimestampMs("ref:not-a-time~native-id"), null);
+  assert.equal(rewindPointTimestampMs("ref:999999999999999999999~native-id"), null);
 });
 
 test("Claude client control strings differ from Codex only in the provider token", () => {

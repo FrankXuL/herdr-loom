@@ -24,6 +24,19 @@ export function cleanRewindPointText(value, provider = "codex") {
   };
 }
 
+/** Read the optional epoch-millisecond timestamp carried by a rewind picker ref. */
+export function rewindPointTimestampMs(value) {
+  if (typeof value !== "string") return null;
+  const separator = value.indexOf("~");
+  if (separator < 1) return null;
+  const colon = value.slice(0, separator).lastIndexOf(":");
+  if (colon < 1) return null;
+  const raw = value.slice(colon + 1, separator);
+  if (!/^\d+$/.test(raw)) return null;
+  const time = Number(raw);
+  return Number.isSafeInteger(time) && time >= 0 ? time : null;
+}
+
 /** Read the native Codex cutpoint from a picker ref without accepting an unbound ref. */
 export function codexRewindTurnId(value) {
   if (typeof value !== "string") return null;
@@ -71,7 +84,7 @@ function normalizeComposerDraft(value) {
 
 function normalizeRecovery(value) {
   if (!isObject(value) || typeof value.id !== "string" || !value.id) return null;
-  return { id: value.id, ...normalizeComposerDraft(value) };
+  return { id: value.id, ...normalizeComposerDraft(value), ...(value.requiresAttachments === true ? { requiresAttachments: true } : {}) };
 }
 
 function normalizeAliases(value) {
@@ -112,6 +125,8 @@ function normalizeAliases(value) {
         ...(typeof entry.beforeAssistantId === "string" && entry.beforeAssistantId ? { beforeAssistantId: entry.beforeAssistantId } : {}),
         ...(entry.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
         ...(typeof entry.replacementId === "string" && entry.replacementId ? { replacementId: entry.replacementId } : {}),
+        ...(typeof entry.forkSourcePath === "string" && entry.forkSourcePath ? { forkSourcePath: entry.forkSourcePath } : {}),
+        ...(typeof entry.forkSourceId === "string" && entry.forkSourceId ? { forkSourceId: entry.forkSourceId } : {}),
         ...(typeof entry.pending === "boolean" ? { pending: entry.pending } : {}),
       };
     }
@@ -161,6 +176,8 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       ...(typeof metadata.beforeAssistantId === "string" && metadata.beforeAssistantId ? { beforeAssistantId: metadata.beforeAssistantId } : {}),
       ...(metadata.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
       ...(typeof metadata.replacementId === "string" && metadata.replacementId ? { replacementId: metadata.replacementId } : {}),
+      ...(typeof metadata.forkSourcePath === "string" && metadata.forkSourcePath ? { forkSourcePath: metadata.forkSourcePath } : {}),
+      ...(typeof metadata.forkSourceId === "string" && metadata.forkSourceId ? { forkSourceId: metadata.forkSourceId } : {}),
       ...(typeof metadata.pending === "boolean" ? { pending: metadata.pending } : {}),
     };
     rewindHistory[provider] = { ...(rewindHistory[provider] ?? {}), [latest]: entry };
@@ -185,11 +202,22 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
   }
   if (metadata && isObject(metadata.draft) && targetDraftKey) {
     const existing = drafts[targetDraftKey];
+    const selected = normalizeComposerDraft(metadata.draft);
+    const recoveries = new Map((existing?.recoveries ?? []).map((recovery) => [recovery.id, recovery]));
+    const hasExisting = existing && (existing.text || existing.images?.length || existing.quotes?.length || existing.requiresAttachments);
+    const sameAsExisting = hasExisting && existing.text === selected.text
+      && JSON.stringify(existing.images ?? []) === JSON.stringify(selected.images)
+      && JSON.stringify(existing.quotes ?? []) === JSON.stringify(selected.quotes)
+      && existing.requiresAttachments === (metadata.draft.requiresAttachments === true);
+    if (hasExisting && !sameAsExisting) {
+      const id = `rewind:${sourceDraftKey ?? targetDraftKey}`;
+      recoveries.set(id, normalizeRecovery({ id, ...existing }));
+    }
     drafts[targetDraftKey] = {
-      ...normalizeComposerDraft(metadata.draft),
+      ...selected,
       requiresAttachments: metadata.draft.requiresAttachments === true,
       updatedAt: Number.isFinite(metadata.draft.updatedAt) ? metadata.draft.updatedAt : Date.now(),
-      recoveries: existing?.recoveries ?? [],
+      recoveries: [...recoveries.values()].slice(-16),
     };
   }
   return { version: 1, aliases, drafts, rewindHistory };

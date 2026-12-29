@@ -84,7 +84,7 @@ function stableSnapshot(points) {
     reply: typeof point.reply === "string" ? point.reply : "",
     exact: point.exact === true,
     requiresAttachments: point.requiresAttachments === true,
-    imageBlocks: Array.isArray(point.imageBlocks) ? point.imageBlocks : [],
+    imageCount: Array.isArray(point.imageBlocks) ? point.imageBlocks.length : 0,
     timestampMs: Number.isSafeInteger(point.timestampMs) ? point.timestampMs : null,
   })));
 }

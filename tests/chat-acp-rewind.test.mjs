@@ -190,8 +190,8 @@ test("an existing provider fork method remains intact when ACP rewind adds the H
 
 test("Agy exact apply revalidates the native list, persists the alias, and consumes its reference once", async () => {
   let points = [
-    { id: "assistant-before-one", text: "first", reply: "reply one", exact: true, requiresAttachments: false },
-    { id: "assistant-before-two", text: "second", reply: "reply two", exact: true, requiresAttachments: false },
+    { id: "assistant-before-one", text: "Continue", reply: "reply one", exact: true, requiresAttachments: true, imageBlocks: [{ type: "image", data: Buffer.from("image A").toString("base64"), mimeType: "image/png" }] },
+    { id: "assistant-before-two", text: "Continue", reply: "reply two", exact: true, requiresAttachments: true, imageBlocks: [{ type: "image", data: Buffer.from("image B").toString("base64"), mimeType: "image/png" }] },
   ];
   const state = fixtureAdapter(points);
   state.adapter.id = "agy";
@@ -217,10 +217,14 @@ test("Agy exact apply revalidates the native list, persists the alias, and consu
   await state.adapter.prompt({ id: "list", text: acpRewindListControl("agy"), images: [] });
   const listed = await state.adapter.forkPoints();
   const target = listed[1];
+  const selectedImage = rewindImageDetails(target.id);
+  assert.equal(selectedImage.imageCount, 1);
+  await assert.rejects(readFile(selectedImage.imageFiles[0].path), { code: "ENOENT" });
   const result = await state.adapter.prompt({ id: "apply", text: `${acpRewindApplyPrefix("agy")}${target.id}`, images: [] });
 
   assert.deepEqual(result, { disposition: "handled" });
   assert.equal(committed, true);
+  assert.equal(await readFile(selectedImage.imageFiles[0].path, "utf8"), "image B");
   assert.deepEqual(calls.map(([kind]) => kind), ["list", "list", "apply"]);
   assert.deepEqual(calls[2][1], { sourceSessionId: "source-session", pointId: "assistant-before-two" });
   assert.equal(linked.length, 1);

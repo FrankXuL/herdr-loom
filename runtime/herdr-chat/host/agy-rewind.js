@@ -398,13 +398,14 @@ export function enhanceAgyRewindAdapter(adapter) {
         if (exactId && seen.has(exactId)) exactId = null;
         const id = exactId ?? contextId(turn, index);
         seen.add(id);
+      const imageBlocks = userImageBlocks(turn);
         const point = {
           id,
           text: stringValue(turn.text),
           reply: stringValue(turn.reply),
           exact: Boolean(exactId),
           requiresAttachments: Boolean(turn.requiresAttachments),
-          ...(userImageBlocks(turn).length ? { imageBlocks: userImageBlocks(turn) } : {}),
+          ...(imageBlocks.length ? { imageBlocks } : {}),
         };
         issuedPoints.set(id, {
           process,

@@ -17,8 +17,9 @@ async function readJson(path) {
 }
 
 async function resolvedSessionFile(provider, sessionFile) {
-  if ((provider !== "codex" && provider !== "claude") || typeof sessionFile !== "string" || !sessionFile) return sessionFile;
-  const providerLabel = provider === "claude" ? "Claude" : "Codex";
+  if (!["codex", "claude", "agy", "myflicker"].includes(provider)
+    || typeof sessionFile !== "string" || !sessionFile) return sessionFile;
+  const providerLabel = ({ codex: "Codex", claude: "Claude", agy: "Agy", myflicker: "MyFlicker" })[provider];
   const file = `${stateDir()}/${REWIND_SESSION_ALIASES_FILE}`;
   let text;
   try { text = await readTextFile(file); } catch (error) {

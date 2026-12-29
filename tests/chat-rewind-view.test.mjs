@@ -359,6 +359,34 @@ test("/resume hides replaced Claude snippets and offers a safe synthetic row whi
   assert.equal(h.chat.picker.all[0].label, "Corrected conversation");
 });
 
+for (const provider of ["agy", "myflicker"]) {
+  test(`/resume cold-loads ${provider} aliases before exposing saved session rows`, async () => {
+    const sourcePath = `/sessions/${provider}-source.jsonl`;
+    const replacementPath = `/sessions/${provider}-replacement.jsonl`;
+    const h = fixture({ provider, capabilities: { [`${provider}Rewind`]: true }, sessionFile: replacementPath, initialText: "" });
+    let aliasMapLoaded = false;
+    let aliasLoads = 0;
+    h.aliases.load = async () => {
+      aliasLoads += 1;
+      aliasMapLoaded = true;
+    };
+    h.aliases.resolve = (_provider, reference) => aliasMapLoaded && reference === sourcePath ? replacementPath : reference;
+    h.chat.req = async () => ({ loading: false, sessions: [
+      { path: sourcePath, name: `SECRET ${provider} source title`, firstMessage: "source-only text", modified: 1, messageCount: 4, cwd: "/work" },
+      { path: replacementPath, name: `Correct ${provider} replacement`, firstMessage: "corrected text", modified: 2, messageCount: 5, cwd: "/work" },
+    ] });
+
+    h.chat.openSessionsPicker(h.cx);
+    await h.settle();
+    assert.equal(aliasLoads, 1, "the first /resume query loads the durable map even in a newly opened UI");
+    assert.deepEqual(h.chat.picker.all.map((row) => row.value), [replacementPath],
+      "the old source is collapsed into its already-listed replacement");
+    assert.equal(h.chat.picker.all[0].label, `Correct ${provider} replacement`);
+    assert.doesNotMatch(textIn(h.chat.picker.view(theme, () => {}, { width: 240 })), /SECRET|source-only text/,
+      "the cached source title and first message are not shown after alias resolution");
+  });
+}
+
 test("confirm rewinds once, leaves the selected turn as an unsent editable draft, and restores it after the Chat reopens", async () => {
   const quoteChip = { id: "reply:prior", source: "Primary Agent", label: "Earlier config", text: "Keep the existing workspace changes." };
   const expectedQuote = parseQuotedMessage(composeQuotedMessage("Continue", [quoteChip])).quotes[0];
@@ -864,9 +892,11 @@ test("confirmed MyFlicker rebuild keeps the Host-committed alias and restores on
     text: `prompt-${index + 1}`,
     reply: `answer-${index + 1}`,
     requiresAttachments: index === 1,
+    timestampMs: 2_000 + index,
   }));
   for (const point of h.originalPoints) {
     const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.id = `picker-ref-${turn}:${turns[turn - 1].timestampMs}~native%2Fturn-${turn}`;
     point.text = encodeRewindPointText({ ...turns[turn - 1], exact: false });
   }
   const prefix = rewindContextPreview(turns.slice(0, 3)).prefix;
@@ -876,6 +906,7 @@ test("confirmed MyFlicker rebuild keeps the Host-committed alias and restores on
       sourcePath: "/sessions/original.jsonl",
       sourceId: "source-native-id",
       replacementId: "replacement-native-id",
+      beforeTurnId: "native/turn-4",
       mode: "context",
       cwd: "/workspace/synthetic",
       prefix,
@@ -901,6 +932,39 @@ test("confirmed MyFlicker rebuild keeps the Host-committed alias and restores on
   assert.equal(h.admissions.length, 0, "the correction remains unsent after the replacement is loaded");
 });
 
+test("MyFlicker context replacement with an empty prefix still checks the selected beforeTurnId", async () => {
+  const h = fixture({
+    provider: "myflicker",
+    capabilities: { myflickerRewind: true },
+    initialText: "",
+    nextSessionFile: "/sessions/myflicker-wrong-turn.jsonl",
+    replacementHistory: {
+      sourcePath: "/sessions/original.jsonl",
+      sourceId: "source-native-id",
+      replacementId: "replacement-native-id",
+      beforeTurnId: "native/turn-2",
+      mode: "context",
+      prefix: [],
+    },
+    reboundRecipient: "primary:c-rewind-test-myflicker-wrong-turn",
+  });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ text: `prompt-${turn}`, reply: `answer-${turn}`, exact: false });
+  }
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 1);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  const confirm = h.chat.picker.all.findIndex((choice) => choice.value === "confirm");
+  h.chat.picker.choose(confirm, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.notEqual(h.chat.rewindBlocked, null, "an empty prefix cannot hide a changed context cutpoint");
+  assert.equal(h.admissions.length, 0, "the selected first-turn draft is not admitted after the cutpoint mismatch");
+  assert.match(h.flashes.at(-1), /sending is blocked/);
+});
+
 test("confirmed Agy exact replacement uses the Host-committed alias without rewriting the cutpoint", async () => {
   const h = fixture({
     provider: "agy",
@@ -911,6 +975,7 @@ test("confirmed Agy exact replacement uses the Host-committed alias without rewr
       sourcePath: "/sessions/original.jsonl",
       sourceId: "agy-source-native-id",
       replacementId: "agy-replacement-native-id",
+      beforeTurnId: "native/turn-4",
       mode: "exact",
       cwd: "/workspace/synthetic",
     },
@@ -932,6 +997,38 @@ test("confirmed Agy exact replacement uses the Host-committed alias without rewr
   assert.equal(h.chat.rewindDraftKey, rewindDraftScopeKey("agy", "/sessions/agy-replacement.jsonl"));
   assert.equal(h.composer.value, "prompt-4");
   assert.equal(h.admissions.length, 0);
+});
+
+test("Agy exact replacement with a changed cutpoint cannot commit the selected draft", async () => {
+  const h = fixture({
+    provider: "agy",
+    capabilities: { agyRewind: true },
+    initialText: "",
+    nextSessionFile: "/sessions/agy-wrong-cutpoint.jsonl",
+    replacementHistory: {
+      sourcePath: "/sessions/original.jsonl",
+      sourceId: "agy-source-native-id",
+      replacementId: "agy-replacement-native-id",
+      beforeTurnId: "native/turn-3",
+      mode: "exact",
+      cwd: "/workspace/synthetic",
+    },
+    reboundRecipient: "primary:c-rewind-test-agy-wrong-cutpoint",
+  });
+  for (const point of h.originalPoints) {
+    const turn = Number(point.id.match(/turn-(\d+)$/)?.[1]);
+    point.text = encodeRewindPointText({ text: `prompt-${turn}`, reply: `answer-${turn}`, exact: turn === 4 });
+  }
+  h.chat.openRewindPicker(h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.notEqual(h.chat.rewindBlocked, null, "a replacement committed at another cutpoint blocks sending");
+  assert.equal(h.admissions.length, 0, "the selected turn is not admitted as a send after the cutpoint mismatch");
+  assert.match(h.flashes.at(-1), /sending is blocked/);
 });
 
 test("a failed Agy exact apply reloads a fresh context choice and never applies it without new confirmation", async () => {

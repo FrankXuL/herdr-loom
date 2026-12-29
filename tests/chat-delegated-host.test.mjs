@@ -356,6 +356,71 @@ test("Primary Connection resolves a cold Claude session through chained rewind a
   connection.close();
 });
 
+test("Primary Connection starts Agy on the latest session from a cold legacy entry", async () => {
+  const runtime = loadRuntime({
+    config: config({ agy: "agy" }),
+    agents: [{ key: "agy", installed: true }],
+    registryEntry: () => null,
+  });
+  runtime.files.set(`${runtime.appHome}/data/herdr-chat/rewind-session-aliases.json`, JSON.stringify({
+    version: 1,
+    aliases: { agy: {
+      "/agy/source.jsonl": "/agy/first-replacement.jsonl",
+      "/agy/first-replacement.jsonl": "/agy/latest-replacement.jsonl",
+    } },
+    drafts: {},
+    rewindHistory: {},
+  }));
+  const connection = new runtime.Connection({
+    chat: "chat-agy-cold-rewind-test",
+    cwd: "/work/tree",
+    provider: "agy",
+    session: "/agy/source.jsonl",
+    place: () => ({ space: "space-1", tab: "tab-1" }),
+  });
+  await connection.ensureHost(fakeCx(runtime.clock), null);
+  assert.equal(runtime.started[0][runtime.started[0].indexOf("--provider") + 1], "agy");
+  assert.equal(runtime.started[0][runtime.started[0].indexOf("--session") + 1], "/agy/latest-replacement.jsonl",
+    "a cold Agy entry follows every saved alias before launching the provider host");
+  connection.close();
+});
+
+test("Primary Connection starts MyFlicker on the committed physical replacement from a cold legacy entry", async () => {
+  const runtime = loadRuntime({
+    config: config({ myflicker: "myflicker" }),
+    agents: [{ key: "myflicker", installed: true }],
+    registryEntry: () => null,
+  });
+  const sourcePath = "/myflicker/projects/workspace/source-session.jsonl";
+  const replacementPath = "/myflicker/projects/workspace/replacement-session.jsonl";
+  runtime.files.set(`${runtime.appHome}/data/herdr-chat/rewind-session-aliases.json`, JSON.stringify({
+    version: 1,
+    aliases: {},
+    drafts: {},
+    rewindHistory: { myflicker: {
+      [replacementPath]: {
+        sourcePath,
+        sourceId: "source-session",
+        replacementId: "replacement-session",
+        mode: "context",
+        prefix: [],
+      },
+    } },
+  }));
+  const connection = new runtime.Connection({
+    chat: "chat-myflicker-cold-rewind-test",
+    cwd: "/work/tree",
+    provider: "myflicker",
+    session: sourcePath,
+    place: () => ({ space: "space-1", tab: "tab-1" }),
+  });
+  await connection.ensureHost(fakeCx(runtime.clock), null);
+  assert.equal(runtime.started[0][runtime.started[0].indexOf("--provider") + 1], "myflicker");
+  assert.equal(runtime.started[0][runtime.started[0].indexOf("--session") + 1], replacementPath,
+    "a cold MyFlicker entry follows the Host-verified physical replacement ref");
+  connection.close();
+});
+
 test("a slow attachment sweep with intervening host records times out without reconnecting", async () => {
   const runtime = loadRuntime();
   const received = [];

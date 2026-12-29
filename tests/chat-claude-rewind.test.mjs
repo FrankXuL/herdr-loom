@@ -84,6 +84,47 @@ function lifecycleAdapter({ sourcePath, replacementPath, sourceId, sourcePoints,
   return { adapter, emitted, starts, forkCalls };
 }
 
+function forkableAdapter({ sourcePath, sourceId, points, failStart = () => false }) {
+  const emitted = [];
+  const forkCalls = [];
+  let historyEvents = points.map(({ text }) => ({ type: "user_message", text, images: 0 }));
+  const adapter = {
+    capabilities: { fork: true },
+    file: sourcePath,
+    sessionId: sourceId,
+    forked: null,
+    async prompt() { return { disposition: "started" }; },
+    async forkPoints() { return points.map(({ id, text }) => ({ id, text })); },
+    async fork(nativeId) {
+      forkCalls.push(nativeId);
+      const index = points.findIndex((point) => point.id === nativeId);
+      if (index < 0) throw new Error("missing native point");
+      const point = points[index];
+      if (point.at) this.forked = {
+        from: sourceId,
+        fromFile: sourcePath,
+        at: point.at,
+        file: join(dirname(sourcePath), `${randomUUID()}.jsonl`),
+      };
+      else this.forked = null;
+      await this.restart(this.forked?.file ?? null);
+      historyEvents = points.slice(0, index).map(({ text }) => ({ type: "user_message", text, images: 0 }));
+      return { text: point.text };
+    },
+    async restart(path) { await this.start(path, {}); },
+    async switchSession(path) { await this.restart(path); },
+    async start(path) {
+      this.file = path;
+      this.sessionId = path.split("/").at(-1).replace(/\.jsonl$/, "");
+      this.emit({ type: "session", id: this.sessionId, file: path });
+      if (failStart(path)) throw new Error("Claude start timed out");
+    },
+    async history() { return historyEvents; },
+    emit(event) { emitted.push(event); },
+  };
+  return { adapter, emitted, forkCalls };
+}
+
 test("providers-loader wires Claude rewind to the trusted helper module and appHome sidecar", async (t) => {
   const appHome = await mkdtemp(join(tmpdir(), "herdr-claude-loader-test-"));
   t.after(() => rm(appHome, { recursive: true, force: true }));
@@ -448,4 +489,162 @@ test("Claude does not publish a replacement when durable alias persistence fails
   assert.equal(adapter.file, sourcePath, "the old native session remains active after persistence failure");
   assert.equal(adapter.forked, null, "a failed replacement does not leave a stale native fork intent in memory");
   assert.deepEqual(emitted.map((event) => event.file), [sourcePath], "the replacement session event is withheld");
+});
+
+test("Claude can rewind a still-pending native fork three times and resolves every old ref to the latest replacement", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const points = Array.from({ length: 6 }, (_, index) => ({
+    id: randomUUID(),
+    text: `turn ${index + 1}`,
+    at: index === 0 ? null : `assistant-${index}`,
+  }));
+  let refNumber = 0;
+  const createRef = () => `00000000-0000-4000-8000-${String(++refNumber).padStart(12, "0")}`;
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  const fixture = forkableAdapter({ sourcePath, sourceId, points });
+  enhanceClaudeRewindAdapter(fixture.adapter, { ...config, createRef });
+
+  const applyAt = async (index) => {
+    await fixture.adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+    const listed = await fixture.adapter.forkPoints();
+    assert.ok(listed.length > index);
+    const selection = listed[index].id;
+    const nativeId = decodeURIComponent(selection.slice(selection.indexOf("~") + 1));
+    await fixture.adapter.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${selection}`, images: [] });
+    assert.equal(fixture.forkCalls.at(-1), nativeId);
+    assert.equal(fixture.adapter.sessionId, selection.slice(0, selection.indexOf("~")));
+    return fixture.adapter.file;
+  };
+
+  const firstReplacement = await applyAt(3);
+  const secondReplacement = await applyAt(2);
+  const latestReplacement = await applyAt(1);
+  const aliases = diskAliases(config.stateFile);
+  await aliases.load();
+
+  assert.equal(aliases.resolve("claude", sourcePath), latestReplacement);
+  assert.equal(aliases.resolve("claude", firstReplacement), latestReplacement);
+  assert.equal(aliases.resolve("claude", secondReplacement), latestReplacement);
+  assert.deepEqual(fixture.forkCalls, [points[3].id, points[2].id, points[1].id],
+    "each confirm applies its selected native UUID exactly once");
+  assert.equal(aliases.resolvedHistory("claude", latestReplacement).sourcePath, secondReplacement,
+    "the newest metadata keeps the direct previous ref for UI verification");
+  assert.equal(aliases.resolvedHistory("claude", latestReplacement).forkSourcePath, sourcePath,
+    "the actual native source file remains available for the next pending recovery");
+  assert.equal(aliases.resolvedHistory("claude", latestReplacement).pending, true);
+});
+
+test("Claude rewind before the first user turn persists an empty replacement without inventing a native checkpoint", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const points = [
+    { id: randomUUID(), text: "first user turn", at: null },
+    { id: randomUUID(), text: "second user turn", at: "assistant-after-first" },
+  ];
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  const fixture = forkableAdapter({ sourcePath, sourceId, points });
+  enhanceClaudeRewindAdapter(fixture.adapter, { ...config, createRef: () => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+
+  await fixture.adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const [firstTurn] = await fixture.adapter.forkPoints();
+  await fixture.adapter.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${firstTurn.id}`, images: [] });
+
+  const aliases = diskAliases(config.stateFile);
+  await aliases.load();
+  const replacementPath = aliases.resolve("claude", sourcePath);
+  assert.notEqual(replacementPath, sourcePath);
+  assert.equal(fixture.adapter.file, replacementPath);
+  assert.equal(fixture.adapter.forked, null, "there is no prior assistant to use as a fork checkpoint");
+  assert.equal(aliases.resolvedHistory("claude", replacementPath).beforeAssistantId, null);
+  assert.deepEqual(await fixture.adapter.history(), [], "the retained conversation before the first user turn is empty");
+});
+
+test("Claude rejects a cutpoint whose source history changed after listing and keeps the original session active", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const points = [
+    { id: randomUUID(), text: "turn one", at: "assistant-one" },
+    { id: randomUUID(), text: "turn two", at: "assistant-two" },
+  ];
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  const fixture = forkableAdapter({ sourcePath, sourceId, points });
+  enhanceClaudeRewindAdapter(fixture.adapter, { ...config, createRef: () => "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" });
+
+  await fixture.adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const [, selected] = await fixture.adapter.forkPoints();
+  points[0] = { ...points[0], text: "source changed after listing" };
+  await assert.rejects(
+    fixture.adapter.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${selected.id}`, images: [] }),
+    /history changed; load the rewind list again/i,
+  );
+
+  assert.equal(fixture.adapter.file, sourcePath);
+  assert.equal(fixture.adapter.sessionId, sourceId);
+  assert.deepEqual(fixture.forkCalls, [], "an invalidated selection never reaches Claude's native fork");
+  assert.deepEqual(fixture.emitted, [], "the existing session remains the only published session");
+});
+
+test("Claude startup timeout withholds the replacement and restores the original session", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const points = [
+    { id: randomUUID(), text: "kept", at: "assistant-kept" },
+    { id: randomUUID(), text: "selected", at: "assistant-selected" },
+  ];
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  let replacementPath = null;
+  const fixture = forkableAdapter({ sourcePath, sourceId, points, failStart: (path) => path === replacementPath });
+  enhanceClaudeRewindAdapter(fixture.adapter, { ...config, createRef: () => "cccccccc-cccc-4ccc-8ccc-cccccccccccc" });
+
+  await fixture.adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const [, selected] = await fixture.adapter.forkPoints();
+  replacementPath = join(dirname(sourcePath), `${selected.id.slice(0, selected.id.indexOf("~"))}.jsonl`);
+  await assert.rejects(
+    fixture.adapter.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${selected.id}`, images: [] }),
+    /Claude start timed out/,
+  );
+
+  assert.equal(fixture.adapter.file, sourcePath);
+  assert.equal(fixture.adapter.sessionId, sourceId);
+  assert.equal(fixture.adapter.forked, null);
+  assert.deepEqual(fixture.emitted.map((event) => event.file), [sourcePath], "the replacement event is never released after a failed start");
+  const aliases = diskAliases(config.stateFile);
+  await aliases.load();
+  assert.equal(aliases.resolve("claude", sourcePath), sourcePath, "an unverified replacement is not committed to the visible alias map");
+});
+
+test("Claude cold-start timeout does not publish or clear a saved pending replacement", async (t) => {
+  const config = await configured(t);
+  const sourceId = randomUUID();
+  const replacementId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const sourcePath = join(dirname(config.stateFile), `${sourceId}.jsonl`);
+  const replacementPath = join(dirname(sourcePath), `${replacementId}.jsonl`);
+  const points = [
+    { id: randomUUID(), text: "retained", at: "assistant-retained" },
+    { id: randomUUID(), text: "removed", at: "assistant-removed" },
+  ];
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  await seedPendingClaudeRecovery(config, sourcePath, replacementPath, sourceId, replacementId, points[1].id, points[1].at);
+  const fixture = forkableAdapter({ sourcePath, sourceId, points, failStart: (path) => path === replacementPath });
+  enhanceClaudeRewindAdapter(fixture.adapter, config);
+
+  await assert.rejects(fixture.adapter.start(replacementPath, {}), /Claude start timed out/);
+
+  assert.deepEqual(fixture.emitted, [], "the partially-started replacement is hidden behind the session event gate");
+  assert.deepEqual(fixture.forkCalls, [], "cold recovery reconstructs the process arguments without applying another fork");
+  const aliases = diskAliases(config.stateFile);
+  await aliases.load();
+  assert.equal(aliases.recovery("claude", sourcePath).replacementPath, replacementPath);
+  assert.equal(aliases.resolvedHistory("claude", replacementPath).pending, true,
+    "failed cold startup does not claim the new transcript was verified");
 });

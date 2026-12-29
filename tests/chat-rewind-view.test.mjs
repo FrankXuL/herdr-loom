@@ -148,7 +148,7 @@ function timeline(turns = 6) {
   }).flat();
 }
 
-function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, switchFailures = 0, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null, attachFailures = [] } = {}) {
+function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, applyFailureBeforeCut = false, switchFailures = 0, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null, attachFailures = [] } = {}) {
   const activeCapabilities = capabilities ?? (provider === "codex" ? { codexRewind: true } : {});
   const listControl = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", `${provider}-rewind`);
   const controlPrefix = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", `${provider}-rewind`);
@@ -259,6 +259,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
         const selected = String(args.text).slice(controlPrefix.length);
         const index = activePoints.findIndex((point) => point.id === selected);
         if (index < 0) throw new Error("expired rewind choice");
+        if (applyFailureBeforeCut) throw new Error("connection failed before applying the rewind");
         activePoints = activePoints.slice(index + 1);
         if (dropControlReply) throw new Error("connection closed after Codex applied the rewind");
         return { disposition: "handled" };
@@ -541,7 +542,7 @@ test("a blocked rewind can only verify the applied cut and keeps queued sends pa
   h.composer.set("/rewind");
   h.chat.send(h.cx);
   await h.settle();
-  assert.equal(h.chat.rewindBlocked, null);
+  assert.equal(h.chat.rewindBlocked, null, `${h.flashes.at(-1)} :: ${JSON.stringify(h.requests.filter(({ op }) => op === "switch_session"))}`);
   assert.equal(h.chat.rewindPending, null);
   assert.equal(h.composer.value, "Continue");
   assert.equal(h.savedDraft().text, "Continue", "verified recovery persists the selected editable draft");
@@ -550,6 +551,37 @@ test("a blocked rewind can only verify the applied cut and keeps queued sends pa
     "/rewind retries history verification without reapplying the cut");
   assert.equal(h.admissions.length, 0);
   assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 1);
+});
+
+test("blocked recovery restores the original draft when reloaded history is unchanged", async () => {
+  const queued = { id: "queued-before-rewind", text: "send after recovery" };
+  const quote = { id: "reply:old", source: "Primary Agent", label: "old quote", text: "quoted context" };
+  const h = fixture({ queueItems: [queued], initialText: "unsent original text", applyFailureBeforeCut: true, switchFailures: 3 });
+  h.composer.chips = [{ path: "/tmp/original.png", size: { w: 400, h: 300 } }];
+  h.composer.quotes = [quote];
+  h.queue.state.paused = { status: "stopped", reason: "user pause" };
+  const originalDraft = h.composer.draft();
+  h.chat.clientCommand("rewind", "", h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked);
+  assert.match(h.flashes.at(-1), /\/rewind/);
+  for (let attempt = 0; attempt < 4 && h.chat.rewindBlocked; attempt++) {
+    h.composer.set("/rewind");
+    h.chat.send(h.cx);
+    await h.settle();
+  }
+  assert.equal(h.chat.rewindBlocked, null, h.flashes.at(-1));
+  assert.deepEqual(h.composer.draft(), originalDraft);
+  assert.deepEqual(h.queue.state.paused, { status: "stopped", reason: "user pause" });
+  assert.deepEqual(h.queue.state.items, [queued]);
+  assert.equal(h.savedDraft().text, "", "the unapplied selected correction draft is removed");
+  assert.deepEqual(h.savedDraft().images, []);
+  assert.deepEqual(h.savedDraft().quotes, []);
+  assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 1);
+  assert.equal(h.admissions.length, 0);
 });
 
 test("ordinary send, queued Send now, and Continue are blocked while rewind is awaiting confirmation", async () => {

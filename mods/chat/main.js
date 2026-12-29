@@ -3017,10 +3017,6 @@ export default class HerdrChat extends View {
   }
 
   pendingQueueControl(op, itemId, cx, expectedRunId = null) {
-    if (["now", "retry", "continue"].includes(op) && this.rewindBlocked) {
-      this.flash(`The ${this.providerName()} history is blocked. Use /rewind to retry history verification first.`, cx);
-      return;
-    }
     if (["now", "retry", "continue"].includes(op) && !this.guardRewindPending("send queued messages", cx)) return;
     const row = this.sendQueue.all().find((entry) => entry.item.id === itemId);
     if (!row || !this.queueRecipientVisible(row.recipientId)) return;
@@ -4126,9 +4122,11 @@ export default class HerdrChat extends View {
         }
         if (this.sameRewindTurnIds(ids, blocked.pending.snapshotTurnIds)) {
           await this.removePreviousRewindDraft(blocked.pending);
+          this.composer.restoreDraft(blocked.pending.draft);
+          this.rewindRequiresAttachments = Boolean(blocked.pending.draft?.requiresAttachments || blocked.pending.draft?.images?.length);
           this.rewindBlocked = null;
           this.cancelRewindPending(blocked.pending);
-          this.flash(`${this.providerName()} history is back at its original cut. The rewind was not applied; your draft is still available.`, cx);
+          this.flash(`${this.providerName()} history is back at its original cut. Your original draft was restored; the queue remains paused.`, cx);
           return;
         }
         this.flash(`${this.providerName()} history is still blocked because neither the original nor selected cut could be verified.`, cx);
@@ -4718,7 +4716,6 @@ export default class HerdrChat extends View {
     await this.delegation?.rewindPrimarySession?.(newSessionFile, new Set(pending.keptAnchorIds), delegationOptions);
     const attachments = await this.restoreRewindAttachments(pending, cx);
     this.primarySessionFile = newSessionFile;
-    this.rewindBlocked = null;
     this.rewindDraftScopeToken += 1;
     this.rewindDraftRequestedSessionFile = newSessionFile;
     this.rewindDraftKey = rewindDraftScopeKey(pending.provider, this.rewindAliases.resolve(pending.provider, newSessionFile));
@@ -4734,6 +4731,7 @@ export default class HerdrChat extends View {
       images: attachments.images,
       quotes: pending.preview.quotes ?? [],
     });
+    this.rewindBlocked = null;
     pending.status = "done";
     this.rewindPending = null;
     if (attachments.missing && attachments.images.length) {
@@ -4836,20 +4834,12 @@ export default class HerdrChat extends View {
           this.log(`rewind verification failed: ${message(reloadError)}`);
         }
         const attachments = pending.attachmentRestore;
-        this.rewindBlocked = {
-          sessionFile: pending.oldSessionFile,
-          expectedTurnIds: pending.expectedTurnIds,
-          preview: pending.preview,
-          images: attachments?.images ?? [],
-          requiresAttachments: attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments),
-          pending,
-          at: Date.now(),
-        };
+        this.rewindBlocked = { sessionFile: pending.oldSessionFile, pending, checking: false };
         this.rewindDraftActive = true;
         this.rewindRequiresAttachments = attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments);
         this.composer.restoreDraft({ text: pending.preview.text, images: attachments?.images ?? [], quotes: pending.preview.quotes ?? [] });
         pending.status = "blocked";
-        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked until the session is reloaded. ${detail}`, cx);
+        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked; use /rewind to retry history verification. ${detail}`, cx);
         this.debug.mark();
         cx.notify();
       }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 test("MyFlicker session paths use its cwd slug and config-home root", async () => {
@@ -67,6 +69,31 @@ test("TAKUMI_CONFIG_HOME selects only its projects directory; unset env keeps de
     if (previousConfigHome === undefined) delete process.env.TAKUMI_CONFIG_HOME;
     else process.env.TAKUMI_CONFIG_HOME = previousConfigHome;
   }
+});
+
+test("MyFlicker project roots include its existing nested config root after the legacy flat root", async (t) => {
+  const { myflickerProjectsRoots, myflickerProjectDirs, myflickerProjectSlug, myflickerSessionFile } = await import("../runtime/providers/history-paths.mjs");
+  const configHome = await mkdtemp(path.join(os.tmpdir(), "history-paths-myflicker-"));
+  t.after(() => rm(configHome, { recursive: true, force: true }));
+  const legacyRoot = path.join(configHome, "projects");
+  const nestedRoot = path.join(configHome, ".myflicker", "projects");
+  const cwd = "/workspace/My Project";
+  const options = { home: "/isolated-home", configHome, rootDir: ".myflicker/projects" };
+
+  assert.deepEqual(myflickerProjectsRoots(options), [legacyRoot], "an absent nested root does not expand discovery");
+  await mkdir(path.join(nestedRoot, "workspace-my-project"), { recursive: true });
+  assert.deepEqual(myflickerProjectsRoots(options), [legacyRoot, nestedRoot]);
+  assert.deepEqual(myflickerProjectDirs(cwd, options), [
+    path.join(legacyRoot, myflickerProjectSlug(cwd)),
+    path.join(nestedRoot, myflickerProjectSlug(cwd)),
+  ]);
+  const nestedSession = path.join(nestedRoot, myflickerProjectSlug(cwd), "native-session.jsonl");
+  await writeFile(nestedSession, "{}\n");
+  assert.equal(myflickerSessionFile(cwd, "native-session", options), nestedSession);
+  const legacySession = path.join(legacyRoot, myflickerProjectSlug(cwd), "native-session.jsonl");
+  await mkdir(path.dirname(legacySession), { recursive: true });
+  await writeFile(legacySession, "{}\n");
+  assert.equal(myflickerSessionFile(cwd, "native-session", options), legacySession, "the legacy flat root stays first when both paths exist");
 });
 
 test("long MyFlicker cwd slugs append the CLI's SHA-1 suffix", async () => {

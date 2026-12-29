@@ -696,6 +696,7 @@ test("a restored parent Chat leaves promoted tabs to themselves", async () => {
     composer: { dialogKeys: false, askCard: null, menu: null },
     observePrimaryQueue() {},
     syncPrimaryQueueScope(file) { this.syncedQueueScope = file; },
+    syncRewindDraftScope() {},
     publishContext() {},
     log() {}, syncAgentScrolls() {}, debug: { mark() {} },
     primarySessionFile: "/old.jsonl",

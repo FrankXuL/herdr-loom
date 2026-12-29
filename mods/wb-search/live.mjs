@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { resolveRewindSession } from "../chat/rewind.js";
+import { resolveRewindSession, stripRewindContext } from "../chat/rewind.js";
 import { readRewindAliases } from "../wb-history/history-cli.mjs";
 import { readHerdrLayout, runWithInput } from "../wb-session-restore/state-cli.mjs";
 import { providerForTerminal, providerSessionId } from "../wb-session-restore/state.js";
@@ -540,6 +540,78 @@ function normalizeExclusions(exclusions) {
   return excludeParts(exclusions);
 }
 
+function myflickerReferenceId(reference) {
+  const value = String(reference ?? "");
+  const basename = path.basename(value).replace(/\.jsonl$/i, "");
+  if (value.includes("/.local/state/herdr-chat/acp/myflicker/")) {
+    try { return decodeURIComponent(basename); } catch { return null; }
+  }
+  return basename || null;
+}
+
+function liveResolvedReference(aliases, provider, reference, cwd = null) {
+  const resolved = resolveRewindSession(aliases, provider, reference);
+  if (provider !== "myflicker" || resolved === reference) return resolved;
+  const target = liveRewindMetadata(aliases, provider, resolved);
+  if (target && !liveCwdMatches({ cwd }, target.metadata)) return reference;
+  return resolved;
+}
+
+function liveRewindMetadata(aliases, provider, reference) {
+  const history = aliases?.rewindHistory?.[provider];
+  if (!history || typeof history !== "object" || Array.isArray(history)) return null;
+  if (history[reference] && typeof history[reference] === "object") {
+    return { reference, metadata: history[reference] };
+  }
+  if (provider !== "myflicker") return null;
+  const id = myflickerReferenceId(reference);
+  if (!id) return null;
+  for (const [targetRef, metadata] of Object.entries(history)) {
+    if (metadata && typeof metadata === "object" && metadata.replacementId === id && myflickerReferenceId(targetRef) === id) {
+      return { reference: targetRef, metadata };
+    }
+  }
+  return null;
+}
+
+function liveCwdMatches(row, metadata) {
+  return !metadata?.cwd || Boolean(row?.cwd) && path.resolve(String(metadata.cwd)) === path.resolve(String(row.cwd));
+}
+
+function liveRewindPrefix(metadata) {
+  if (metadata?.mode !== "context" || !Array.isArray(metadata.prefix)) return "";
+  const turns = [];
+  for (const entry of metadata.prefix) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    for (const value of [entry.text, entry.reply]) {
+      const text = stripRewindContext(String(value ?? "")).trim();
+      if (text) turns.push(text);
+    }
+  }
+  return turns.join("\n\n");
+}
+
+function liveRewindReference(aliases, row) {
+  const reference = typeof row?.sessionRef === "string" ? row.sessionRef : null;
+  if (!reference) return { hidden: false, reference: null, metadata: null };
+  const resolved = liveResolvedReference(aliases, row.provider, reference, row.cwd);
+  const target = liveRewindMetadata(aliases, row.provider, resolved);
+  if (resolved !== reference) {
+    if (row.provider === "myflicker" && target && !liveCwdMatches(row, target.metadata)) {
+      return { hidden: false, reference, metadata: null };
+    }
+    return { hidden: true, reference: resolved, metadata: target?.metadata ?? null };
+  }
+  if (row.provider === "myflicker" && target && !liveCwdMatches(row, target.metadata)) {
+    return { hidden: false, reference, metadata: null };
+  }
+  return {
+    hidden: false,
+    reference: target?.reference ?? resolved,
+    metadata: target?.metadata ?? null,
+  };
+}
+
 /** Search the current live terminals and their recent screen/scrollback text. */
 export async function searchLive({
   query = "",
@@ -556,17 +628,34 @@ export async function searchLive({
   const parallel = clamp(concurrency, 1, 12, MAX_CONCURRENCY);
   const historyLines = clamp(lines, 1, 200, READ_LINES);
   const rows = await collectRows({ env, appHome: root, providers, timeoutMs, concurrency: parallel });
+  const rewindAliases = await readRewindAliases(root);
   const exclusions = normalizeExclusions(exclude);
   const excludedIdentities = excludedIdentityKeys(rows.map(({ row }) => row), exclusions);
-  const readable = rows.filter(({ row }) => !excludedRow(row, exclusions) && !identityFor(row).some((key) => excludedIdentities.has(key)));
+  const readable = rows.flatMap((entry) => {
+    const { row } = entry;
+    const alias = liveRewindReference(rewindAliases, row);
+    if (alias.hidden || excludedRow(row, exclusions) || identityFor(row).some((key) => excludedIdentities.has(key))) return [];
+    return [{ ...entry, liveRewind: alias }];
+  });
   const readings = await mapLimit(readable, parallel, async ({ listed, row }) => {
     const value = await jsonCommand("hc", ["read", listed.address, "--json", "--lines", String(historyLines)], { env, timeoutMs: readTimeoutMs, maxBuffer: 512 * 1024 });
-    return outputText(value?.text);
+    return stripRewindContext(outputText(value?.text));
   });
   const textQuery = String(query ?? "").trim();
   const matches = readable.map((entry, index) => {
-    const output = readings[index] ?? "";
-    const row = { ...entry.row, output, snippet: snippetFor(output, textQuery) };
+    const output = [liveRewindPrefix(entry.liveRewind.metadata), readings[index] ?? ""].filter(Boolean).join("\n\n");
+    const row = {
+      ...entry.row,
+      ...(entry.liveRewind.metadata ? {
+        sessionRef: entry.liveRewind.reference,
+        ...(entry.row.sessionFile ? { sessionFile: entry.liveRewind.reference } : {}),
+        ...(entry.liveRewind.metadata.replacementId ? { sessionId: entry.liveRewind.metadata.replacementId } : {}),
+        title: null,
+        firstMessage: "",
+      } : {}),
+      output,
+      snippet: snippetFor(output, textQuery),
+    };
     const score = queryScore(row, textQuery);
     return score < 0 ? null : { ...row, _score: score };
   }).filter(Boolean);
@@ -576,8 +665,10 @@ export async function searchLive({
 
 function exactMatch(row, provider, sessionId, sessionRef, aliases) {
   if (!row.provider || row.provider !== provider) return false;
-  const rowRef = row.sessionRef ? resolveRewindSession(aliases, provider, row.sessionRef) : null;
-  return Boolean((sessionId && row.sessionId === sessionId) || (sessionRef && rowRef === sessionRef));
+  const rowRef = row.sessionRef ? liveResolvedReference(aliases, provider, row.sessionRef, row.cwd) : null;
+  const wantedRef = sessionRef ? liveResolvedReference(aliases, provider, sessionRef, row.cwd) : null;
+  if (provider === "myflicker" && sessionRef) return Boolean(wantedRef && rowRef === wantedRef);
+  return Boolean((sessionId && row.sessionId === sessionId) || (wantedRef && rowRef === wantedRef));
 }
 
 /** Find one currently live terminal by a provider's stable session id or reference. */
@@ -598,7 +689,6 @@ export async function findLiveExact({
   const providers = await providerRecords(root);
   const requestedProvider = normalizeProvider(rawProvider, providers);
   const rewindAliases = await readRewindAliases(root);
-  const resolvedWantedRef = wantedRef ? resolveRewindSession(rewindAliases, requestedProvider, wantedRef) : null;
   const parallel = clamp(concurrency, 1, 12, MAX_CONCURRENCY);
   const rows = await collectRows({
     env,
@@ -609,16 +699,18 @@ export async function findLiveExact({
     stateCliFallback: true,
     providerFilter: requestedProvider,
   });
-  const matches = rows.filter(({ row }) => exactMatch(row, requestedProvider, wantedId, resolvedWantedRef, rewindAliases));
+  const matches = rows.filter(({ row }) => exactMatch(row, requestedProvider, wantedId, wantedRef, rewindAliases));
   if (!matches.length) return [];
   const selected = matches.map(({ row }) => row).sort((a, b) => {
     if (a.isChat !== b.isChat) return a.isChat ? -1 : 1;
-    const aRef = resolvedWantedRef && resolveRewindSession(rewindAliases, requestedProvider, a.sessionRef) === resolvedWantedRef ? 1 : 0;
-    const bRef = resolvedWantedRef && resolveRewindSession(rewindAliases, requestedProvider, b.sessionRef) === resolvedWantedRef ? 1 : 0;
+    const aRef = wantedRef && liveResolvedReference(rewindAliases, requestedProvider, a.sessionRef, a.cwd)
+      === liveResolvedReference(rewindAliases, requestedProvider, wantedRef, a.cwd) ? 1 : 0;
+    const bRef = wantedRef && liveResolvedReference(rewindAliases, requestedProvider, b.sessionRef, b.cwd)
+      === liveResolvedReference(rewindAliases, requestedProvider, wantedRef, b.cwd) ? 1 : 0;
     if (aRef !== bRef) return bRef - aRef;
     return compareRows(a, b, "");
   })[0];
-  const selectedRef = selected.sessionRef ? resolveRewindSession(rewindAliases, requestedProvider, selected.sessionRef) : null;
+  const selectedRef = selected.sessionRef ? liveResolvedReference(rewindAliases, requestedProvider, selected.sessionRef, selected.cwd) : null;
   return [cleanRow({
     ...selected,
     ...(selectedRef ? { sessionRef: selectedRef, ...(selected.sessionFile ? { sessionFile: selectedRef } : {}) } : {}),

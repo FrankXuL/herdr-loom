@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { groupFileName, normalizeGroupSnapshot } from "../chat/groups.js";
 import { stripGroupContext } from "../chat/group-context.js";
-import { REWIND_SESSION_ALIASES_FILE, resolveRewindSession } from "../chat/rewind.js";
+import { REWIND_SESSION_ALIASES_FILE, resolveRewindSession, stripRewindContext } from "../chat/rewind.js";
 
 const execFile = promisify(nodeExecFile);
 const HISTORY_DRIVERS = new Set(["claude-jsonl", "codex-jsonl", "agy-jsonl", "pi-jsonl", "myflicker-jsonl"]);
@@ -699,7 +699,8 @@ export function parseMyFlickerTurn(row) {
   if (row.type !== "message" || !["user", "assistant"].includes(row.role)
     || row.isMeta === true || row.isCompactSummary === true) return null;
   const raw = typeof row.text === "string" ? row.text : textOf(row.content);
-  const text = row.role === "user" ? stripInjectedContext(raw) : raw.trim();
+  const withoutReference = stripRewindContext(raw);
+  const text = row.role === "user" ? stripInjectedContext(withoutReference) : withoutReference.trim();
   if (!text) return null;
   const id = row.messageId ?? row.uuid ?? row.id;
   return { role: row.role, text, key: typeof id === "string" ? `myflicker:${id}` : null };
@@ -730,6 +731,98 @@ async function readMyFlicker(file, retain) {
     cwd,
     updatedAt,
   };
+}
+
+function rewindContextTurns(metadata) {
+  if (metadata?.mode !== "context" || !Array.isArray(metadata.prefix)) return null;
+  const turns = [];
+  for (const entry of metadata.prefix) {
+    if (!object(entry)) continue;
+    const text = stripRewindContext(String(entry.text ?? "")).trim();
+    const reply = stripRewindContext(String(entry.reply ?? "")).trim();
+    if (text) turns.push({ role: "user", text });
+    if (reply) turns.push({ role: "assistant", text: reply });
+  }
+  return turns;
+}
+
+function withRewindContext(metadata, data, retain = 0) {
+  const prefix = rewindContextTurns(metadata);
+  if (!prefix) return data;
+  const collector = makeTurnCollector(retain);
+  for (const turn of [...prefix, ...(data?.turns ?? [])]) collector.add(turn.role, stripRewindContext(turn.text));
+  return {
+    ...data,
+    ...collector,
+    cwd: data?.cwd ?? metadata.cwd ?? null,
+    title: null,
+  };
+}
+
+function myflickerReferenceId(reference) {
+  const value = String(reference ?? "");
+  const basename = path.basename(value).replace(/\.jsonl$/i, "");
+  if (value.includes("/.local/state/herdr-chat/acp/myflicker/")) {
+    try { return decodeURIComponent(basename); } catch { return null; }
+  }
+  return basename || null;
+}
+
+function myflickerSourceMetadata(aliases, reference) {
+  const id = myflickerReferenceId(reference);
+  const history = object(aliases?.rewindHistory?.myflicker);
+  if (!id || !history) return [];
+  return Object.values(history).filter((metadata) => object(metadata) && metadata.sourceId === id
+    && typeof metadata.replacementId === "string" && metadata.replacementId !== id
+    && myflickerReferenceId(metadata.sourcePath) === id && typeof metadata.cwd === "string");
+}
+
+async function myflickerPhysicalReferenceMatchesSource(aliases, reference, paths) {
+  const candidates = myflickerSourceMetadata(aliases, reference);
+  if (!candidates.length) return true;
+  const data = await readMyFlicker(reference, 0);
+  const cwd = data.cwd ?? await myflickerLockCwd(reference);
+  if (cwd) {
+    for (const metadata of candidates) if (await sameCwd(metadata.cwd, cwd)) return true;
+    return false;
+  }
+  return candidates.some((metadata) => path.basename(path.dirname(reference)) === paths.myflickerProjectSlug(metadata.cwd));
+}
+
+function rewindMetadataForReference(aliases, provider, reference, paths = null) {
+  const direct = object(aliases?.rewindHistory?.[provider]?.[reference]);
+  if (direct || provider !== "myflicker") return direct;
+  const id = myflickerReferenceId(reference);
+  if (!id) return null;
+  const history = object(aliases?.rewindHistory?.[provider]);
+  for (const [targetRef, metadata] of Object.entries(history ?? {})) {
+    if (!object(metadata) || metadata.replacementId !== id || myflickerReferenceId(targetRef) !== id) continue;
+    if (paths && !String(reference).includes("/.local/state/herdr-chat/acp/myflicker/")) {
+      if (typeof metadata.cwd !== "string" || path.basename(path.dirname(reference)) !== paths.myflickerProjectSlug(metadata.cwd)) continue;
+    }
+    return metadata;
+  }
+  return null;
+}
+
+async function existingMyFlickerTranscript(reference, metadata, options) {
+  if (reference?.endsWith(".jsonl")) {
+    try { if ((await fs.stat(reference)).isFile()) return reference; } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  }
+  const id = myflickerReferenceId(reference) ?? metadata?.replacementId;
+  const cwd = metadata?.cwd;
+  if (!id || !cwd) return null;
+  const directories = options.paths.myflickerProjectDirs(cwd, {
+    home: options.home,
+    configHome: options.override,
+    rootDir: options.rootDir,
+    alternateRootDirs: options.alternateRootDirs,
+  });
+  for (const directory of directories) {
+    const file = path.join(directory, `${id}.jsonl`);
+    try { if ((await fs.stat(file)).isFile()) return file; } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  }
+  return null;
 }
 
 async function statUpdatedAt(file) {
@@ -1103,6 +1196,7 @@ async function listAgy(cwd, geminiRoot, {
   provider = "agy",
   command = "agy",
   env = process.env,
+  aliases = null,
 } = {}) {
   const sessions = [];
   const candidates = new Map();
@@ -1140,6 +1234,24 @@ async function listAgy(cwd, geminiRoot, {
       }
     }
   }
+  const rewindHistory = object(aliases?.rewindHistory?.[provider]);
+  for (const [reference, metadata] of Object.entries(rewindHistory ?? {})) {
+    if (!object(metadata) || resolveRewindSession(aliases, provider, reference) !== reference
+      || typeof metadata.cwd !== "string" || !await sameCwd(metadata.cwd, cwd)) continue;
+    const id = metadata.replacementId ?? nativeSessionId(provider, reference);
+    if (!id) continue;
+    const profileRoot = profiles.find((profile) => path.resolve(reference) === path.resolve(profile, "conversations", `${id}.db`));
+    if (!profileRoot) continue;
+    const key = `${profileRoot}:${id}`;
+    const previous = candidates.get(key);
+    candidates.set(key, {
+      profileRoot,
+      id,
+      title: null,
+      firstMessage: previous?.firstMessage ?? null,
+      updatedAt: previous?.updatedAt ?? null,
+    });
+  }
   const cliRows = candidates.size
     ? parseAgyList((await runCommand(command, ["conversations", "list", "--sort", "age", "--limit", "0"], {
       cwd,
@@ -1149,24 +1261,31 @@ async function listAgy(cwd, geminiRoot, {
     : new Map();
   for (const { profileRoot, id, title: knownTitle, firstMessage: knownFirstMessage, updatedAt: knownUpdatedAt } of candidates.values()) {
     const sessionRef = path.join(profileRoot, "conversations", `${id}.db`);
+    const resolvedRef = resolveRewindSession(aliases, provider, sessionRef);
+    if (resolvedRef !== sessionRef) continue;
+    const metadata = object(aliases?.rewindHistory?.[provider]?.[resolvedRef]);
     const [fullTranscript, transcript] = agyTranscriptPath(profileRoot, id);
     const transcriptRef = await fs.stat(fullTranscript).then(() => fullTranscript, () => transcript);
     const [dbStat, transcriptStat] = await Promise.all([
       fs.stat(sessionRef).catch(() => null),
       brainIds.get(profileRoot)?.has(id) ? fs.stat(transcriptRef).catch(() => null) : null,
     ]);
-    if (!dbStat || !dbStat.isFile()) continue;
-    const data = transcriptStat?.isFile() ? await readAgy(transcriptRef, 0) : null;
+    if ((!dbStat || !dbStat.isFile()) && metadata?.mode !== "context") continue;
+    let data = transcriptStat?.isFile()
+      ? await readAgy(transcriptRef, 0)
+      : metadata ? await readAgyDatabase(sessionRef, 0) : null;
+    if (metadata?.mode === "context") data = withRewindContext(metadata, data);
     const cli = cliRows.get(id);
     sessions.push({
       id,
       provider,
       cwd,
-      title: data?.title ?? cli?.title ?? knownTitle ?? null,
+      title: metadata ? null : data?.title ?? cli?.title ?? knownTitle ?? null,
       firstMessage: trimText(data?.firstMessage || knownFirstMessage || cli?.title || "", MAX_FIRST_MESSAGE),
-      updatedAt: Math.max(dbStat.mtimeMs, transcriptStat?.mtimeMs ?? 0, data?.updatedAt ?? 0, knownUpdatedAt ?? 0, cli?.updatedAt ?? 0),
+      updatedAt: Math.max(dbStat?.mtimeMs ?? 0, transcriptStat?.mtimeMs ?? 0, data?.updatedAt ?? 0, knownUpdatedAt ?? 0, cli?.updatedAt ?? 0),
       messageCount: data?.messageCount ?? null,
-      sessionRef,
+      sessionRef: resolvedRef,
+      ...(metadata ? { rewindAlias: true } : {}),
     });
   }
   return sessions;
@@ -1224,7 +1343,29 @@ async function myflickerLockCwd(sessionRef) {
   return null;
 }
 
-async function listMyFlicker(cwd, requestedCwd, provider, { projectsRoots, paths }) {
+async function myflickerRewindTarget(aliases, sessionId, cwd) {
+  const history = object(aliases?.rewindHistory?.myflicker);
+  if (!history) return null;
+  for (const [reference, metadata] of Object.entries(history)) {
+    if (!object(metadata) || metadata.replacementId !== sessionId || metadata.sourceId === sessionId
+      || myflickerReferenceId(reference) !== sessionId || typeof metadata.cwd !== "string"
+      || !await sameCwd(metadata.cwd, cwd)) continue;
+    return { reference, metadata };
+  }
+  return null;
+}
+
+async function isMyFlickerRewindSource(aliases, sessionId, cwd) {
+  const history = object(aliases?.rewindHistory?.myflicker);
+  if (!history) return false;
+  for (const metadata of Object.values(history)) {
+    if (object(metadata) && metadata.sourceId === sessionId && metadata.replacementId !== sessionId
+      && typeof metadata.cwd === "string" && await sameCwd(metadata.cwd, cwd)) return true;
+  }
+  return false;
+}
+
+async function listMyFlicker(cwd, requestedCwd, provider, { projectsRoots, paths, aliases }) {
   const projectDirs = new Set();
   for (const projectsRoot of projectsRoots) {
     for (const value of [cwd, requestedCwd]) {
@@ -1239,20 +1380,25 @@ async function listMyFlicker(cwd, requestedCwd, provider, { projectsRoots, paths
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       const sessionRef = path.join(projectDir, entry.name);
       const [data, lockCwd] = await Promise.all([readMyFlicker(sessionRef, 0), myflickerLockCwd(sessionRef)]);
+      const id = entry.name.slice(0, -".jsonl".length);
+      const target = await myflickerRewindTarget(aliases, id, cwd);
       if (data.cwd && !await sameCwd(data.cwd, cwd)) continue;
       if (lockCwd && !await sameCwd(lockCwd, cwd)) continue;
-      const id = entry.name.slice(0, -".jsonl".length);
+      if (!data.cwd && !lockCwd && target && !await sameCwd(target.metadata.cwd, cwd)) continue;
+      if ((data.cwd || lockCwd) && await isMyFlickerRewindSource(aliases, id, cwd)) continue;
       if (sessions.has(id)) continue;
-      const firstMessage = trimText(data.firstMessage, MAX_FIRST_MESSAGE);
+      const visible = target ? withRewindContext(target.metadata, data) : data;
+      const firstMessage = trimText(visible.firstMessage, MAX_FIRST_MESSAGE);
       sessions.set(id, {
         id,
         provider,
         cwd,
-        title: data.title ?? (firstMessage || null),
+        title: target ? null : data.title ?? (firstMessage || null),
         firstMessage,
-        updatedAt: Math.max(await statUpdatedAt(sessionRef), data.updatedAt ?? 0),
-        messageCount: data.messageCount,
-        sessionRef,
+        updatedAt: Math.max(await statUpdatedAt(sessionRef), visible.updatedAt ?? 0),
+        messageCount: visible.messageCount,
+        sessionRef: target?.reference ?? sessionRef,
+        ...(target ? { rewindAlias: true } : {}),
       });
     }
   }
@@ -1402,7 +1548,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
       if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id, aliases);
       if (driver === "agy-jsonl") {
         const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
-        return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env });
+        return listAgy(normalizedCwd, root, { runCommand, provider: record.id, command, env, aliases });
       }
       if (driver === "pi-jsonl") {
         const includeRootFiles = Boolean(record.history.envRoot && typeof env[record.history.envRoot] === "string" && env[record.history.envRoot]);
@@ -1412,6 +1558,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
         return listMyFlicker(normalizedCwd, cwd, record.id, {
           projectsRoots: roots,
           paths: context.paths,
+          aliases,
         });
       }
       return [];
@@ -1422,7 +1569,9 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
   const needle = String(query ?? "").trim();
   const sessions = [];
   for (const session of results.flat()) {
-    const canonical = resolveRewindSession(aliases, session.provider, session.sessionRef);
+    const canonical = session.provider === "myflicker"
+      ? session.sessionRef
+      : resolveRewindSession(aliases, session.provider, session.sessionRef);
     if (canonical !== session.sessionRef || await hidden(session)) continue;
     const rewindAlias = session.rewindAlias === true || targets.get(session.provider)?.has(session.sessionRef) === true;
     if (isEmptySession(session) && !rewindAlias) continue;
@@ -1535,13 +1684,31 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
   const record = historyProviders(context.providers).find((item) => item.id === kind);
   if (!record) throw new Error(`preview requires a provider with a supported history driver: ${kind}`);
   const aliases = await readRewindAliases(appHome);
-  const resolvedRef = resolveRewindSession(aliases, kind, ref);
+  let resolvedRef = resolveRewindSession(aliases, kind, ref);
+  if (record.history.driver === "myflicker-jsonl" && ref.endsWith(".jsonl")
+    && !ref.includes("/.local/state/herdr-chat/acp/myflicker/")
+    && !await myflickerPhysicalReferenceMatchesSource(aliases, ref, context.paths)) {
+    resolvedRef = ref;
+  }
+  let rewindMetadata = rewindMetadataForReference(aliases, kind, resolvedRef, context.paths);
   const driver = record.history.driver;
   let transcript = resolvedRef;
   let agySource = null;
   if (driver === "agy-jsonl") {
     agySource = await agyPreviewPath(resolvedRef, home, env, historyRoot(record, { home, env }));
     transcript = agySource?.transcript ?? null;
+  } else if (driver === "myflicker-jsonl") {
+    const history = record.history;
+    const override = history.envRoot && typeof env[history.envRoot] === "string" && env[history.envRoot]
+      ? env[history.envRoot]
+      : null;
+    transcript = await existingMyFlickerTranscript(resolvedRef, rewindMetadata, {
+      paths: context.paths,
+      home,
+      override,
+      rootDir: history.rootDir,
+      alternateRootDirs: history.alternateRootDirs ?? [],
+    });
   }
   let visible = [];
   if (transcript) {
@@ -1551,10 +1718,18 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
     else if (driver === "agy-jsonl") data = await readAgy(transcript, count);
     else if (driver === "pi-jsonl") data = await readPi(transcript, count);
     else if (driver === "myflicker-jsonl") data = await readMyFlicker(transcript, count);
+    if (driver === "myflicker-jsonl" && rewindMetadata?.cwd && data?.cwd && !await sameCwd(rewindMetadata.cwd, data.cwd)) {
+      rewindMetadata = null;
+    }
+    if (rewindMetadata?.mode === "context" && data) data = withRewindContext(rewindMetadata, data, count);
     visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
   } else if (driver === "agy-jsonl" && agySource?.database) {
     const historyDisplay = await readAgyHistoryDisplay(agySource.profileRoot, agySource.id);
-    const data = await readAgyDatabase(agySource.database, count, historyDisplay);
+    let data = await readAgyDatabase(agySource.database, count, historyDisplay);
+    if (rewindMetadata?.mode === "context") data = withRewindContext(rewindMetadata, data, count);
+    visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
+  } else if (rewindMetadata?.mode === "context") {
+    const data = withRewindContext(rewindMetadata, { turns: [] }, count);
     visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
   }
   return { provider: kind, ref, turns: visible };

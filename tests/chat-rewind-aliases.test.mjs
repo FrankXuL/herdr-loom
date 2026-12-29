@@ -1,0 +1,97 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  CLAUDE_REWIND_CONTROL_PREFIX,
+  CLAUDE_REWIND_LIST_CONTROL,
+  RewindSessionAliases,
+  cleanRewindPointText,
+  rewindDraftScopeKey,
+  rewindImageMarker,
+  rewindPointRows,
+  rewindPreview,
+} from "../mods/chat/rewind.js";
+
+function store() {
+  const files = new Map();
+  return new RewindSessionAliases({
+    path: "/state/rewind-session-aliases.json",
+    io: {
+      async readFile(path) { return files.get(path) ?? null; },
+      async write(path, text, expected) {
+        assert.equal(files.get(path) ?? null, expected);
+        files.set(path, text);
+      },
+    },
+  });
+}
+
+test("Claude replacement aliases atomically retain pending native cutpoint and composer draft", async () => {
+  const sourcePath = "/sessions/source.jsonl";
+  const replacementPath = "/sessions/replacement.jsonl";
+  const sourceId = "11111111-1111-4111-8111-111111111111";
+  const replacementId = "33333333-3333-4333-8333-333333333333";
+  const aliases = store();
+  await aliases.load();
+
+  await aliases.link("claude", sourcePath, replacementPath, {
+    sourceId,
+    beforeTurnId: "22222222-2222-4222-8222-222222222222",
+    beforeAssistantId: "44444444-4444-4444-8444-444444444444",
+    replacementId,
+    pending: true,
+    draft: { text: "corrected prompt", images: [], quotes: [] },
+  });
+
+  assert.equal(aliases.resolve("claude", sourcePath), replacementPath);
+  assert.equal(aliases.history("claude", sourcePath), null, "the Codex raw-source history lookup keeps its exact-path contract");
+  assert.deepEqual(aliases.resolvedHistory("claude", sourcePath), {
+    sourcePath,
+    beforeTurnId: "22222222-2222-4222-8222-222222222222",
+    sourceId,
+    beforeAssistantId: "44444444-4444-4444-8444-444444444444",
+    replacementId,
+    pending: true,
+  });
+  assert.deepEqual(aliases.recovery("claude", sourcePath), {
+    sourcePath,
+    beforeTurnId: "22222222-2222-4222-8222-222222222222",
+    sourceId,
+    beforeAssistantId: "44444444-4444-4444-8444-444444444444",
+    replacementId,
+    pending: true,
+    replacementPath,
+  });
+  assert.equal(aliases.draft(rewindDraftScopeKey("claude", replacementPath)).text, "corrected prompt");
+
+  await aliases.link("claude", sourcePath, replacementPath, {
+    sourceId,
+    beforeTurnId: "22222222-2222-4222-8222-222222222222",
+    beforeAssistantId: "44444444-4444-4444-8444-444444444444",
+    replacementId,
+    pending: false,
+  });
+  assert.equal(aliases.resolvedHistory("claude", replacementPath).pending, false);
+  assert.equal(aliases.resolve("claude", sourcePath), replacementPath);
+});
+
+test("rewind image markers are provider-specific and keep the Codex default signature", () => {
+  assert.equal(rewindImageMarker("claude"), "\u0000herdr-loom:claude-rewind:image:v1");
+  assert.equal(rewindImageMarker("pi"), "\u0000herdr-loom:pi-rewind:image:v1");
+  assert.deepEqual(cleanRewindPointText(`look\n${rewindImageMarker("claude")}`, "claude"), {
+    text: "look",
+    requiresAttachments: true,
+  });
+  assert.deepEqual(cleanRewindPointText(`look\n${rewindImageMarker()}`), {
+    text: "look",
+    requiresAttachments: true,
+  });
+  const [row] = rewindPointRows([{ id: "p", text: `fix\n${rewindImageMarker("pi")}` }], "pi");
+  assert.equal(row.text, "fix");
+  assert.equal(row.requiresAttachments, true);
+  assert.equal(rewindPreview(row, "pi").text, "fix");
+});
+
+test("Claude client control strings differ from Codex only in the provider token", () => {
+  assert.equal(CLAUDE_REWIND_LIST_CONTROL, "\u0000herdr-loom:claude-rewind:list:v1");
+  assert.equal(CLAUDE_REWIND_CONTROL_PREFIX, "\u0000herdr-loom:claude-rewind:apply:v1:");
+});

@@ -345,6 +345,7 @@ test("a closed session's card header says to use Reopen instead of reopening sil
       sessionState: () => ({ status: "closed", reopenable: true, promoted: false }),
       peek() { peeked++; return { chat: "s-1", terminal: "t-1" }; },
     },
+    guardRewindPending: () => true,
     flash: (text) => flashed.push(text),
     debug: { mark() {} },
   };

@@ -8,6 +8,7 @@ import { providerStatuses } from "../runtime/providers/registry.mjs";
 import { GroupController, memberTarget } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
 import { normalizeSidecar } from "../mods/chat/sidecar.js";
+import { resolveRewindSession } from "../mods/chat/rewind.js";
 import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
 const moduleBody = (source) => source.replace(/^import .*?;\s*$/gm, "").replace(/^export /gm, "");
@@ -73,7 +74,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   let knownAgentsCalls = 0;
   const connection = new Function(
     "appHome", "hc", "knownAgents", "readTextFile", "terminals", "openLink", "Store",
-    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date", "turnEvents",
+    "DEFAULT_PROVIDER", "MOD", "PROVIDERS", "hexId", "message", "typedText", "providerFromAgentKey", "providerRegistryReady", "Date", "turnEvents", "REWIND_SESSION_ALIASES_FILE", "resolveRewindSession",
     `${moduleBody(connectionSource)}\nreturn { delegationAdapter, groupAdapter, DelegatedHost, Connection, NotTaken, readConfig, progressOf, reattachTarget, squatterFor };`,
   )(
     () => appHome,
@@ -112,6 +113,8 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     util.providerRegistryReady,
     { now: () => clock.value },
     turnEvents,
+    "rewind-session-aliases.json",
+    resolveRewindSession,
   );
   return { ...connection, Store, files, started, links, link, appHome, clock, registryCalls, knownAgentsCalls: () => knownAgentsCalls, providerRegistryReady: util.providerRegistryReady };
 }
@@ -217,9 +220,9 @@ async function settleWithin(promise, description, ms = 100) {
   return outcome;
 }
 
-function startPrimaryConnection(runtime, { onRecord = () => {} } = {}) {
+function startPrimaryConnection(runtime, { onRecord = () => {}, connectionOptions = {} } = {}) {
   const cx = fakeCx(runtime.clock);
-  const connection = new runtime.Connection({ chat: "chat-reconnect-test", cwd: "/work/tree", onRecord });
+  const connection = new runtime.Connection({ chat: "chat-reconnect-test", cwd: "/work/tree", ...connectionOptions, onRecord });
   connection.start(cx);
   return { connection, cx };
 }
@@ -293,6 +296,33 @@ test("a silent sweep timeout reconnects to a fresh snapshot even when close leav
   assert.equal(received.length, previousRecordCount, "late records from the retired link are not dispatched");
   assert.equal(store.state.phase, "idle", "late records from the retired link cannot overwrite the new snapshot");
   assert.equal(store.lastAssistantText(), "The completed result");
+  connection.close();
+});
+
+test("Primary Connection resumes a /resume Codex path at its latest rewind alias", async () => {
+  const runtime = loadRuntime({
+    config: config({ codex: "codex" }),
+    agents: [{ key: "codex", installed: true }],
+    registryEntry: () => null,
+  });
+  runtime.files.set(`${runtime.appHome}/data/herdr-chat/rewind-session-aliases.json`, JSON.stringify({
+    version: 1,
+    aliases: { codex: { "/native/original.jsonl": "/native/rewound.jsonl" } },
+    drafts: {},
+    rewindHistory: {},
+  }));
+  const connection = new runtime.Connection({
+    chat: "chat-resume-rewind-test",
+    cwd: "/work/tree",
+    provider: "codex",
+    session: "/native/original.jsonl",
+    place: () => ({ space: "space-1", tab: "tab-1" }),
+  });
+  await connection.ensureHost(fakeCx(runtime.clock), null);
+  assert.equal(runtime.started.length, 1, "the Primary Connection starts exactly one host");
+  const args = runtime.started[0];
+  assert.equal(args[args.indexOf("--session") + 1], "/native/rewound.jsonl",
+    "the primary launch follows the canonical path saved by Codex rewind");
   connection.close();
 });
 

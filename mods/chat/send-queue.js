@@ -565,17 +565,22 @@ export class SendQueueCoordinator {
   }
 
   /** Start a fresh prompt immediately while a Stop-paused FIFO stays parked. */
-  beginPausedFollowup(recipientId, payload) {
+  beginPausedFollowup(recipientId, payload, { status = "stopped" } = {}) {
     const key = this.#key(recipientId);
     const state = this.#state();
     const entry = copy(this.#entry(state, key));
-    if (entry.active || entry.paused?.status !== "stopped" || entry.editing) return null;
+    if (entry.active || entry.paused?.status !== status || entry.editing) return null;
     const item = this.#item(key, payload);
     entry.items.unshift(item);
     const runId = this.createId("qrun");
     entry.active = { runId, itemId: item.id, accepted: false, phase: "dispatching", detached: true, pausedBefore: copy(entry.paused) };
     this.#save(key, entry, state);
     return { runId, item: copy(item) };
+  }
+
+  /** Start one explicit correction while rewind has parked the old FIFO. */
+  beginRewindFollowup(recipientId, payload) {
+    return this.beginPausedFollowup(recipientId, payload, { status: "rewind" });
   }
 
   beginEdit(recipientId, itemId) {
@@ -644,6 +649,32 @@ export class SendQueueCoordinator {
     entry.paused = { status, reason: reason ?? status, at: this.now() };
     this.#save(key, entry, state);
     return true;
+  }
+
+  /** Restore the exact pause that existed before an unconfirmed rewind picker. */
+  restorePause(recipientId, previous) {
+    const key = this.#key(recipientId);
+    const state = this.#state();
+    const entry = copy(this.#entry(state, key));
+    if (entry.active || entry.paused?.status !== "rewind") return false;
+    entry.paused = previous ? copy(previous) : null;
+    this.#save(key, entry, state);
+    return true;
+  }
+
+  /** Keep one Chat queue bound to the native session after an in-place Codex rewind. */
+  rebindPrimarySession(chatId, fromFile, toFile) {
+    const chat = String(chatId ?? "");
+    if (!chat || typeof fromFile !== "string" || !fromFile || typeof toFile !== "string" || !toFile) return null;
+    const from = primarySessionRecipientId(chat, fromFile);
+    const to = primarySessionRecipientId(chat, toFile);
+    if (from === to) return to;
+    const state = this.#state();
+    const moved = this.#mergeEntry(state, from, to);
+    if (state.recipients[from] && !moved) return null;
+    if (moved) this.write({ version: 1, recipients: state.recipients,
+      ...(state.primaryScopes ? { primaryScopes: state.primaryScopes } : {}) });
+    return to;
   }
 
 }

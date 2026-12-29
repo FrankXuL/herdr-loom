@@ -10,6 +10,7 @@ import {
 } from "../mods/chat/send-queue.js";
 import { composeOutgoingMessage } from "../mods/chat/delegation.js";
 import { planMemberSend } from "../mods/chat/group-controller.js";
+import { rewindDraftScopeKey, RewindSessionAliases } from "../mods/chat/rewind.js";
 import * as turnEvents from "../mods/chat/turn-events.js";
 import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
@@ -41,9 +42,9 @@ function extractMethod(name) {
 }
 
 const mainMethods = new Function(
-  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
-)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents);
+  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER",
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "providerId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
+)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex");
 
 let nextViewId = 0;
 
@@ -58,7 +59,9 @@ function primaryView({ phase = "idle", steer = false, request = async () => ({ d
     primaryQueueSessionFile: null, primaryQueueBindingInitialized: false,
     sendQueue: new SendQueueCoordinator({ read: () => backing.value, write: (value) => { backing.value = value; }, createId: (prefix) => `view-${viewId}-${prefix}-${++nextId}`, now: () => nextId }),
     composer: {
-      value: "", chips: [], quotes: [],
+      value: "", chips: [], quotes: [], recoveries: [],
+      hasDraft() { return Boolean(this.value || this.chips.length || this.quotes.length); },
+      restoreDraft(draft) { this.value = draft.text ?? ""; this.chips = [...(draft.images ?? [])]; this.quotes = [...(draft.quotes ?? [])]; },
       delegationTarget: () => null,
       message() { return this.value; },
       clear() { this.value = ""; this.chips = []; this.quotes = []; },
@@ -111,6 +114,47 @@ function queueHarness() {
   });
   return { queue, get state() { return state; } };
 }
+
+test("a rewind correction stays with its native session across /new and restores when that session reopens", async () => {
+  let fileText = null;
+  const aliases = new RewindSessionAliases({
+    path: "/state/rewind-session-aliases.json",
+    io: {
+      async readFile() { return fileText; },
+      async write(_path, next, expected) {
+        if (expected !== fileText) throw Object.assign(new Error("changed"), { conflict: true });
+        fileText = next;
+      },
+    },
+  });
+  const originalKey = rewindDraftScopeKey("codex", "/sessions/original.jsonl");
+  await aliases.saveDraft(originalKey, { text: "edit the rewound turn" });
+  const view = primaryView();
+  Object.assign(view, {
+    provider: "codex", rewindAliases: aliases, rewindDraftActive: false,
+    rewindDraftSaving: Promise.resolve(), rewindDraftKey: null,
+    rewindDraftRequestedSessionFile: null, rewindDraftScopeToken: 0,
+    rewindDraftSaveToken: 0, rewindRequiresAttachments: false, rewindPending: null,
+    flash() {}, log() {},
+  });
+  const cx = sendCx();
+
+  view.syncRewindDraftScope("/sessions/original.jsonl", cx);
+  await cx.flush();
+  assert.equal(view.composer.value, "edit the rewound turn");
+  assert.equal(view.rewindDraftActive, true);
+
+  view.syncRewindDraftScope("/sessions/new.jsonl", cx);
+  await cx.flush();
+  const newKey = rewindDraftScopeKey("codex", "/sessions/new.jsonl");
+  assert.equal(view.composer.value, "");
+  assert.equal(aliases.draft(newKey), null, "the old correction is not copied into a new Codex session");
+  assert.equal(aliases.draft(originalKey).text, "edit the rewound turn");
+
+  view.syncRewindDraftScope("/sessions/original.jsonl", cx);
+  await cx.flush();
+  assert.equal(view.composer.value, "edit the rewound turn", "reopening the original native session restores its correction");
+});
 
 test("ordinary send admission sends only for an idle empty recipient; explicit send now alone can steer", () => {
   assert.equal(planSendAdmission({ busy: false, hasPending: false }), "send");
@@ -1278,6 +1322,39 @@ test("removing the last unsent item clears a stopped queue so a fresh send can s
 
   const fresh = queue.enqueue(recipient, { text: "new input" });
   assert.equal(queue.beginNext(recipient)?.item.id, fresh.id);
+});
+
+test("rewind keeps old queued work paused while a fresh correction sends and the session scope moves", () => {
+  const { queue } = queueHarness();
+  const oldRecipient = queue.bindPrimarySession("chat-rewind", "/old-rollout.jsonl");
+  const oldItem = queue.enqueue(oldRecipient, { text: "old queued follow-up", route: "primary" });
+  assert.equal(queue.pause(oldRecipient, "rewind", "Check this queued message after rewind"), true);
+
+  const correction = queue.beginRewindFollowup(oldRecipient, { text: "corrected message", route: "primary" });
+  assert.equal(correction.item.text, "corrected message");
+  assert.deepEqual(queue.stateFor(oldRecipient).items.map((item) => item.id), [correction.item.id, oldItem.id]);
+  assert.equal(queue.accept(oldRecipient, correction.runId), true);
+  assert.equal(queue.settle({ recipientId: oldRecipient, runId: correction.runId, status: "completed" }), true);
+  assert.equal(queue.beginNext(oldRecipient), null, "rewind leaves the previous FIFO paused");
+
+  const nextRecipient = queue.rebindPrimarySession("chat-rewind", "/old-rollout.jsonl", "/new-rollout.jsonl");
+  assert.notEqual(nextRecipient, oldRecipient);
+  assert.equal(queue.stateFor(oldRecipient).items.length, 0);
+  assert.deepEqual(queue.stateFor(nextRecipient).items.map((item) => item.id), [oldItem.id]);
+  assert.equal(queue.stateFor(nextRecipient).paused.status, "rewind");
+  assert.equal(queue.resume(nextRecipient), true);
+  assert.equal(queue.beginNext(nextRecipient)?.item.id, oldItem.id);
+});
+
+test("canceling rewind restores the queue pause that was already present", () => {
+  const { queue } = queueHarness();
+  const recipient = primaryRecipientId("chat-rewind-cancel");
+  queue.enqueue(recipient, { text: "pending" });
+  queue.pause(recipient, "stopped", "Stopped by the person");
+  const previous = queue.stateFor(recipient).paused;
+  queue.pause(recipient, "rewind", "Rewind preview");
+  assert.equal(queue.restorePause(recipient, previous), true);
+  assert.equal(queue.stateFor(recipient).paused.status, "stopped");
 });
 
 test("dispatch failure and confirmation rejection pause a pending edit until it is canceled", () => {

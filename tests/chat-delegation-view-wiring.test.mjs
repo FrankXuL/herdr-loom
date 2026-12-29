@@ -252,7 +252,7 @@ test("Group Chat find reads the Group members' own runs, not the Primary delegat
 // ---- Reopen without launching anything ---------------------------------------
 
 function reopenView(delegation) {
-  const view = { delegation, flashes: [], flash(text) { view.flashes.push(text); }, debug: { mark() {} } };
+  const view = { delegation, flashes: [], guardRewindPending: () => true, flash(text) { view.flashes.push(text); }, debug: { mark() {} } };
   return view;
 }
 

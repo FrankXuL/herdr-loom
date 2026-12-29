@@ -1387,7 +1387,6 @@ async function startOrReattachHost({ cx, id, provider, label, hostCwd, onUpdate,
   const labels = [`herdr-chat.chat=${id}`, `herdr-chat.role=${role}`];
   if (group) labels.push(`herdr-chat.group=${group}`);
   labels.push(`herdr-chat.provider=${provider}`);
-  sessionFile = await resolvedSessionFile(provider, sessionFile);
   const args = [
     "run", "--bg", "--json", "--keep", "--no-notify",
     ...(parentAddress ? ["--parent", parentAddress, "--outlive-parent"] : ["--no-parent"]),
@@ -1833,7 +1832,8 @@ export class Connection {
     const env = { ...agent.env, ...(injected ?? {}) };
     if (provider === "codex") env.HERDR_CHAT_CODEX_ASYNC_QUESTIONS = "1";
     if (cfg.node) env.HERDR_CHAT_NODE = cfg.node;
-    const session = this.o.session ?? entry?.sessionFile ?? null;
+    const savedSession = this.o.session ?? entry?.sessionFile ?? null;
+    const session = await resolvedSessionFile(provider, savedSession);
     const args = [
       // No --name: the registry and the herdr-chat.chat label identify it, and
       // Herdr's toasts then show the title the host sets (OSC 0). No herdr.*

@@ -9,6 +9,7 @@ import {
   resolveRewindSession,
   codexRewindTurnId,
   cleanRewindPointText,
+  rewindDraftScopeKey,
 } from "../mods/chat/rewind.js";
 
 test("rewind choices distinguish repeated prompts by turn position and adjacent messages", () => {
@@ -87,6 +88,38 @@ test("session alias chains resolve old Codex paths to the latest rewind and leav
   assert.equal(resolveRewindSession(aliases, "claude", "/old.jsonl"), "/old.jsonl");
 });
 
+test("correction drafts follow Codex rewind aliases and stay separate from other native sessions", async () => {
+  let text = null;
+  const io = {
+    async readFile() { return text; },
+    async write(_path, next, expected) {
+      if (expected !== text) throw Object.assign(new Error("changed"), { conflict: true });
+      text = next;
+    },
+  };
+  const aliases = new RewindSessionAliases({ path: "/state/rewinds.json", io });
+  const originalKey = rewindDraftScopeKey("codex", "/sessions/original.jsonl");
+  const targetKey = rewindDraftScopeKey("codex", "/sessions/rewound.jsonl");
+  const otherSessionKey = rewindDraftScopeKey("codex", "/sessions/other.jsonl");
+  const otherProviderKey = rewindDraftScopeKey("claude", "/sessions/original.jsonl");
+
+  assert.notEqual(originalKey, targetKey);
+  assert.notEqual(originalKey, otherSessionKey);
+  assert.notEqual(originalKey, otherProviderKey);
+  await aliases.saveDraft(originalKey, { text: "edit this turn" });
+  await aliases.saveRecoveryDraft(originalKey, "before-1", { text: "prior unsent correction" });
+  await aliases.saveDraft(otherSessionKey, { text: "another conversation" });
+  await aliases.saveDraft(otherProviderKey, { text: "another provider" });
+
+  await aliases.link("codex", "/sessions/original.jsonl", "/sessions/rewound.jsonl", { beforeTurnId: "turn-2" });
+
+  assert.equal(aliases.draft(originalKey), null);
+  assert.equal(aliases.draft(targetKey).text, "edit this turn");
+  assert.equal(aliases.draft(targetKey).recoveries[0].text, "prior unsent correction");
+  assert.equal(aliases.draft(otherSessionKey).text, "another conversation");
+  assert.equal(aliases.draft(otherProviderKey).text, "another provider");
+});
+
 test("each Codex rewind path keeps its exact source cutpoint for chained history reconstruction", async () => {
   let text = null;
   const io = {
@@ -143,12 +176,39 @@ test("rewind drafts survive reload and clear after the corrected message is acce
     },
   };
   const first = new RewindSessionAliases({ path: "/state/rewinds.json", io });
-  await first.saveDraft("chat-1", { text: "correct turn", requiresAttachments: true });
+  await first.saveDraft("chat-1", {
+    text: "correct turn",
+    requiresAttachments: true,
+    quotes: [{ id: "run:run-1", source: "Delegation Run", label: "codex #1", text: "quoted result" }],
+  });
+  await first.saveRecoveryDraft("chat-1", "rewind-recovery-1", {
+    text: "my other draft",
+    kind: "session",
+    sessionId: "delegated-1",
+    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
+  });
   const afterRestart = new RewindSessionAliases({ path: "/state/rewinds.json", io });
   await afterRestart.load();
 
   assert.equal(afterRestart.draft("chat-1").text, "correct turn");
   assert.equal(afterRestart.draft("chat-1").requiresAttachments, true);
+  assert.deepEqual(afterRestart.draft("chat-1").quotes, [{
+    id: "run:run-1",
+    source: "Delegation Run",
+    label: "codex #1",
+    text: "quoted result",
+  }]);
+  assert.deepEqual(afterRestart.draft("chat-1").recoveries, [{
+    id: "rewind-recovery-1",
+    text: "my other draft",
+    kind: "session",
+    sessionId: "delegated-1",
+    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
+  }]);
+  await afterRestart.removeRecoveryDraft("chat-1", "rewind-recovery-1");
+  assert.deepEqual(afterRestart.draft("chat-1").recoveries, []);
   await afterRestart.clearDraft("chat-1");
   assert.equal(afterRestart.draft("chat-1"), null);
 });

@@ -46,6 +46,12 @@ When an Antigravity Chat runs an **Orchestrator** model, Loom adds a footer Plan
 - **Inline approvals & Peek:** Allow or deny tool calls directly on the card, open Peek to watch live output, or promote any **Delegated Session** into its own **Primary Chat** tab.
 - **Opt-in autonomous delegation:** Toggle `Auto` on a **Primary Chat** when you want the **Primary Agent** to start bounded background **Delegation Runs** on its own.
 
+In a supported **Primary Chat**, type `/rewind` and choose from the turn preview, hover your own message and choose `Rewind to this turn…`, or select `Rewind to turn…` from the Chat menu. In a six-turn Chat, previewing turn 4 and confirming keeps turns 1–3, removes turns 4–6 from the active history, and restores the original turn 4 prompt as an editable draft. Edit it and send it yourself to continue. Workspace files stay unchanged.
+
+Where supported, `/fork` branches from a chosen turn and `/clone-session` copies the full session.
+
+MyFlicker always carries history into a new Chat, with a preview and explicit confirmation before creation. Agy follows this path only when it cannot reliably rewind to the exact turn. The carried history is attached once when you send manually. Earlier backend records may remain.
+
 ### Peer Group Chat
 
 **Put two or three agents in the same conversation.** Press <kbd>⌘</kbd>+<kbd>I</kbd> to open a **Group Chat**, add peers like `claude #1` and `codex #1`, then write `@claude #1 review the API shape` followed by `@codex #1 check failure modes`.

@@ -46,6 +46,12 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 - **卡片内审批与随时提升：** 工具权限直接在卡片上允许/拒绝，点 Peek 看实时输出，觉得值得继续深聊就一键提升为独立 **Primary Chat** 标签页。
 - **可选自主委托：** 需要时打开 `Auto`，允许 **Primary Agent** 在每 Chat 配额上限内自己发起后台 **Delegation Run**。
 
+在支持回退的 **Primary Chat** 中输入 `/rewind`，从轮次预览里选目标；也可以悬停自己的消息并点 `Rewind to this turn…`，或从 Chat 菜单选 `Rewind to turn…`。六轮对话中预览第 4 条并确认，会保留前 3 轮、移除第 4 至第 6 轮，并把原第 4 条放回可编辑草稿。修改后手动发送即可继续。工作区文件保持不变。
+
+后端支持时，`/fork` 从指定轮次分支，`/clone-session` 复制整段会话。
+
+MyFlicker 始终通过新建 Chat 带入前文，先预览要带入的历史正文，明确确认后才创建。Agy 仅在无法可靠精确回退时提供这条路径。手动发送修正内容时只附带一次历史引用，底层旧记录可能保留。
+
 ### 多 Agent 对等 Group Chat
 
 **把两三个 Agent 拉进同一场讨论。** 按 <kbd>⌘</kbd>+<kbd>I</kbd> 新建 **Group Chat**，加入 `claude #1` 和 `codex #1`，先发 `@claude #1 评审这套接口设计`，再发 `@codex #1 查并发和边界问题`。

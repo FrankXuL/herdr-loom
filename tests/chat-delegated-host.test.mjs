@@ -21,7 +21,7 @@ const [connectionSource, storeSource, utilSource, delegationSource, turnEventsSo
 const turnEvents = new Function(`${moduleBody(turnEventsSource)}\nreturn { activity, matchesPrompt, isProviderOutput, isPromptRejection, evidence, acknowledgement, terminalResult, decideTurn };`)();
 const { DelegationController } = new Function("randomUUID", "turnEvents", `${moduleBody(delegationSource)}\nreturn { DelegationController };`)(randomUUID, turnEvents);
 
-function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [], linkRecords = null, onHc = null } = {}) {
+function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = [], hcResult, hcResults = null, registryRecords = null, registryGate = null, onRegistryStart = null, registryEntries = null, registryEntry = null, terminals = () => [], linkRecords = null, initialLink = null, replacementRecords = null, onHc = null } = {}) {
   const files = new Map([
     [`${appHome}/mods/chat/config.json`, JSON.stringify(config)],
     [`${appHome}/data/herdr-chat/settings.json`, JSON.stringify(settings)],
@@ -34,7 +34,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
   const registryCache = new Map();
   const clock = { value: 1_000 };
   let lastAddress = null;
-  const link = new FakeLink(linkRecords ?? undefined);
+  const link = initialLink ?? new FakeLink(linkRecords ?? undefined);
   let firstLink = link;
   const readTextFile = async (path) => {
     if (files.has(path)) return files.get(path);
@@ -96,7 +96,7 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
       if (firstLink) { const used = firstLink; firstLink = null; links.push(used); return used; }
       // A fresh host always welcomes and sends a snapshot: only the probe may
       // have been given a hostile handshake.
-      const next = new FakeLink();
+      const next = new FakeLink(replacementRecords ?? undefined);
       links.push(next);
       return next;
     },
@@ -112,15 +112,17 @@ function loadRuntime({ appHome = "/app", config = {}, settings = {}, agents = []
     { now: () => clock.value },
     turnEvents,
   );
-  return { ...connection, files, started, links, link, appHome, clock, registryCalls, knownAgentsCalls: () => knownAgentsCalls, providerRegistryReady: util.providerRegistryReady };
+  return { ...connection, Store, files, started, links, link, appHome, clock, registryCalls, knownAgentsCalls: () => knownAgentsCalls, providerRegistryReady: util.providerRegistryReady };
 }
 
 class FakeLink {
-  constructor(records = null) {
+  constructor(records = null, { closeWakesRead = true, kind = "websocket" } = {}) {
+    this.kind = kind;
     this.sent = [];
     this.queue = [];
     this.waiters = [];
     this.closed = false;
+    this.closeWakesRead = closeWakesRead;
     this.onSend = null;
     this.push(records ?? [
       { t: "welcome", v: 1 },
@@ -148,7 +150,7 @@ class FakeLink {
 
   close() {
     this.closed = true;
-    for (const resolve of this.waiters.splice(0)) resolve(null);
+    if (this.closeWakesRead) for (const resolve of this.waiters.splice(0)) resolve(null);
   }
 
   respond(id, data = {}, ok = true) { this.push([{ t: "res", id, ok, data }]); }
@@ -157,12 +159,18 @@ class FakeLink {
 
 function fakeCx(clock = { value: 1_000 }) {
   const tasks = [];
+  const intervals = [];
   return {
     tasks,
+    intervals,
     spawn(fn) { const task = Promise.resolve().then(() => fn(this)); tasks.push(task); return task; },
     sleep: async (ms = 0) => { clock.value += Number(ms) || 1; },
     timer: {
-      every: () => ({ cancel() {} }),
+      every: (ms, callback) => {
+        const interval = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+        intervals.push(interval);
+        return interval;
+      },
       after: () => ({ cancel() {} }),
     },
   };
@@ -207,6 +215,154 @@ async function settleWithin(promise, description, ms = 100) {
   assert.notEqual(outcome.state, "pending", `${description} did not settle`);
   return outcome;
 }
+
+function startPrimaryConnection(runtime, { onRecord = () => {} } = {}) {
+  const cx = fakeCx(runtime.clock);
+  const connection = new runtime.Connection({ chat: "chat-reconnect-test", cwd: "/work/tree", onRecord });
+  connection.start(cx);
+  return { connection, cx };
+}
+
+function expireRequests(cx) {
+  const timer = cx.intervals.find((interval) => interval.ms === 1000);
+  assert.ok(timer, "Connection installs its request deadline timer");
+  timer.callback();
+}
+
+test("a silent sweep timeout reconnects to a fresh snapshot even when close leaves the old read pending", async () => {
+  const finalPlan = { steps: [{ text: "Inspect", status: "completed" }, { text: "Fix", status: "completed" }, { text: "Verify", status: "completed" }] };
+  const initialLink = new FakeLink([
+    { t: "welcome", v: 1 },
+    { t: "snapshot", seq: 2295, state: { phase: "working", plan: { steps: [{ text: "Inspect", status: "completed" }, { text: "Fix", status: "completed" }, { text: "Verify", status: "in_progress" }] } }, items: [{ id: "answer-1", kind: "assistant", text: "Partial answer", streaming: true }] },
+  ], { closeWakesRead: false });
+  const replacementRecords = [
+    { t: "welcome", v: 1 },
+    { t: "snapshot", seq: 0, state: { phase: "idle", plan: finalPlan }, items: [{ id: "answer-final", kind: "assistant", text: "The completed result", streaming: false }] },
+  ];
+  const runtime = loadRuntime({ initialLink, replacementRecords });
+  const store = new runtime.Store();
+  const received = [];
+  const { connection, cx } = startPrimaryConnection(runtime, {
+    onRecord(record) {
+      received.push(record);
+      if (record.t === "snapshot") store.snapshot(record);
+      else if (record.t === "patch") store.patch(record);
+    },
+  });
+  await until(() => connection.status === "connected" && store.snapshots === 1, "the initial working snapshot");
+  assert.equal(initialLink.kind, "websocket", "the regression exercises a WebSocket link");
+
+  const send = connection.req("send", { text: "do not replay this message", mode: "followUp" }, { timeout: 90_000 });
+  const sendOutcome = settleWithin(send, "the in-flight user send after reconnect", 500);
+  await until(() => request(initialLink, "send"), "the user send request");
+
+  const sweep = connection.req("sweep_attachments", { open: [] });
+  const sweepOutcome = settleWithin(sweep, "the timed-out attachment sweep", 500);
+  await until(() => request(initialLink, "sweep_attachments"), "the attachment sweep request");
+  const sweepRequest = request(initialLink, "sweep_attachments");
+  assert.equal(connection.pending.get(sweepRequest.id).deadline - runtime.clock.value, 30_000, "the regression uses the production 30-second request timeout");
+  runtime.clock.value += 30_001;
+  expireRequests(cx);
+  const timedOut = await sweepOutcome;
+  assert.notEqual(timedOut.state, "pending", "the sweep settles instead of hanging");
+  assert.equal(timedOut.state, "rejected");
+  assert.match(timedOut.error.message, /sweep_attachments: no reply from the host/);
+  const disconnectedSend = await sendOutcome;
+  assert.notEqual(disconnectedSend.state, "pending", "reconnect releases the in-flight send request");
+  assert.equal(disconnectedSend.state, "rejected", "the user's in-flight request remains unknown after its link drops");
+  assert.match(disconnectedSend.error.message, /disconnected/);
+
+  await until(() => runtime.links.length === 2 && connection.status === "connected" && store.snapshots === 2, "the replacement link's snapshot");
+  assert.equal(initialLink.closed, true, "only the failed link is retired");
+  assert.equal(store.state.phase, "idle", "the replacement snapshot is the state source");
+  assert.deepEqual(store.state.plan, finalPlan, "the replacement snapshot restores the completed plan");
+  assert.equal(store.lastAssistantText(), "The completed result", "the final answer comes from the replacement snapshot");
+  assert.deepEqual(runtime.links[1].sent.filter((record) => record.op === "sweep_attachments"), [], "the timed-out request is not replayed on the new link");
+  assert.equal(initialLink.sent.filter((record) => record.op === "sweep_attachments").length, 1);
+  assert.equal(runtime.links[1].sent.filter((record) => record.op === "send").length, 0, "the user's message is not replayed on the new link");
+  assert.equal(initialLink.waiters.length, 1, "the retired raw read may remain pending after close");
+
+  const previousRecordCount = received.length;
+  initialLink.push([
+    { t: "patch", seq: 2296, state: { phase: "working" }, upsert: [{ id: "late", kind: "assistant", text: "stale late result" }] },
+    { t: "res", id: request(initialLink, "sweep_attachments").id, ok: true, data: {} },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(initialLink.waiters.length, 0, "the fake late frame releases the retired raw read");
+  assert.equal(received.length, previousRecordCount, "late records from the retired link are not dispatched");
+  assert.equal(store.state.phase, "idle", "late records from the retired link cannot overwrite the new snapshot");
+  assert.equal(store.lastAssistantText(), "The completed result");
+  connection.close();
+});
+
+test("a slow attachment sweep with intervening host records times out without reconnecting", async () => {
+  const runtime = loadRuntime();
+  const received = [];
+  const { connection, cx } = startPrimaryConnection(runtime, { onRecord: (record) => received.push(record) });
+  await until(() => connection.status === "connected", "the initial connection");
+
+  const sweep = connection.req("sweep_attachments", { open: [] });
+  const sweepOutcome = settleWithin(sweep, "the slow attachment sweep", 500);
+  const sent = request(runtime.link, "sweep_attachments");
+  assert.ok(sent);
+  runtime.link.patch(1, { phase: "working" });
+  await until(() => received.some((record) => record.t === "patch" && record.seq === 1), "the intervening host patch");
+  runtime.clock.value += 30_001;
+  expireRequests(cx);
+
+  const timedOut = await sweepOutcome;
+  assert.notEqual(timedOut.state, "pending", "the slow sweep rejects when its deadline passes");
+  assert.equal(timedOut.state, "rejected");
+  assert.equal(runtime.links.length, 1, "an inbound patch proves this link is still alive");
+  assert.equal(connection.status, "connected");
+  assert.equal(runtime.link.closed, false);
+  connection.close();
+});
+
+test("ordinary request timeouts and request-free quiet do not reconnect a WebSocket", async () => {
+  const runtime = loadRuntime();
+  const { connection, cx } = startPrimaryConnection(runtime);
+  await until(() => connection.status === "connected", "the initial connection");
+
+  const normal = connection.req("sweep_attachments", { open: [] }, { timeout: 5000 });
+  const normalRequest = request(runtime.link, "sweep_attachments");
+  runtime.link.respond(normalRequest.id, { state: "ready" });
+  assert.deepEqual(await normal, { state: "ready" }, "normal host responses still settle normally");
+
+  const other = connection.req("send", { text: "do not retry on a timeout", mode: "followUp" }, { timeout: 5000 });
+  const otherOutcome = settleWithin(other, "the non-sweep request", 500);
+  await until(() => request(runtime.link, "send"), "the non-sweep request");
+  runtime.clock.value += 5001;
+  expireRequests(cx);
+  const timedOut = await otherOutcome;
+  assert.notEqual(timedOut.state, "pending", "the non-sweep request reaches its deadline");
+  assert.equal(timedOut.state, "rejected");
+  runtime.clock.value += 300_000;
+  expireRequests(cx);
+  assert.equal(runtime.links.length, 1, "long quiet without an expired sweep is not a failure signal");
+  assert.equal(connection.status, "connected");
+  assert.equal(runtime.link.closed, false);
+  connection.close();
+});
+
+test("a sweep timeout on a legacy TCP link keeps the existing recovery behavior", async () => {
+  const runtime = loadRuntime({ initialLink: new FakeLink(undefined, { kind: "tcp" }) });
+  const { connection, cx } = startPrimaryConnection(runtime);
+  await until(() => connection.status === "connected", "the initial TCP connection");
+
+  const sweep = connection.req("sweep_attachments", { open: [] });
+  const sweepOutcome = settleWithin(sweep, "the TCP attachment sweep", 500);
+  await until(() => request(runtime.link, "sweep_attachments"), "the TCP attachment sweep");
+  runtime.clock.value += 30_001;
+  expireRequests(cx);
+  const timedOut = await sweepOutcome;
+  assert.notEqual(timedOut.state, "pending", "the TCP sweep reaches its deadline");
+  assert.equal(timedOut.state, "rejected");
+  assert.equal(runtime.links.length, 1, "the new reconnect rule applies only to WebSocket links");
+  assert.equal(runtime.link.closed, false);
+  assert.equal(connection.status, "connected");
+  connection.close();
+});
 
 test("native installed agents can start with their PATH default and delegated hc labels", async () => {
   const runtime = loadRuntime({

@@ -1448,6 +1448,8 @@ export class Connection {
     this.status = "connecting"; // connecting | starting | connected | reconnecting | stopped | failed
     this.error = null;
     this.link = null;
+    this.inboundSeq = 0;
+    this.cancelRead = null;
     this.pending = new Map();
     this.nextId = 1;
     this.closed = false;
@@ -1506,7 +1508,7 @@ export class Connection {
         await cx.sleep(this.startingUp() ? 100 : BACKOFF[Math.min(this.attempt++, BACKOFF.length - 1)]);
       }
     });
-    // Requests nobody answered within their time: fail them, keep the loop.
+    // Requests time out independently; only an unanswered silent WS sweep retires its link.
     this.deadlineTimer = cx.timer.every(1000, () => {
       if (this.closed) return;
       const now = Date.now();
@@ -1514,6 +1516,9 @@ export class Connection {
         if (now > p.deadline) {
           this.pending.delete(id);
           p.reject(new Error(`${p.op}: no reply from the host`));
+          // The local attachment sweep is a liveness signal only when its WebSocket stayed silent.
+          if (p.op === "sweep_attachments" && p.link === this.link && p.link?.kind === "websocket"
+            && this.inboundSeq === p.inboundSeq) this.resync();
         }
       }
     });
@@ -1543,47 +1548,67 @@ export class Connection {
       return;
     }
     this.link = link;
+    this.inboundSeq = 0;
+    const retired = deferred();
+    this.cancelRead = retired.resolve;
     try {
-      await link.send({ t: "hello", v: 1, token: entry.token, client: "mod" });
-      let welcomed = false;
-      for (let texts; (texts = await link.next()) !== null; ) {
-        const recs = [];
-        for (const text of texts) {
-          try {
-            recs.push(JSON.parse(text));
-          } catch {
-            this.o.log?.(`bad record: ${text.slice(0, 200)}`);
-          }
-        }
-        for (const rec of recs) {
-          if (rec.t === "welcome") {
-            welcomed = true;
-            this.welcome = rec;
-            this.connects++;
-            this.attempt = 0;
-            this.autoStart = false;
-            this.set("connected", null, cx);
-          } else if (rec.t === "res") {
-            const p = this.pending.get(rec.id);
-            if (p) {
-              this.pending.delete(rec.id);
-              if (rec.ok) p.resolve(rec.data ?? {});
-              else p.reject(new NotTaken(rec.error ?? "failed"));
-            }
-          }
-          if (welcomed && rec.t !== "ping") this.o.onRecord(rec, cx); // ping: the host's keepalive
-        }
-        if (recs.length) this.o.onFlush?.(cx);
-      }
-      if (!welcomed) {
-        // A wrong token (a newer host wrote the registry) closes without a reply.
-        this.o.log?.("closed before welcome");
-      }
+      // Retiring the connection wakes this wait even when the transport read never settles.
+      await Promise.race([this.#receive(link, entry, cx), retired.promise]);
     } finally {
-      this.link = null;
-      link.close();
+      this.#retireLink(link);
       if (!this.closed) this.set("reconnecting", null, cx);
     }
+  }
+
+  async #receive(link, entry, cx) {
+    await link.send({ t: "hello", v: 1, token: entry.token, client: "mod" });
+    if (this.link !== link || this.closed) return;
+    let welcomed = false;
+    while (this.link === link && !this.closed) {
+      const texts = await link.next();
+      if (this.link !== link || this.closed || texts === null) break;
+      const recs = [];
+      for (const text of texts) {
+        try {
+          recs.push(JSON.parse(text));
+        } catch {
+          this.o.log?.(`bad record: ${text.slice(0, 200)}`);
+        }
+      }
+      this.inboundSeq += recs.length;
+      for (const rec of recs) {
+        if (rec.t === "welcome") {
+          welcomed = true;
+          this.welcome = rec;
+          this.connects++;
+          this.attempt = 0;
+          this.autoStart = false;
+          this.set("connected", null, cx);
+        } else if (rec.t === "res") {
+          const p = this.pending.get(rec.id);
+          if (p) {
+            this.pending.delete(rec.id);
+            if (rec.ok) p.resolve(rec.data ?? {});
+            else p.reject(new NotTaken(rec.error ?? "failed"));
+          }
+        }
+        if (welcomed && rec.t !== "ping") this.o.onRecord(rec, cx); // ping: the host's keepalive
+      }
+      if (recs.length) this.o.onFlush?.(cx);
+    }
+    if (!welcomed) {
+      // A wrong token (a newer host wrote the registry) closes without a reply.
+      this.o.log?.("closed before welcome");
+    }
+  }
+
+  #retireLink(link) {
+    if (!link || this.link !== link) return;
+    this.link = null;
+    const cancelRead = this.cancelRead;
+    this.cancelRead = null;
+    cancelRead?.();
+    link.close();
   }
 
   // No host answered: start one, unless the registry's host still runs (it may
@@ -1670,7 +1695,9 @@ export class Connection {
     if (!link || this.status !== "connected") return Promise.reject(new NotTaken("not connected to the host"));
     const id = `m${this.nextId++}`;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, op, deadline: Date.now() + timeout });
+      const pending = { resolve, reject, op, deadline: Date.now() + timeout };
+      if (op === "sweep_attachments") Object.assign(pending, { link, inboundSeq: this.inboundSeq });
+      this.pending.set(id, pending);
       Promise.resolve(link.send({ t: "req", id, op, ...args })).catch((e) => {
         this.pending.delete(id);
         reject(e);
@@ -1684,7 +1711,7 @@ export class Connection {
   }
 
   resync() {
-    this.link?.close();
+    this.#retireLink(this.link);
   }
 
   close() {

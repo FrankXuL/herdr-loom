@@ -1,3 +1,5 @@
+import { normalizeQuoteChip } from "./delegation.js";
+
 const defaultOneLine = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 
 export const REWIND_SESSION_ALIASES_FILE = "rewind-session-aliases.json";
@@ -30,6 +32,34 @@ export function codexRewindTurnId(value) {
 const emptyAliases = () => ({ version: 1, aliases: {}, drafts: {}, rewindHistory: {} });
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 
+function normalizeComposerDraft(value) {
+  const draft = isObject(value) ? value : {};
+  const images = (Array.isArray(draft.images) ? draft.images : []).slice(0, 32).map((image) => {
+    const entry = typeof image === "string" ? { path: image } : image;
+    if (!isObject(entry) || typeof entry.path !== "string" || !entry.path) return null;
+    return {
+      path: entry.path,
+      size: Number.isFinite(entry.size) ? entry.size : null,
+      label: typeof entry.label === "string" && entry.label ? entry.label : null,
+      pending: entry.pending === true,
+    };
+  }).filter(Boolean);
+  return {
+    text: String(draft.text ?? "").slice(0, 256_000),
+    ...(typeof draft.kind === "string" && draft.kind ? { kind: draft.kind } : {}),
+    ...(typeof draft.provider === "string" && draft.provider ? { provider: draft.provider } : {}),
+    ...(typeof draft.label === "string" && draft.label ? { label: draft.label } : {}),
+    ...(typeof draft.sessionId === "string" && draft.sessionId ? { sessionId: draft.sessionId } : {}),
+    images,
+    quotes: Array.isArray(draft.quotes) ? draft.quotes.slice(0, 32).map(normalizeQuoteChip) : [],
+  };
+}
+
+function normalizeRecovery(value) {
+  if (!isObject(value) || typeof value.id !== "string" || !value.id) return null;
+  return { id: value.id, ...normalizeComposerDraft(value) };
+}
+
 function normalizeAliases(value) {
   if (!isObject(value) || value.version !== 1 || !isObject(value.aliases)) return emptyAliases();
   const aliases = {};
@@ -44,10 +74,14 @@ function normalizeAliases(value) {
   const drafts = {};
   if (isObject(value.drafts)) for (const [chatId, draft] of Object.entries(value.drafts)) {
     if (!chatId || !isObject(draft) || typeof draft.text !== "string") continue;
+    const normalized = normalizeComposerDraft(draft);
+    const recoveries = (Array.isArray(draft.recoveries) ? draft.recoveries : []).map(normalizeRecovery).filter(Boolean).slice(-16);
+    if (!normalized.text && !normalized.images.length && !normalized.quotes.length && draft.requiresAttachments !== true && !recoveries.length) continue;
     drafts[chatId] = {
-      text: draft.text.slice(0, 256_000),
+      ...normalized,
       requiresAttachments: draft.requiresAttachments === true,
       updatedAt: Number.isFinite(draft.updatedAt) ? draft.updatedAt : null,
+      recoveries,
     };
   }
   const rewindHistory = {};
@@ -150,9 +184,68 @@ export class RewindSessionAliases {
     if (!this.loaded) await this.load();
     for (let attempt = 0; attempt < 5; attempt++) {
       const next = normalizeAliases(this.state);
-      const text = String(draft?.text ?? "").slice(0, 256_000);
-      if (!text && draft?.requiresAttachments !== true) delete next.drafts[key];
-      else next.drafts[key] = { text, requiresAttachments: draft?.requiresAttachments === true, updatedAt: Date.now() };
+      const normalized = normalizeComposerDraft(draft);
+      const requiresAttachments = draft?.requiresAttachments === true;
+      const recoveries = next.drafts[key]?.recoveries ?? [];
+      if (!normalized.text && !normalized.images.length && !normalized.quotes.length && !requiresAttachments && !recoveries.length) delete next.drafts[key];
+      else next.drafts[key] = { ...normalized, requiresAttachments, updatedAt: Date.now(), recoveries };
+      const serialized = JSON.stringify(next);
+      try {
+        await this.io.write(this.file, serialized, this.expected);
+        this.state = next;
+        this.expected = serialized;
+        return true;
+      } catch (error) {
+        if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
+        this.loaded = false;
+        if (attempt === 4) throw error;
+        await this.load();
+      }
+    }
+    return false;
+  }
+
+  async saveRecoveryDraft(chatId, id, draft) {
+    const key = String(chatId ?? "");
+    if (!key || typeof id !== "string" || !id) return false;
+    if (!this.loaded) await this.load();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const next = normalizeAliases(this.state);
+      const normalized = normalizeComposerDraft(draft);
+      const recovery = { id, ...normalized };
+      if (!recovery.text && !recovery.images.length && !recovery.quotes.length) return false;
+      const current = next.drafts[key] ?? {
+        text: "", images: [], quotes: [], requiresAttachments: false, updatedAt: null, recoveries: [],
+      };
+      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
+      next.drafts[key] = { ...current, recoveries: [...recoveries, recovery].slice(-16), updatedAt: Date.now() };
+      const serialized = JSON.stringify(next);
+      try {
+        await this.io.write(this.file, serialized, this.expected);
+        this.state = next;
+        this.expected = serialized;
+        return true;
+      } catch (error) {
+        if (error?.conflict !== true && error?.code !== "ESTALE") throw error;
+        this.loaded = false;
+        if (attempt === 4) throw error;
+        await this.load();
+      }
+    }
+    return false;
+  }
+
+  async removeRecoveryDraft(chatId, id) {
+    const key = String(chatId ?? "");
+    if (!key || typeof id !== "string" || !id) return false;
+    if (!this.loaded) await this.load();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const next = normalizeAliases(this.state);
+      const current = next.drafts[key];
+      if (!current?.recoveries?.some((entry) => entry.id === id)) return false;
+      const recoveries = current.recoveries.filter((entry) => entry.id !== id);
+      if (!current.text && !current.images.length && !current.quotes.length && !current.requiresAttachments && !recoveries.length) delete next.drafts[key];
+      else next.drafts[key] = { ...current, recoveries };
       const serialized = JSON.stringify(next);
       try {
         await this.io.write(this.file, serialized, this.expected);

@@ -6,6 +6,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 const extensionSource = new URL("../runtime/herdr-chat/host/myflicker-acp.js", import.meta.url);
+const rewindImagesSource = new URL("../runtime/herdr-chat/host/rewind-images.js", import.meta.url);
 const historyPathsSource = new URL("../runtime/providers/history-paths.mjs", import.meta.url);
 
 async function installedExtension(root, appHome) {
@@ -13,6 +14,7 @@ async function installedExtension(root, appHome) {
   await mkdir(hostDir, { recursive: true });
   await mkdir(join(appHome, "data", "quartz", "providers"), { recursive: true });
   await copyFile(extensionSource, join(hostDir, "myflicker-acp.js"));
+  await copyFile(rewindImagesSource, join(hostDir, "rewind-images.js"));
   await copyFile(historyPathsSource, join(appHome, "data", "quartz", "providers", "history-paths.mjs"));
   return import(pathToFileURL(join(hostDir, "myflicker-acp.js")).href);
 }

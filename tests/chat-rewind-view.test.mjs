@@ -6,6 +6,7 @@ import * as turnEvents from "../mods/chat/turn-events.js";
 import {
   CODEX_REWIND_CONTROL_PREFIX,
   CODEX_REWIND_LIST_CONTROL,
+  rewindImageDetails,
   codexRewindTurnId,
   encodeRewindPointText,
   rewindContextPreview,
@@ -123,11 +124,11 @@ const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
   "View", "Picker", "div", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS", "PROVIDER_NAMES",
-  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
+  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "rewindPointTimestampMs", "rewindImageMarker", "codexRewindTurnId", "rewindImageDetails", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId", "keyHint", "oneLine", "baseName", "plural", "relTime", "tildePath",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
 )(class {}, Picker, () => new FakeElement(), CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
   { codex: "Codex", pi: "Pi", claude: "Claude Code", agy: "Agy", myflicker: "MyFlicker" },
-  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
+  rewindPointRows, rewindPreview, rewindKeptAnchorIds, rewindPointTimestampMs, rewindImageMarker, codexRewindTurnId, rewindImageDetails, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId, () => "resume",
   (value) => String(value ?? "").replace(/\s+/g, " ").trim(), (value) => String(value ?? "").split("/").at(-1),
   (count, unit) => `${count} ${count === 1 ? unit : `${unit}s`}`, () => "", (value) => value);
 
@@ -261,7 +262,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
         if (dropControlReply) throw new Error("connection closed after Codex applied the rewind");
         return { disposition: "handled" };
       }
-      if (op === "fork_points") return { points: activePoints };
+      if (op === "fork_points") return { points: activePoints.map(({ id, text }) => ({ id, text })) };
       if (op === "attach_image") {
         attachCalls.push(args.path);
         if (attachFailures.includes(args.path)) throw new Error("original file is missing");
@@ -699,19 +700,53 @@ test("a same-turn supplementary timeline item stays out of native choices and do
   assert.deepEqual(calls[0][1], new Set(), "there are no Delegation anchors to map when the timeline has an extra user row");
 });
 
-test("the footer action menu and /rewind open the same turn-selection flow", async () => {
-  const menu = fixture({ initialText: "" });
-  menu.chat.control("chat-action:rewind", menu.cx);
-  await menu.settle();
-  const command = fixture({ initialText: "/rewind" });
-  command.chat.send(command.cx);
-  await command.settle();
+test("menu, slash, and hovered message share the same picker for all five capable providers", async () => {
+  const rewindCapabilities = [
+    ["codex", "codexRewind"], ["pi", "piRewind"], ["claude", "claudeRewind"],
+    ["agy", "agyRewind"], ["myflicker", "myflickerRewind"],
+  ];
+  for (const [provider, capability] of rewindCapabilities) {
+    const menu = fixture({ provider, capabilities: { [capability]: true }, initialText: "" });
+    menu.chat.control("chat-action:rewind", menu.cx);
+    await menu.settle();
+    const command = fixture({ provider, capabilities: { [capability]: true }, initialText: "/rewind" });
+    command.chat.send(command.cx);
+    await command.settle();
+    const hover = fixture({ provider, capabilities: { [capability]: true }, initialText: "" });
+    assert.equal(hover.chat.openRewindForItem(hover.data.items.find((item) => item.id === "u-4"), hover.cx), true);
+    await hover.settle();
 
-  assert.equal(menu.chat.picker.kind, "rewind");
-  assert.equal(command.chat.picker.kind, "rewind");
-  assert.deepEqual(menu.chat.picker.all.map(({ value, label, meta, detail }) => ({ value, label, meta, detail })),
-    command.chat.picker.all.map(({ value, label, meta, detail }) => ({ value, label, meta, detail })));
-  assert.equal(menu.admissions.length + command.admissions.length, 0, "both entry points stay within the Chat View");
+    for (const entry of [menu, command, hover]) assert.equal(entry.chat.picker.kind, "rewind", `${provider} entry opens picker`);
+    const rows = (entry) => entry.chat.picker.all.map(({ value, label, meta, detail }) => ({ value, label, meta, detail }));
+    assert.deepEqual(rows(menu), rows(command), `${provider} menu and slash agree`);
+    assert.deepEqual(rows(menu), rows(hover), `${provider} hover and menu agree`);
+    assert.equal(menu.admissions.length + command.admissions.length + hover.admissions.length, 0,
+      `${provider} entry points stay within the Chat View`);
+  }
+});
+
+test("all five rewind entry points stay unavailable without their matching provider capability", async () => {
+  const rewindCapabilities = [
+    ["codex", "codexRewind"], ["pi", "piRewind"], ["claude", "claudeRewind"],
+    ["agy", "agyRewind"], ["myflicker", "myflickerRewind"],
+  ];
+  for (const [provider, capability] of rewindCapabilities) {
+    const h = fixture({ provider, capabilities: {}, initialText: "/rewind" });
+    const target = h.data.items.find((item) => item.id === "u-4");
+    assert.equal(h.chat.rewindProviderId(), null, `${provider} has no active rewind wrapper`);
+    assert.equal(h.chat.canRewindItem(target), false, `${provider} hover action is unavailable`);
+    assert.equal(h.chat.openRewindForItem(target, h.cx), false);
+    h.chat.openRewindPicker(h.cx);
+    h.chat.send(h.cx);
+    await h.settle();
+    assert.equal(h.requests.length, 0, `${provider} slash command sends no rewind control`);
+    assert.equal(h.admissions.length, 0, `${provider} slash command is not admitted to the model`);
+    assert.match(h.flashes.at(-1), /rewind support/i);
+
+    const wrongCapability = rewindCapabilities.find(([, other]) => other !== capability)[1];
+    const mismatched = fixture({ provider, capabilities: { [wrongCapability]: true } });
+    assert.equal(mismatched.chat.rewindProviderId(), null, `${provider} ignores ${wrongCapability}`);
+  }
 });
 
 test("/rewind owns a dynamic command with the same name and keeps arguments and Peek local", async () => {
@@ -1119,6 +1154,56 @@ test("rewind keeps available selected images and reports partial or missing file
       assert.equal(reopened.admissions.length, 0);
     }
   }
+});
+
+test("confirmed Codex rewind restores the selected native image, not an ambiguous same-second timeline image", async () => {
+  const nativeImagePath = "/tmp/herdr-chat-codex-images/native-turn-4.png";
+  const h = fixture({ initialText: "" });
+  const turn2 = h.data.items.find((item) => item.id === "u-2");
+  const turn4 = h.data.items.find((item) => item.id === "u-4");
+  for (const [item, path] of [[turn2, "/timeline/turn-2-copy.png"], [turn4, "/timeline/turn-4-copy.png"]]) {
+    item.text = "Continue";
+    item.ts = 4200;
+    item.images = 1;
+    item.imagePaths = [path];
+  }
+  const nativePoint = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-4"));
+  nativePoint.id = `picker-ref-4:4200~native%2Fturn-4#1:${encodeURIComponent(JSON.stringify([nativeImagePath]))}`;
+  nativePoint.text = encodeRewindPointText({ text: "Continue", reply: "answer 4", exact: false, requiresAttachments: true });
+  const previousPoint = h.originalPoints.find((item) => item.id.endsWith("native%2Fturn-2"));
+  previousPoint.id = `picker-ref-2:4200~native%2Fturn-2#1:${encodeURIComponent(JSON.stringify(["/tmp/herdr-chat-codex-images/native-turn-2.png"]))}`;
+  previousPoint.text = encodeRewindPointText({ text: "Continue", reply: "answer 2", exact: false, requiresAttachments: true });
+
+  h.chat.openRewindForItem(turn4, h.cx);
+  await h.settle();
+  const target = h.chat.picker.all.find((row) => row.turn === 4);
+  assert.equal(target.requiresAttachments, true);
+  assert.equal(rewindImageDetails(target.value).imageFiles[0].path, nativeImagePath);
+  assert.equal(h.chat.rewindTimelineItemForRow(target, h.chat.rewindPending), null,
+    "same text, second-precision timestamp and image count cannot guess between the two timeline rows");
+  h.chat.picker.choose(h.chat.picker.all.indexOf(target), h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+
+  assert.deepEqual(h.attachCalls, [nativeImagePath]);
+  assert.deepEqual(h.composer.chips.map(({ path }) => path), ["/attached/native-turn-4.png"]);
+  assert.equal(h.savedDraft().requiresAttachments, false);
+  assert.equal(h.savedDraft().images[0].path, "/attached/native-turn-4.png");
+  assert.equal(h.admissions.length, 0, "restoration does not send the correction");
+  assert.ok(h.requests.findIndex((request) => request.op === "attach_image")
+    > h.requests.findIndex((request) => request.op === "send" && String(request.args.text).includes(":apply:v1:")),
+  "the verified native file is copied only after the confirmed native cutpoint applies");
+
+  const reopened = fixture({ initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+  await bindReopenedSession(reopened);
+  assert.equal(reopened.composer.value, "Continue");
+  assert.deepEqual(reopened.composer.chips.map(({ path }) => path), ["/attached/native-turn-4.png"]);
+  reopened.composer.set("corrected continuation");
+  reopened.chat.send(reopened.cx);
+  await reopened.settle();
+  assert.equal(reopened.admissions.length, 1);
+  assert.deepEqual(reopened.admissions[0].images.map(({ path }) => path), ["/attached/native-turn-4.png"]);
+  assert.equal(reopened.admissions[0].images.length, 1, "the ordinary editable send carries the restored image once");
 });
 
 test("confirmed Agy exact replacement uses the Host-committed alias without rewriting the cutpoint", async () => {

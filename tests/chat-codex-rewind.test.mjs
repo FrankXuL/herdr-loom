@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import {
   CODEX_REWIND_LIST_CONTROL,
   enhanceCodexRewindAdapter,
 } from "../runtime/herdr-chat/host/codex-rewind.js";
+import { rewindImageDetails, codexRewindTurnId } from "../mods/chat/rewind.js";
 
 function turn(id, text, reply = `reply:${id}`) {
   return {
@@ -23,7 +24,7 @@ function turn(id, text, reply = `reply:${id}`) {
   };
 }
 
-function harness(initialTurns, { busy = false, enhance = true } = {}) {
+function harness(initialTurns, { busy = false, enhance = true, imageCacheDir } = {}) {
   let turns = [...initialTurns];
   let nextRef = 0;
   const requests = [];
@@ -85,7 +86,10 @@ function harness(initialTurns, { busy = false, enhance = true } = {}) {
       adapter.threadFile = path;
     },
   };
-  if (enhance) enhanceCodexRewindAdapter(adapter, { createRef: () => `opaque-${++nextRef}` });
+  if (enhance) enhanceCodexRewindAdapter(adapter, {
+    createRef: () => `opaque-${++nextRef}`,
+    ...(imageCacheDir ? { imageCacheDir } : {}),
+  });
   return {
     adapter,
     requests,
@@ -103,7 +107,7 @@ test("rewind listing keeps unique opaque refs bound to their native cutpoint IDs
   const { adapter } = harness(turns);
 
   const prepared = await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
-  const points = await adapter.forkPoints();
+  const points = (await adapter.forkPoints()).map(({ id, text }) => ({ id, text }));
 
   assert.equal(prepared.disposition, "handled");
   assert.equal(points.length, 201);
@@ -141,6 +145,70 @@ test("rewind listing marks image-bearing user turns for a local re-attach hint",
   await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
   const [point] = await adapter.forkPoints();
   assert.equal(point.text, `look at this${CODEX_REWIND_IMAGE_MARKER}`);
+});
+
+test("real localImage turn content stays bound to exact native IDs when equal prompts share a start second", async (t) => {
+  const imageCacheDir = await mkdtemp(path.join(os.tmpdir(), "herdr-codex-rewind-images-"));
+  t.after(() => rm(imageCacheDir, { recursive: true, force: true }));
+  await writeFile(path.join(imageCacheDir, "turn-2.png"), Buffer.from("synthetic png two"));
+  await writeFile(path.join(imageCacheDir, "turn-4.png"), Buffer.from("synthetic png four"));
+  const turn2 = turn("turn-2", "Continue");
+  const turn4 = turn("turn-4", "Continue");
+  turn2.startedAt = 1_798_567_679;
+  turn4.startedAt = 1_798_567_679;
+  turn2.items[0].content.push({ type: "localImage", path: path.join(imageCacheDir, "turn-2.png"), detail: "low" });
+  turn4.items[0].content.push({ type: "localImage", path: path.join(imageCacheDir, "turn-4.png"), detail: "high" });
+  const { adapter, currentTurns, replaceTurns, requests } = harness([
+    turn("turn-1", "first"), turn2, turn("turn-3", "middle"), turn4, turn("turn-5", "later"),
+  ], { imageCacheDir });
+
+  await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
+  const points = (await adapter.forkPoints()).map(({ id, text }) => ({ id, text }));
+  assert.equal(points[1].text, `Continue${CODEX_REWIND_IMAGE_MARKER}`);
+  assert.equal(points[3].text, `Continue${CODEX_REWIND_IMAGE_MARKER}`);
+  assert.equal(points[1].id.slice(0, points[1].id.indexOf("~")), "opaque-2:1798567679000");
+  assert.equal(points[3].id.slice(0, points[3].id.indexOf("~")), "opaque-4:1798567679000");
+  assert.deepEqual(rewindImageDetails(points[1].id), { imageCount: 1, imageFiles: [{ path: await realpath(path.join(imageCacheDir, "turn-2.png")) }] });
+  assert.deepEqual(rewindImageDetails(points[3].id), { imageCount: 1, imageFiles: [{ path: await realpath(path.join(imageCacheDir, "turn-4.png")) }] });
+  assert.equal(codexRewindTurnId(points[3].id), "turn-4");
+
+  await adapter.prompt({ text: `${CODEX_REWIND_CONTROL_PREFIX}${points[3].id}`, images: [] });
+  assert.deepEqual(currentTurns().map(({ id }) => id), ["turn-1", "turn-2", "turn-3"]);
+  assert.deepEqual(requests.filter(({ method }) => method === "thread/revert").map(({ params }) => params.beforeTurnId), ["turn-4"]);
+
+  const changed = turn4;
+  changed.items[0].content[1] = { type: "localImage", path: path.join(imageCacheDir, "changed.png"), detail: "high" };
+  const stale = harness([turn("turn-1", "first"), turn2, turn("turn-3", "middle"), changed], { imageCacheDir });
+  await stale.adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
+  const stalePoints = await stale.adapter.forkPoints();
+  const stalePoint = stalePoints.find((point) => codexRewindTurnId(point.id) === "turn-4");
+  const latest = stale.currentTurns();
+  latest[3].items[0].content[1].path = path.join(imageCacheDir, "changed-again.png");
+  stale.replaceTurns(latest);
+  await assert.rejects(stale.adapter.prompt({ text: `${CODEX_REWIND_CONTROL_PREFIX}${stalePoint.id}`, images: [] }), /history changed/i);
+  assert.equal(stale.requests.some(({ method }) => method === "thread/revert"), false);
+});
+
+test("only native localImage blocks inside the managed cache are offered for restoration", async (t) => {
+  const imageCacheDir = await mkdtemp(path.join(os.tmpdir(), "herdr-codex-rewind-cache-"));
+  const outsidePath = path.join(os.tmpdir(), `herdr-codex-outside-${Date.now()}.png`);
+  t.after(() => Promise.all([
+    rm(imageCacheDir, { recursive: true, force: true }), rm(outsidePath, { force: true }),
+  ]));
+  await writeFile(outsidePath, Buffer.from("outside cache"));
+  await symlink(outsidePath, path.join(imageCacheDir, "escape.png"));
+  const image = turn("turn-image", "review");
+  image.items[0].content.push(
+    { type: "localImage", path: "https://example.invalid/image.png", detail: "remote" },
+    { type: "localImage", path: "relative/image.png", detail: "relative" },
+    { type: "localImage", path: outsidePath, detail: "outside" },
+    { type: "localImage", path: path.join(imageCacheDir, "escape.png"), detail: "symlink" },
+  );
+  const { adapter } = harness([image], { imageCacheDir });
+  await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
+  const [point] = (await adapter.forkPoints()).map(({ id, text }) => ({ id, text }));
+  assert.equal(point.text, `review${CODEX_REWIND_IMAGE_MARKER}`);
+  assert.deepEqual(rewindImageDetails(point.id), { imageCount: 4, imageFiles: [] });
 });
 
 test("a confirmed Codex rewind uses the selected turn itself and verifies the retained history", async () => {

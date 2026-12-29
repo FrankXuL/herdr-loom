@@ -799,17 +799,13 @@ async function listClaude(cwd, projectsRoot, provider = "claude", aliases = null
     if (emitted.has(sessionRef) || !targets.has(sessionRef) || resolveRewindSession(aliases, provider, sessionRef) !== sessionRef) continue;
     const data = await readClaudeVisibleSession(sessionRef, aliases, 0);
     if (!data.cwd || !await sameCwd(data.cwd, cwd)) continue;
-    const metadata = history[sessionRef];
-    const sourcePath = typeof metadata?.forkSourcePath === "string" && metadata.forkSourcePath
-      ? metadata.forkSourcePath
-      : metadata?.sourcePath;
     sessions.push({
       id: path.basename(sessionRef, ".jsonl"),
       provider,
       cwd,
       title: null,
       firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
-      updatedAt: Math.max(await statUpdatedAt(sessionRef), await statUpdatedAt(sourcePath)),
+      updatedAt: Math.max(await statUpdatedAt(sessionRef), data.updatedAt ?? 0),
       messageCount: data.messageCount,
       sessionRef,
       rewindAlias: true,

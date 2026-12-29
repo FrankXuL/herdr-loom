@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import * as turnEvents from "../mods/chat/turn-events.js";
 
 import {
   CODEX_REWIND_CONTROL_PREFIX,
   CODEX_REWIND_LIST_CONTROL,
   codexRewindTurnId,
   rewindKeptAnchorIds,
+  rewindDraftScopeKey,
   rewindPointRows,
   rewindPreview,
 } from "../mods/chat/rewind.js";
@@ -114,10 +116,10 @@ const composeOutgoingMessage = composeQuotedMessage;
 
 const ChatView = new Function(
   "View", "Picker", "CODEX_REWIND_LIST_CONTROL", "CODEX_REWIND_CONTROL_PREFIX", "REWIND_BROWSE_COMMANDS",
-  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "codexRewindTurnId", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId",
+  "rewindPointRows", "rewindPreview", "rewindKeptAnchorIds", "codexRewindTurnId", "rewindDraftScopeKey", "turnEvents", "samePlan", "message", "NotTaken", "composeOutgoingMessage", "stripClientEnvelopes", "QUOTE_HEADER", "parseQuotedMessage", "hexId",
   `${block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump").replace("export default", "")}\n}\nreturn HerdrChat;`,
 )(class {}, Picker, CODEX_REWIND_LIST_CONTROL, CODEX_REWIND_CONTROL_PREFIX, REWIND_BROWSE_COMMANDS,
-  rewindPointRows, rewindPreview, rewindKeptAnchorIds, codexRewindTurnId, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId);
+  rewindPointRows, rewindPreview, rewindKeptAnchorIds, codexRewindTurnId, rewindDraftScopeKey, turnEvents, () => true, message, NotTaken, composeOutgoingMessage, stripClientEnvelopes, QUOTE_HEADER, parseQuotedMessage, hexId);
 
 const theme = {
   foreground: "fg", muted: "muted", dim: "dim", hover: "hover", selected: "selected",
@@ -135,7 +137,7 @@ function timeline(turns = 6) {
   }).flat();
 }
 
-function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false } = {}) {
+function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl" } = {}) {
   const points = Array.from({ length: 6 }, (_, index) => {
     const turn = 6 - index;
     const text = turn === 4 && quotePrompt
@@ -149,7 +151,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   const flashes = [];
   const data = {
     items: timeline(initialTurns),
-    state: { provider: "codex", capabilities: { codexRewind: true }, phase: "idle", sessionFile: "/sessions/original.jsonl", dialog: null, dialogsPending: 0 },
+    state: { provider: "codex", capabilities: { codexRewind: true }, phase: "idle", sessionFile, dialog: null, dialogsPending: 0 },
     hasOlder: false,
     prepend(items) { this.items = [...items, ...this.items]; },
   };
@@ -186,9 +188,12 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
     },
     restorePause(_recipient, previous) { this.state.paused = previous; },
     rebindPrimarySession() { return null; },
+    bindPrimarySession() { return "primary:c-rewind-test"; },
+    restoreInterruptedEdit() {},
   };
   const aliases = {
     async load() {},
+    resolve(_provider, file) { return file; },
     draft() { return persistedDraft; },
     async saveDraft(_chat, draft) { persistedDraft = { ...draft, recoveries: persistedDraft?.recoveries ?? [] }; },
     async saveRecoveryDraft(_chat, id, draft) {
@@ -216,9 +221,12 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   Object.assign(chat, {
     chat: "c-rewind-test", groupMode: false, sub: null, handoff: null, provider: "codex",
     store: data, composer, picker: null, sendQueue: queue, primaryQueueRecipientId: "primary:c-rewind-test",
-    primaryQueueSessionFile: data.state.sessionFile, primaryQueueBindingInitialized: true,
-    rewindAliases: aliases, rewindPending: null, rewindDraftActive: false, rewindDraftSaving: Promise.resolve(), rewindBlocked: null,
+    primaryQueueSessionFile: data.state.sessionFile, primaryQueueBindingInitialized: data.state.sessionFile !== null,
+    rewindAliases: aliases, rewindPending: null, rewindDraftActive: false, rewindDraftSaving: Promise.resolve(),
+    rewindDraftKey: null, rewindDraftRequestedSessionFile: null, rewindDraftScopeToken: 0, rewindDraftSaveToken: 0,
+    rewindRequiresAttachments: false, rewindBlocked: null, logLines: [],
     editingSendQueue: null, editingQueued: null, debug: { mark() {} }, timeline: { prepended() {}, toBottom() {} },
+    dialog: { sync() {} },
     flash(text) { flashes.push(String(text)); },
     admitSend(payload) { admissions.push(payload); return true; },
     async req(op, args) {
@@ -242,6 +250,16 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
     },
   });
   return { chat, composer, queue, data, aliases, requests, admissions, flashes, cx, settle, originalPoints: points, savedDraft: () => persistedDraft };
+}
+
+async function bindReopenedSession(h) {
+  h.chat.afterState(h.cx);
+  await h.settle();
+  assert.equal(h.chat.rewindDraftKey, null, "a view without a native session has no rewind draft scope");
+  assert.equal(h.composer.value, "", "saved rewind drafts wait until the native session file arrives");
+  h.data.state.sessionFile = "/sessions/original.jsonl";
+  h.chat.afterState(h.cx);
+  await h.settle();
 }
 
 test("/rewind opens a real turn Picker and cancel leaves the draft, history, and queued messages unchanged", async () => {
@@ -304,9 +322,8 @@ test("confirm rewinds once, leaves the selected turn as an unsent editable draft
     "a repeated confirmation cannot truncate the session twice");
   assert.deepEqual(h.savedDraft(), { text: "Continue", requiresAttachments: false, quotes: [expectedQuote], recoveries: [] });
 
-  const reopened = fixture({ initialTurns: 3, initialText: "", savedDraft: h.savedDraft() });
-  reopened.chat.restoreRewindDraft(reopened.cx);
-  await reopened.settle();
+  const reopened = fixture({ initialTurns: 3, initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+  await bindReopenedSession(reopened);
   assert.deepEqual(reopened.data.items.map((item) => item.id), ["u-1", "a-1", "u-2", "a-2", "u-3", "a-3"]);
   assert.equal(reopened.composer.value, "Continue", "the unsubmitted edit is available after the Chat view is recreated");
   assert.deepEqual(reopened.composer.quotes, [expectedQuote], "the saved Quote Chip is still editable after the Chat reopens");
@@ -329,9 +346,8 @@ test("an unsent composer draft moves to recovery while the rewound prompt become
   assert.equal(h.composer.recoveries[0].label, "Before rewind");
   assert.equal(h.savedDraft().recoveries[0].text, "unfinished note I had not sent");
 
-  const reopened = fixture({ initialText: "", savedDraft: h.savedDraft() });
-  reopened.chat.restoreRewindDraft(reopened.cx);
-  await reopened.settle();
+  const reopened = fixture({ initialText: "", savedDraft: h.savedDraft(), sessionFile: null });
+  await bindReopenedSession(reopened);
   assert.equal(reopened.composer.value, "Continue");
   assert.equal(reopened.composer.recoveries.length, 1);
   assert.equal(reopened.composer.recoveries[0].text, "unfinished note I had not sent");

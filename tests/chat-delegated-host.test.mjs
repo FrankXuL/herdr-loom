@@ -641,6 +641,83 @@ test("a Delegation Run publishes its ordered process items and activity time wit
   host.close();
 });
 
+test("dialog-only changes refresh the active Run but never a queued Run", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  const first = host.send({ runId: "dialog-active", text: "Wait for approval" });
+  await until(() => request(runtime.link, "send", 0), "the first send request");
+  runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "started" });
+  await first;
+  assert.equal(updates.some(([id, update]) => id === "dialog-active" && update.lastEventAt != null), false,
+    "an ACK without provider activity does not invent a timestamp");
+
+  runtime.clock.value = 4_010;
+  runtime.link.patch(1, { dialog: { id: "dialog-1", title: "Allow?", message: "Run tests", choices: [{ id: "yes", kind: "allow" }] }, dialogsPending: 1 });
+  await until(() => updates.some(([id, update]) => id === "dialog-active" && update.lastEventAt === 4_010),
+    "the dialog opening to refresh the active Run");
+
+  const second = host.send({ runId: "dialog-queued", text: "Run this next", mode: "followUp" });
+  await until(() => request(runtime.link, "send", 1), "the queued send request");
+  runtime.link.respond(request(runtime.link, "send", 1).id, { disposition: "queued" });
+  assert.deepEqual(await second, { disposition: "queued" });
+
+  runtime.clock.value = 4_020;
+  runtime.link.patch(2, { dialog: { id: "dialog-1", title: "Allow?", message: "Run only this test", choices: [{ id: "yes", kind: "allow" }] } });
+  await until(() => updates.some(([id, update]) => id === "dialog-active" && update.lastEventAt === 4_020),
+    "the changed question to refresh the active Run");
+  assert.equal(updates.some(([id, update]) => id === "dialog-queued" && update.lastEventAt != null), false,
+    "a queued follow-up cannot receive the current turn's approval activity");
+
+  const changeCount = updates.filter(([id, update]) => id === "dialog-active" && update.lastEventAt != null).length;
+  runtime.clock.value = 4_030;
+  runtime.link.patch(3, { dialog: { id: "dialog-1", title: "Allow?", message: "Run only this test", choices: [{ id: "yes", kind: "allow" }] } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.filter(([id, update]) => id === "dialog-active" && update.lastEventAt != null).length, changeCount,
+    "an identical dialog does not refresh activity");
+
+  runtime.clock.value = 4_040;
+  runtime.link.patch(4, { dialog: null, dialogsPending: 0 });
+  await until(() => updates.some(([id, update]) => id === "dialog-active" && update.lastEventAt === 4_040),
+    "dialog clearing to refresh the active Run");
+  assert.equal(updates.some(([id, update]) => id === "dialog-queued" && update.lastEventAt != null), false);
+  host.close();
+});
+
+test("dialog-only changes refresh a Peek turn but not a completed Run", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  runtime.clock.value = 5_010;
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "dialog-peek-user", kind: "user", source: "composer", text: "Peek approval" },
+  ]);
+  await until(() => updates.some(([, update]) => update.externalTurn === "start"), "the Peek turn to start");
+  const peekId = updates.find(([, update]) => update.externalTurn === "start")[1].runId;
+
+  runtime.clock.value = 5_020;
+  runtime.link.patch(2, { dialog: { id: "peek-dialog", title: "Continue?", choices: [{ id: "yes", kind: "allow" }] }, dialogsPending: 1 });
+  await until(() => updates.some(([id, update]) => id === peekId && update.lastEventAt === 5_020),
+    "the approval to refresh the Peek turn");
+  runtime.clock.value = 5_030;
+  runtime.link.patch(3, { phase: "idle", dialog: null, dialogsPending: 0 }, [
+    { id: "dialog-peek-answer", kind: "assistant", text: "Done", streaming: false, stopReason: "stop" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === peekId && update.status === "completed"), "the Peek turn to complete");
+  assert.ok(updates.some(([id, update]) => id === peekId && update.lastEventAt === 5_030),
+    "clearing the approval while the Peek turn settles refreshes that turn");
+  const count = updates.filter(([id, update]) => id === peekId && update.lastEventAt != null).length;
+
+  runtime.clock.value = 5_040;
+  runtime.link.patch(4, { dialog: { id: "late-dialog", title: "Old question", choices: [] }, dialogsPending: 1 });
+  runtime.clock.value = 5_050;
+  runtime.link.patch(5, { dialog: null, dialogsPending: 0 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.filter(([id, update]) => id === peekId && update.lastEventAt != null).length, count,
+    "dialog changes after completion do not update the historical Peek turn");
+  host.close();
+});
+
 test("a Peek turn publishes process items from its external run boundary", async () => {
   const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });

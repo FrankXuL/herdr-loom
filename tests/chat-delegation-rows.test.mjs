@@ -1045,52 +1045,52 @@ test("hovering delegated process output never exposes Primary Chat reply actions
   assert.equal(toggled, tool.id, "tool details remain independently clickable");
 });
 
-function loadClockTick(source, clock) {
-  const start = source.indexOf("  clockTick() {");
-  const end = source.indexOf("\n  }", start);
+// Follow chat-observability's whole-class harness so these tests call the real
+// methods without depending on their individual source formatting.
+function loadClockView(source, clock) {
+  const start = source.indexOf("export default class HerdrChat extends View {");
+  const end = source.indexOf("\n}\n\n// The open picker in the debug dump", start);
   assert.ok(start >= 0 && end > start);
-  return new Function("Date", `return function() { ${source.slice(start + "  clockTick() {".length, end)} };`)(clock);
+  const chatClass = source.slice(start, end).replace("export default", "") + "\n}";
+  return new Function("View", "Date", "focused", `${chatClass}\nreturn HerdrChat;`)(
+    class View {}, clock, () => null,
+  );
 }
-
 test("clock refreshes an active Delegation Run while the Primary Chat is idle", async () => {
   const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
   let now = 6000, calls = 0;
-  const tickClock = loadClockTick(source, { now: () => now });
-  const view = { lastSec: 5, groupMode: false, store: { working: () => false, state: { dialog: null } },
-    timelineRuns: () => { calls++; return [{ status: "running" }]; } };
-  assert.equal(tickClock.call(view), true);
+  const Chat = loadClockView(source, { now: () => now });
+  const view = Object.assign(Object.create(Chat.prototype), { lastSec: 5, groupMode: false, store: { working: () => false, state: { dialog: null } },
+    timelineRuns: () => { calls++; return [{ status: "running" }]; } });
+  assert.equal(view.clockTick(), true);
   assert.equal(view.lastSec, 6);
-  assert.equal(tickClock.call(view), false);
+  assert.equal(view.clockTick(), false);
   assert.equal(calls, 1, "same-second ticks do not scan the runs");
   view.timelineRuns = () => [{ status: "completed" }];
   now = 7000;
-  assert.equal(tickClock.call(view), false);
+  assert.equal(view.clockTick(), false);
   view.store.working = () => true;
   now = 8000;
-  assert.equal(tickClock.call(view), true, "Primary Agent activity also refreshes");
+  assert.equal(view.clockTick(), true, "Primary Agent activity also refreshes");
 });
 test("Group Chat timer refreshes a silent active Member Turn once per second and stops when settled", async () => {
   const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
-  const start = source.indexOf("  groupTick(cx) {");
-  const end = source.indexOf("\n  }", start);
-  assert.ok(start >= 0 && end > start);
-  const body = source.slice(start + "  groupTick(cx) {".length, end);
   let now = 6000, notices = 0;
-  const tick = new Function("cx", "focused", "Date", body);
-  const view = { lastSec: 5, peekMode: true, groupGitAt: 6000, sweptAt: 6000,
+  const Chat = loadClockView(source, { now: () => now });
+  const view = Object.assign(Object.create(Chat.prototype), { lastSec: 5, peekMode: true, groupGitAt: 6000, sweptAt: 6000,
     myPane: () => null, syncGroupTitle: () => false, publishGroups: () => false,
     syncGroupMemberOwners() {}, publishGroupContext() {}, refreshGroupBranch() {}, sweepOrphans() {},
-    debug: { mark() {} }, timelineRuns: () => [{ status: "running" }], groupMode: true };
-  view.clockTick = loadClockTick(source, { now: () => now });
-  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+    debug: { mark() {} }, timelineRuns: () => [{ status: "running" }], groupMode: true });
+  const cx = { notify: () => notices++ };
+  view.groupTick(cx);
   assert.equal(notices, 1);
-  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  view.groupTick(cx);
   assert.equal(notices, 1);
   now = 7000;
-  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  view.groupTick(cx);
   assert.equal(notices, 2);
   view.timelineRuns = () => [{ status: "completed" }];
   now = 8000;
-  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  view.groupTick(cx);
   assert.equal(notices, 2);
 });

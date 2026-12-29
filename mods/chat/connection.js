@@ -419,6 +419,11 @@ export class DelegatedHost {
     if (key === this.dialogKey) return;
     this.dialogKey = key;
     this.onUpdate?.({ dialog }, null);
+    const target = this.#streamTarget();
+    if (target) {
+      target.lastEventAt = Date.now();
+      this.onUpdate?.({ lastEventAt: target.lastEventAt }, target.runId);
+    }
   }
 
   updateProcessItems(target, upserts = [], removes = [], { snapshot = false } = {}) {

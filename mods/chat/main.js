@@ -4123,10 +4123,11 @@ export default class HerdrChat extends View {
         if (this.sameRewindTurnIds(ids, blocked.pending.snapshotTurnIds)) {
           await this.removePreviousRewindDraft(blocked.pending);
           this.composer.restoreDraft(blocked.pending.draft);
-          this.rewindRequiresAttachments = Boolean(blocked.pending.draft?.requiresAttachments || blocked.pending.draft?.images?.length);
+          this.rewindDraftActive = blocked.pending.previousRewindDraftActive;
+          this.rewindRequiresAttachments = blocked.pending.previousRewindRequiresAttachments;
           this.rewindBlocked = null;
           this.cancelRewindPending(blocked.pending);
-          this.flash(`${this.providerName()} history is back at its original cut. Your original draft was restored; the queue remains paused.`, cx);
+          this.flash(`${this.providerName()} history and draft were restored.`, cx);
           return;
         }
         this.flash(`${this.providerName()} history is still blocked because neither the original nor selected cut could be verified.`, cx);
@@ -4398,6 +4399,8 @@ export default class HerdrChat extends View {
       provider,
       oldSessionFile: this.store.state.sessionFile ?? null,
       previousPause: queue.paused,
+      previousRewindDraftActive: this.rewindDraftActive,
+      previousRewindRequiresAttachments: this.rewindRequiresAttachments,
       pauseAdded: false,
       draft,
       sourceItem: null,

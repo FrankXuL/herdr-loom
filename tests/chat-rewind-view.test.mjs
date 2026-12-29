@@ -575,6 +575,8 @@ test("blocked recovery restores the original draft when reloaded history is unch
   }
   assert.equal(h.chat.rewindBlocked, null, h.flashes.at(-1));
   assert.deepEqual(h.composer.draft(), originalDraft);
+  assert.equal(h.chat.rewindDraftActive, false);
+  assert.equal(h.chat.rewindRequiresAttachments, false);
   assert.deepEqual(h.queue.state.paused, { status: "stopped", reason: "user pause" });
   assert.deepEqual(h.queue.state.items, [queued]);
   assert.equal(h.savedDraft().text, "", "the unapplied selected correction draft is removed");

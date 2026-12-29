@@ -49,7 +49,7 @@ function appendContent(turn, content) {
 function finishTurn(state) {
   const turn = state.current;
   state.current = null;
-  if (!turn || !turn.hasUser) return;
+  if (!turn || !turn.hasUser || !turn.hasReply) return;
   state.turns.push({
     text: turn.text,
     reply: turn.reply,
@@ -59,26 +59,69 @@ function finishTurn(state) {
   });
 }
 
+function livePromptTurn(prompt) {
+  const turn = { text: "", reply: "", messageId: null, assistantSegment: null, requiresAttachments: false, hasUser: true, hasReply: false, updates: [] };
+  if (!Array.isArray(prompt)) return turn;
+  for (const block of prompt) {
+    if (block?.type === "text" && typeof block.text === "string") {
+      turn.text += block.text;
+      turn.updates.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text: block.text } });
+    } else if (block?.type === "image") {
+      turn.requiresAttachments = true;
+      turn.updates.push({ sessionUpdate: "user_message_chunk", content: block });
+    }
+  }
+  return turn;
+}
+
+function appendAssistantChunk(turn, update) {
+  const text = update?.content?.type === "text" && typeof update.content.text === "string" ? update.content.text : "";
+  if (!text) return;
+  const messageId = nonEmptyString(update.messageId);
+  if (!turn.assistantSegment || turn.assistantSegment.messageId !== messageId) {
+    turn.assistantSegment = { messageId, text: "" };
+  }
+  turn.assistantSegment.text += text;
+  turn.reply = turn.assistantSegment.text;
+  turn.messageId = messageId;
+  turn.hasReply = true;
+}
+
+function finishAssistantSegment(turn) {
+  turn.assistantSegment = null;
+  turn.reply = "";
+  turn.messageId = null;
+  turn.hasReply = false;
+}
+
+function addLiveUpdate(turn, update) {
+  if (update?.sessionUpdate === "user_message_chunk") return;
+  turn.updates.push(update);
+  if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
+    finishAssistantSegment(turn);
+  } else if (update?.sessionUpdate === "agent_message_chunk") {
+    appendAssistantChunk(turn, update);
+  }
+}
+
 function updateSession(state, update) {
   if (update.sessionUpdate === "user_message_chunk") {
     if (state.current?.hasReply) finishTurn(state);
-    state.current ??= { text: "", reply: "", messageId: null, requiresAttachments: false, hasUser: true, hasReply: false, updates: [] };
+    state.current ??= { text: "", reply: "", messageId: null, assistantSegment: null, requiresAttachments: false, hasUser: true, hasReply: false, updates: [] };
     state.current.updates.push(update);
     appendContent(state.current, update.content);
     return;
   }
   if (state.current) state.current.updates.push(update);
-  if (update.sessionUpdate !== "agent_message_chunk") return;
   const turn = state.current;
   if (!turn) return;
-  turn.hasReply = true;
-  if (update.content?.type === "text" && typeof update.content.text === "string") turn.reply += update.content.text;
-  turn.messageId = nonEmptyString(update.messageId) ?? turn.messageId;
+  if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") finishAssistantSegment(turn);
+  else if (update.sessionUpdate === "agent_message_chunk") appendAssistantChunk(turn, update);
 }
 
 function snapshotTurns(state) {
   const turns = state.turns.map((turn) => ({ ...turn }));
-  if (state.current?.hasUser) {
+  if (state.current?.hasUser && state.current.hasReply) {
     turns.push({
       text: state.current.text,
       reply: state.current.reply,
@@ -163,6 +206,8 @@ export function enhanceAgyRewindAdapter(adapter) {
   const runtime = { supportsExactFork: false };
   const states = new WeakMap();
   const verifications = new WeakMap();
+  const livePrompts = new WeakMap();
+  const pendingLoads = new WeakMap();
   const issuedPoints = new Map();
 
   const stateFor = (process, sessionId) => {
@@ -193,6 +238,67 @@ export function enhanceAgyRewindAdapter(adapter) {
     const originalRequest = process.request.bind(process);
     process.request = async (method, params, timeoutMs) => {
       const requestParams = method === "initialize" ? forkClientCapabilities(params) : params;
+      if (method === "session/load") {
+        const sessionId = nonEmptyString(requestParams?.sessionId);
+        if (sessionId === adapter.sessionId && !verifiedStateFor(process, sessionId)) {
+          let bySession = pendingLoads.get(process);
+          if (!bySession) {
+            bySession = new Map();
+            pendingLoads.set(process, bySession);
+          }
+          const load = makeSessionState();
+          const ownsCapture = !bySession.has(sessionId);
+          if (ownsCapture) bySession.set(sessionId, load);
+          try {
+            const result = await originalRequest(method, requestParams, timeoutMs);
+            if (ownsCapture && bySession.get(sessionId) === load) {
+              bySession.delete(sessionId);
+              const returnedSessionId = nonEmptyString(result?.sessionId);
+              if (!returnedSessionId || returnedSessionId === sessionId) {
+                load.revision += stateFor(process, sessionId).revision + 1;
+                states.get(process).set(sessionId, load);
+                issuedPoints.clear();
+              }
+            }
+            return result;
+          } catch (error) {
+            if (ownsCapture && bySession.get(sessionId) === load) bySession.delete(sessionId);
+            throw error;
+          }
+        }
+      }
+      if (method === "session/prompt") {
+        const sessionId = nonEmptyString(requestParams?.sessionId);
+        const live = livePromptTurn(requestParams?.prompt);
+        let bySession = livePrompts.get(process);
+        if (!bySession) {
+          bySession = new Map();
+          livePrompts.set(process, bySession);
+        }
+        const ownsCapture = Boolean(sessionId && !bySession.has(sessionId));
+        if (ownsCapture) {
+          const prior = stateFor(process, sessionId);
+          if (prior?.current?.hasReply) finishTurn(prior);
+          bySession.set(sessionId, live);
+        }
+        try {
+          const result = await originalRequest(method, requestParams, timeoutMs);
+          if (ownsCapture && bySession.get(sessionId) === live) {
+            bySession.delete(sessionId);
+            if (adapter.proc === process && !adapter.aborting && result?.stopReason === "end_turn" && live.hasReply) {
+              const state = stateFor(process, sessionId);
+              live.updates.push(...live.streamUpdates ?? []);
+              delete live.streamUpdates;
+              state.turns.push(live);
+              state.revision += 1;
+            }
+          }
+          return result;
+        } catch (error) {
+          if (ownsCapture && bySession.get(sessionId) === live) bySession.delete(sessionId);
+          throw error;
+        }
+      }
       const result = await originalRequest(method, requestParams, timeoutMs);
       if (method === "initialize") {
         const capabilities = result?.agentCapabilities ?? {};
@@ -243,9 +349,14 @@ export function enhanceAgyRewindAdapter(adapter) {
           updateSession(verified, update);
         }
         if (sessionId === adapter.sessionId) {
-          const state = stateFor(process, sessionId);
+          const pendingLoad = pendingLoads.get(process)?.get(sessionId);
+          const state = pendingLoad ?? stateFor(process, sessionId);
           state.revision += 1;
-          updateSession(state, update);
+          const live = livePrompts.get(process)?.get(sessionId);
+          if (live && !pendingLoad) {
+            live.streamUpdates ??= [];
+            addLiveUpdate(live, update);
+          } else updateSession(state, update);
         }
       }
     }

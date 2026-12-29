@@ -74,6 +74,7 @@ function makeAdapter(options = {}) {
       }
       if (method === "session/load") {
         if (options.loadError) throw new Error("synthetic reload failure");
+        if (options.onLoad) return options.onLoad(params, adapter);
         const targetIndex = fixtureTurns.findIndex((item) => item.replyId === selectedPointId);
         let loadedTurns;
         if (options.forkMode === "whole-session-copy") loadedTurns = fixtureTurns;
@@ -82,6 +83,7 @@ function makeAdapter(options = {}) {
         for (const item of loadedTurns) {
           update(adapter, params.sessionId, "user_message_chunk", { type: "text", text: item.text });
           if (item.requiresAttachments) update(adapter, params.sessionId, "user_message_chunk", { type: "image", data: "synthetic-image", mimeType: "image/png" });
+          if (item.prelude) update(adapter, params.sessionId, "agent_message_chunk", { type: "text", text: item.prelude }, item.preludeId);
           if (item.toolCallId) {
             const toolCallId = options.mutateToolHistory ? "mutated-tool-call" : item.toolCallId;
             update(adapter, params.sessionId, "tool_call", null, null, { toolCallId, name: "read_file" });
@@ -93,6 +95,11 @@ function makeAdapter(options = {}) {
           } else update(adapter, params.sessionId, "agent_message_chunk", { type: "text", text: item.reply }, item.replyId);
         }
         return { sessionId: params.sessionId, title: "Verified fork" };
+      }
+      if (method === "session/prompt") {
+        options.onPrompt?.(params, adapter);
+        if (options.promptError) throw new Error("synthetic prompt failure");
+        return options.promptResult ?? { stopReason: "end_turn" };
       }
       return {};
     },
@@ -165,6 +172,165 @@ test("Agy rewind points pair each user turn with its completed reply and precedi
     { id: "context:0:step-1", text: "question 1", reply: "answer 1", exact: false, requiresAttachments: true },
     { id: "step-1", text: "question 2", reply: "answer 2", exact: true, requiresAttachments: false },
     { id: "step-3", text: "question 3", reply: "answer 3", exact: true, requiresAttachments: false },
+  ]);
+});
+
+test("Agy live accepted prompts are listable without user_message_chunk notifications", async () => {
+  const { adapter } = makeAdapter({
+    onPrompt(_params, target) {
+      update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "live answer" }, "live-step-1");
+    },
+  });
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  await adapter.proc.request("session/prompt", {
+    sessionId: adapter.sessionId,
+    prompt: [{ type: "text", text: "live question" }],
+  });
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.deepEqual(points, [
+    { id: "context:0:live-step-1", text: "live question", reply: "live answer", exact: false, requiresAttachments: false },
+  ]);
+});
+
+test("Agy rewind reply keeps only the final assistant message after a tool event", async () => {
+  const { adapter } = makeAdapter();
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  update(adapter, adapter.sessionId, "user_message_chunk", { type: "text", text: "question" });
+  update(adapter, adapter.sessionId, "agent_message_chunk", { type: "text", text: "pre-tool explanation" }, "step-before-tool");
+  update(adapter, adapter.sessionId, "tool_call", null, null, { toolCallId: "tool-1", name: "read_file" });
+  update(adapter, adapter.sessionId, "agent_message_chunk", { type: "text", text: "final " }, "step-final");
+  update(adapter, adapter.sessionId, "agent_message_chunk", { type: "text", text: "answer" }, "step-final");
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.deepEqual(points, [
+    { id: "context:0:step-final", text: "question", reply: "final answer", exact: false, requiresAttachments: false },
+  ]);
+});
+
+test("Agy reload replaces same-session rewind state instead of appending replayed turns", async () => {
+  const { adapter } = makeAdapter({
+    onLoad(params, target) {
+      update(target, params.sessionId, "user_message_chunk", { type: "text", text: "reloaded question\n\n[[herdr:rewind-context v=1 rounds=1]]\nprior round\n[[/herdr:rewind-context]]" });
+      update(target, params.sessionId, "agent_message_chunk", { type: "text", text: "reloaded answer" }, "reload-step-1");
+      return { sessionId: params.sessionId };
+    },
+  });
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  turn(adapter, 1, "step-1");
+  turn(adapter, 2, "step-3");
+
+  await adapter.proc.request("session/load", { sessionId: adapter.sessionId });
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.deepEqual(points, [
+    { id: "context:0:reload-step-1", text: "reloaded question\n\n[[herdr:rewind-context v=1 rounds=1]]\nprior round\n[[/herdr:rewind-context]]", reply: "reloaded answer", exact: false, requiresAttachments: false },
+  ]);
+});
+
+test("Agy keeps raw accepted prompt text for the Host's shared rewind cleaner", async () => {
+  const { adapter } = makeAdapter({
+    onPrompt(_params, target) {
+      update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "answer" }, "step-1");
+    },
+  });
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  await adapter.proc.request("session/prompt", {
+    sessionId: adapter.sessionId,
+    prompt: [{ type: "text", text: "manual correction\n\n[[herdr:rewind-context v=1 rounds=1]]\nprior round\n[[/herdr:rewind-context]]" }],
+  });
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.equal(points[0].text, "manual correction\n\n[[herdr:rewind-context v=1 rounds=1]]\nprior round\n[[/herdr:rewind-context]]");
+});
+
+test("Agy cancelled, failed, and replyless live prompts do not become rewind points", async () => {
+  for (const options of [
+    {
+      promptResult: { stopReason: "cancelled" },
+      onPrompt(_params, target) {
+        update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "cancelled answer" }, "cancelled-step");
+      },
+    },
+    { promptResult: { stopReason: "end_turn" } },
+    {
+      promptResult: { stopReason: "end_turn" },
+      onPrompt(_params, target) {
+        update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "partial explanation" }, "partial-step");
+        update(target, target.sessionId, "tool_call", null, null, { toolCallId: "tool-1", name: "read_file" });
+      },
+    },
+    {
+      aborting: true,
+      onPrompt(_params, target) {
+        update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "aborted answer" }, "aborted-step");
+      },
+    },
+    {
+      promptError: true,
+      onPrompt(_params, target) {
+        update(target, target.sessionId, "agent_message_chunk", { type: "text", text: "failed answer" }, "failed-step");
+      },
+    },
+  ]) {
+    const { adapter } = makeAdapter(options);
+    enhanceAgyRewindAdapter(adapter);
+    await enableAgyFork(adapter);
+    adapter.aborting = options.aborting === true;
+    const request = adapter.proc.request("session/prompt", {
+      sessionId: adapter.sessionId,
+      prompt: [{ type: "text", text: "uncertain question" }],
+    });
+    if (options.promptError) await assert.rejects(request, /synthetic prompt failure/);
+    else await request;
+    adapter.aborting = false;
+    assert.deepEqual(await adapter.acpRewind.listPoints(adapter.sessionId), []);
+  }
+});
+
+test("Agy accepts consecutive live turns once even when the CLI echoes each user message", async () => {
+  const { adapter } = makeAdapter({
+    onPrompt(params, target) {
+      const text = params.prompt.find((block) => block.type === "text")?.text ?? "";
+      const number = text.endsWith("1") ? 1 : 2;
+      const item = { text, reply: `answer ${number}`, replyId: `step-${number}`, requiresAttachments: false };
+      if (number === 1) Object.assign(item, { prelude: "discard this", preludeId: "draft-step", toolCallId: "tool-1" });
+      target.fixtureTurns.push(item);
+      update(target, target.sessionId, "user_message_chunk", { type: "text", text });
+      if (number === 1) {
+        update(target, target.sessionId, "agent_message_chunk", { type: "text", text: item.prelude }, item.preludeId);
+        update(target, target.sessionId, "tool_call", null, null, { toolCallId: "tool-1", name: "read_file" });
+      }
+      update(target, target.sessionId, "agent_message_chunk", { type: "text", text: `answer ${number}` }, `step-${number}`);
+    },
+  });
+  enhanceAgyRewindAdapter(adapter);
+  await enableAgyFork(adapter);
+  for (const text of ["live question 1", "live question 2"]) {
+    await adapter.proc.request("session/prompt", {
+      sessionId: adapter.sessionId,
+      prompt: [{ type: "text", text }],
+    });
+  }
+
+  const points = await adapter.acpRewind.listPoints(adapter.sessionId);
+
+  assert.deepEqual(points, [
+    { id: "context:0:step-1", text: "live question 1", reply: "answer 1", exact: false, requiresAttachments: false },
+    { id: "step-1", text: "live question 2", reply: "answer 2", exact: true, requiresAttachments: false },
+  ]);
+
+  const staged = await adapter.acpRewind.applyExact({ sourceSessionId: adapter.sessionId, pointId: points[1].id });
+  assert.deepEqual(staged.history, [
+    { id: "step-1", text: "live question 1", reply: "answer 1", requiresAttachments: false },
   ]);
 });
 

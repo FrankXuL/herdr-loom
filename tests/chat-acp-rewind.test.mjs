@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { acpRewindApplyPrefix, acpRewindListControl, enhanceAcpRewindAdapter } from "../runtime/herdr-chat/host/acp-rewind.js";
 import { myflickerAcpExtension } from "../runtime/herdr-chat/host/myflicker-acp.js";
 import {
@@ -11,7 +12,7 @@ import {
   rewindImageDetails,
   stripRewindContext,
 } from "../mods/chat/rewind.js";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { myflickerProjectSlug, myflickerSessionFile } from "../runtime/providers/history-paths.mjs";
@@ -375,6 +376,143 @@ test("MyFlicker context rebuild creates a new session after apply and appends it
   assert.equal(state.events.filter((event) => event.type === "user_message")[0].text, "corrected by hand");
   assert.equal(links.at(-1)[3].pending, false);
   assert.deepEqual(cleared, ["session:myflicker:%2Facp%2Freplacement-session-1.jsonl"]);
+});
+
+test("MyFlicker apply reads only the selected native image through the extension before replacing the session", async (t) => {
+  const configHome = await mkdtemp(join(tmpdir(), "herdr-myflicker-rewind-image-apply-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-rewind-image-cwd-"));
+  const sessionId = "native-image-session";
+  const previousConfigHome = process.env.TAKUMI_CONFIG_HOME;
+  process.env.TAKUMI_CONFIG_HOME = configHome;
+  t.after(async () => {
+    if (previousConfigHome === undefined) delete process.env.TAKUMI_CONFIG_HOME;
+    else process.env.TAKUMI_CONFIG_HOME = previousConfigHome;
+    await Promise.all([rm(configHome, { recursive: true, force: true }), rm(cwd, { recursive: true, force: true })]);
+  });
+
+  const transcript = myflickerSessionFile(cwd, sessionId, { configHome });
+  const projectDir = dirname(transcript);
+  const imageDir = join(projectDir, "image-cache", sessionId);
+  const imageA = Buffer.from("synthetic image A").toString("base64");
+  const imageB = Buffer.from("synthetic image B").toString("base64");
+  const blobRef = (data) => {
+    const bytes = Buffer.from(data);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return { kind: "session-blob", byteLength: bytes.length, digest: `sha256:${digest}` };
+  };
+  await mkdir(imageDir, { recursive: true });
+  for (const image of [imageA, imageB]) {
+    const digest = blobRef(image).digest.slice(7);
+    await writeFile(join(imageDir, `${digest}.blob`), image);
+  }
+  const ids = ["native-1", "native-2", "native-3", "native-4"];
+  await writeFile(transcript, ids.flatMap((id, index) => [
+    JSON.stringify({ type: "message", role: "user", id, uuid: id, content: [
+      { type: "text", text: "same request" },
+      ...(index === 1 || index === 3 ? [{ type: "image", mimeType: "image/png", blobRef: blobRef(index === 1 ? imageA : imageB), data: "placeholder" }] : []),
+    ] }),
+    JSON.stringify({ type: "message", role: "assistant", id: `answer-${id}`, content: [{ type: "text", text: `answer ${index + 1}` }] }),
+  ]).join("\n"));
+
+  const state = fixtureAdapter([]);
+  state.adapter.sessionId = sessionId;
+  state.adapter.opts.cwd = cwd;
+  delete state.adapter.acpRewind;
+  state.adapter.extension = myflickerAcpExtension;
+  const imageReads = [];
+  const extension = state.adapter.extension;
+  state.adapter.extension = {
+    ...extension,
+    async readRewindImages(adapter, request) {
+      imageReads.push({ adapter, request, sessionId: adapter.sessionId });
+      return extension.readRewindImages(adapter, request);
+    },
+  };
+  const api = helpers();
+  const aliases = { async load() {}, async link() {}, async clearDraft() {} };
+  enhanceAcpRewindAdapter(state.adapter, { provider: "myflicker", helpers: api, aliasStore: aliases, createRef: (() => { let n = 0; return () => `native${++n}`; })() });
+  await state.adapter.prompt({ text: acpRewindListControl("myflicker"), images: [] });
+  const listed = await state.adapter.forkPoints();
+  const target = listed.find((row) => row.id.includes("native-4"));
+  assert.ok(target);
+  const imageDetails = rewindImageDetails(target.id);
+  assert.equal(imageDetails.imageCount, 1);
+  await assert.rejects(readFile(imageDetails.imageFiles[0].path), { code: "ENOENT" }, "listing must not read/materialize any blob");
+
+  await state.adapter.prompt({ text: `${acpRewindApplyPrefix("myflicker")}${target.id}`, images: [] });
+
+  assert.equal(imageReads.length, 1);
+  assert.equal(imageReads[0].adapter, state.adapter, "the extension receives the adapter as its receiver argument");
+  assert.equal(imageReads[0].sessionId, sessionId, "the native image is read before context apply changes sessionId");
+  assert.deepEqual(imageReads[0].request.imageRefs.map(({ blobRef }) => blobRef.digest), [blobRef(imageB).digest]);
+  assert.equal(state.adapter.sessionId, "replacement-session-1");
+  assert.deepEqual(await readFile(imageDetails.imageFiles[0].path), Buffer.from(imageB, "base64"));
+  assert.deepEqual(state.sent, [], "rewind restores an editable correction and never auto-sends it");
+});
+
+test("MyFlicker image extension returns missing for absent, digest-invalid, and symlinked blobs", async (t) => {
+  const configHome = await mkdtemp(join(tmpdir(), "herdr-myflicker-rewind-image-invalid-"));
+  const cwd = await mkdtemp(join(tmpdir(), "herdr-myflicker-rewind-image-invalid-cwd-"));
+  const sessionId = "native-invalid-image-session";
+  const previousConfigHome = process.env.TAKUMI_CONFIG_HOME;
+  process.env.TAKUMI_CONFIG_HOME = configHome;
+  t.after(async () => {
+    if (previousConfigHome === undefined) delete process.env.TAKUMI_CONFIG_HOME;
+    else process.env.TAKUMI_CONFIG_HOME = previousConfigHome;
+    await Promise.all([rm(configHome, { recursive: true, force: true }), rm(cwd, { recursive: true, force: true })]);
+  });
+  const transcript = myflickerSessionFile(cwd, sessionId, { configHome });
+  const imageDir = join(dirname(transcript), "image-cache", sessionId);
+  await mkdir(imageDir, { recursive: true });
+  const validBytes = Buffer.from(Buffer.from("valid blob").toString("base64"));
+  const validDigest = createHash("sha256").update(validBytes).digest("hex");
+  const alteredBytes = Buffer.from("different blob");
+  const alteredDigest = createHash("sha256").update("expected different bytes").digest("hex");
+  await writeFile(join(imageDir, `${validDigest}.blob`), validBytes);
+  await writeFile(join(imageDir, `${alteredDigest}.blob`), alteredBytes);
+  const symlinkDigest = createHash("sha256").update(Buffer.from("symlink target")).digest("hex");
+  const symlinkTarget = join(dirname(imageDir), "outside.blob");
+  await writeFile(symlinkTarget, Buffer.from("symlink target"));
+  await symlink(symlinkTarget, join(imageDir, `${symlinkDigest}.blob`));
+  const refFor = (digest, byteLength) => ({ type: "image", mimeType: "image/png", blobRef: { kind: "session-blob", byteLength, digest: `sha256:${digest}` } });
+  const adapter = { sessionId, opts: { cwd, history: { driver: "myflicker-jsonl" } } };
+
+  const result = await myflickerAcpExtension.readRewindImages(adapter, {
+    sourceSessionId: sessionId,
+    imageRefs: [
+      refFor(validDigest, validBytes.length),
+      refFor(createHash("sha256").update("missing").digest("hex"), 20),
+      refFor(alteredDigest, alteredBytes.length),
+      refFor(symlinkDigest, Buffer.byteLength("symlink target")),
+    ],
+  });
+
+  assert.equal(result[0].data, validBytes.toString("utf8"));
+  assert.deepEqual(result.slice(1), [null, null, null]);
+
+  const symlinkSessionId = "native-symlink-cache-session";
+  const symlinkTranscript = myflickerSessionFile(cwd, symlinkSessionId, { configHome });
+  const symlinkCacheDir = join(dirname(symlinkTranscript), "image-cache", symlinkSessionId);
+  await mkdir(dirname(symlinkCacheDir), { recursive: true });
+  await symlink(imageDir, symlinkCacheDir);
+  assert.deepEqual(await myflickerAcpExtension.readRewindImages({ sessionId: symlinkSessionId, opts: { cwd } }, {
+    sourceSessionId: symlinkSessionId,
+    imageRefs: [refFor(validDigest, validBytes.length)],
+  }), [null]);
+});
+
+test("Agy image restore keeps a later usable image in its original file slot", async () => {
+  const invalid = { type: "image", mimeType: "image/png", data: "" };
+  const valid = { type: "image", mimeType: "image/jpeg", data: Buffer.from("second image").toString("base64") };
+  const state = fixtureAdapter([{ id: "agy-image-turn", text: "two images", reply: "", exact: false, requiresAttachments: true, imageBlocks: [invalid, valid] }]);
+  enhanceAcpRewindAdapter(state.adapter, { provider: "agy", helpers: helpers(), aliasStore: { async load() {}, async link() {} } });
+  await state.adapter.prompt({ text: acpRewindListControl("agy"), images: [] });
+  const [target] = await state.adapter.forkPoints();
+  const details = rewindImageDetails(target.id);
+  assert.equal(details.imageCount, 2);
+  await state.adapter.prompt({ text: `${acpRewindApplyPrefix("agy")}${target.id}`, images: [] });
+  await assert.rejects(readFile(details.imageFiles[0].path), { code: "ENOENT" });
+  assert.deepEqual(await readFile(details.imageFiles[1].path), Buffer.from(valid.data, "base64"));
 });
 
 test("MyFlicker rewind points come from stable native JSONL IDs and exclude snapshots and synthetic records", async (t) => {

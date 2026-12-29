@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { materializeRewindImageFiles, rewindImageFilesForContent, usableRewindImage } from "./rewind-images.js";
+import { materializeRewindImageFiles, rewindImageFilesForMimeTypes, usableRewindImage } from "./rewind-images.js";
 
 const LIST_WINDOW_MS = 10_000;
 const NUL = String.fromCharCode(0);
@@ -189,10 +189,18 @@ export function enhanceAcpRewindAdapter(adapter, {
         requiresAttachments: point.requiresAttachments === true || clean.requiresAttachments === true,
       };
       const nativeImageBlocks = Array.isArray(point.imageBlocks) ? point.imageBlocks : [];
-      const imageBlocks = nativeImageBlocks.filter(usableRewindImage);
-      const imageFiles = rewindImageFilesForContent(imageBlocks, REWIND_IMAGE_CACHE);
+      const nativeImageRefs = Array.isArray(point.imageRefs) ? point.imageRefs : [];
+      const imageTypes = nativeImageRefs.length
+        ? nativeImageRefs.map((ref) => ref?.mimeType)
+        : nativeImageBlocks.map((block) => block?.mimeType);
+      const imageFiles = rewindImageFilesForMimeTypes(imageTypes, REWIND_IMAGE_CACHE);
+      let fileIndex = 0;
+      const imageFileSlots = imageTypes.map((mimeType) => {
+        if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mimeType)) return null;
+        return fileIndex++;
+      });
       const pointId = makePointId(createRef, point);
-      const imageCount = nativeImageBlocks.length;
+      const imageCount = Math.max(nativeImageBlocks.length, nativeImageRefs.length);
       const id = imageCount ? `${pointId}#${imageCount}:${encodeURIComponent(JSON.stringify(imageFiles.map((file) => file.path)))}` : pointId;
       if (selected.has(id)) throw categoryError("provider-error", "The provider returned duplicate rewind references");
       selected.set(id, {
@@ -203,9 +211,10 @@ export function enhanceAcpRewindAdapter(adapter, {
         mode: exact ? "exact" : "context",
         snapshot,
         point: normalized,
-        imageBlocks,
         nativeImageBlocks,
+        nativeImageRefs,
         imageFiles,
+        imageFileSlots,
       });
       result.push({ id, text: api.encodeRewindPointText(normalized) });
     }
@@ -543,14 +552,30 @@ export function enhanceAcpRewindAdapter(adapter, {
     if (index < 0) throw categoryError("stale-target", "The selected native record is no longer in this session");
     const api = await helperApi();
     const currentImageBlocks = Array.isArray(points[index].imageBlocks) ? points[index].imageBlocks : [];
-    if (JSON.stringify(currentImageBlocks) !== JSON.stringify(selection.nativeImageBlocks)) {
+    const currentImageRefs = Array.isArray(points[index].imageRefs) ? points[index].imageRefs : [];
+    if (JSON.stringify(currentImageBlocks) !== JSON.stringify(selection.nativeImageBlocks)
+      || JSON.stringify(currentImageRefs) !== JSON.stringify(selection.nativeImageRefs)) {
       throw categoryError("stale-target", "The selected image data changed; load the rewind list again");
     }
+    const imageBlocks = selection.nativeImageRefs.length && typeof adapter.extension?.readRewindImages === "function"
+      ? await adapter.extension.readRewindImages(adapter, {
+        sourceSessionId: selection.sourceSessionId,
+        imageRefs: currentImageRefs,
+      })
+      : selection.nativeImageBlocks;
     const result = selection.mode === "exact"
       ? await applyExact(selection, sourceRef, points, index, api)
       : await applyContext(selection, sourceRef, points, index, api);
     if (selection.imageFiles.length) {
-      await materializeRewindImageFiles(selection.imageBlocks, selection.imageFiles, { imageCacheDir: REWIND_IMAGE_CACHE });
+      const alignedImages = [];
+      const alignedFiles = [];
+      for (let index = 0; index < (imageBlocks?.length ?? 0); index++) {
+        const image = imageBlocks[index];
+        const slot = selection.imageFileSlots[index];
+        const file = slot === null || slot === undefined ? null : selection.imageFiles[slot];
+        if (usableRewindImage(image) && file) { alignedImages.push(image); alignedFiles.push(file); }
+      }
+      await materializeRewindImageFiles(alignedImages, alignedFiles, { imageCacheDir: REWIND_IMAGE_CACHE });
     }
     return result;
   }

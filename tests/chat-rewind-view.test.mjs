@@ -1272,6 +1272,11 @@ test("confirmed Codex rewind restores the selected native image, not an ambiguou
   assert.equal(reopened.admissions[0].images.length, 1, "the ordinary editable send carries the restored image once");
 });
 
+test("MyFlicker rewind uses native image paths after confirmation", () => {
+  const confirmation = block(mainSource, "const nativeImageDetails =", "pending.selectedImageFiles =");
+  assert.match(confirmation, /"myflicker"/);
+});
+
 test("confirmed Pi rewind restores only its native embedded image and warns when the temporary copy is missing", async () => {
   const nativeImagePath = "/tmp/herdr-chat-pi-rewind-images/native-turn-4.png";
   const nativeImageRef = `#1:${encodeURIComponent(JSON.stringify([nativeImagePath]))}`;

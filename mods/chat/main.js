@@ -4769,7 +4769,7 @@ export default class HerdrChat extends View {
         if (!sourceMatch || sourceMatch.value !== pending.row?.value) {
           pending.sourceItem = this.rewindTimelineItemForRow(pending.row, pending);
         }
-        const nativeImageDetails = ["codex", "pi", "claude", "agy"].includes(pending.provider) ? rewindImageDetails(pending.row?.value) : null;
+        const nativeImageDetails = ["codex", "pi", "claude", "agy", "myflicker"].includes(pending.provider) ? rewindImageDetails(pending.row?.value) : null;
         pending.selectedImageFiles = nativeImageDetails
           ? nativeImageDetails.imageFiles
           : this.rewindItemAttachmentFiles(pending.sourceItem);

@@ -24,6 +24,13 @@ export function rewindImageFilesForContent(images, imageCacheDir) {
   });
 }
 
+export function rewindImageFilesForMimeTypes(mimeTypes, imageCacheDir) {
+  return mimeTypes.flatMap((mimeType) => {
+    const extension = ({ "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" })[mimeType];
+    return extension ? [{ path: resolve(imageCacheDir, `${randomUUID().replaceAll("-", "")}${extension}`) }] : [];
+  });
+}
+
 export async function materializeRewindImageFiles(images, files, { imageCacheDir, temporaryImageTtlMs = 120_000 } = {}) {
   if (!files.length) return;
   let cacheReady = false;

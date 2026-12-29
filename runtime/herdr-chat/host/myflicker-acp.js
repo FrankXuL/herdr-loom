@@ -21,12 +21,14 @@
  *   listLocalSessions(adapter, scope)  // same shape as `sessions.list()`
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, statSync } from "node:fs";
-import { appendFile, mkdir, open, readFile, readdir, stat } from "node:fs/promises";
+import { appendFile, lstat, mkdir, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { usableRewindImage } from "./rewind-images.js";
 
 const DRIVER = "myflicker-jsonl";
 const SUMMARY_BYTE_CAP = 512 * 1024;
@@ -413,6 +415,45 @@ function messageHasAttachments(row) {
     && (["image", "input_image", "image_url", "file", "input_file"].includes(part.type)
       || typeof part.mimeType === "string" && part.mimeType.startsWith("image/")));
 }
+
+function imageBlobRefs(row) {
+  return Array.isArray(row?.content) ? row.content.filter((part) => part?.type === "image").map((part) => ({
+    type: "image", mimeType: part.mimeType, blobRef: part.blobRef,
+  })) : [];
+}
+
+export async function readMyflickerRewindImages(transcriptFile, sessionId, expectedRefs) {
+  if (typeof sessionId !== "string" || !/^[A-Za-z0-9._-]+$/u.test(sessionId)
+    || basename(transcriptFile) !== `${sessionId}.jsonl` || !Array.isArray(expectedRefs)) return [];
+  const cacheDir = join(dirname(transcriptFile), "image-cache", sessionId);
+  const output = [];
+  try {
+    const projectRoot = await realpath(dirname(transcriptFile));
+    const imageRoot = join(projectRoot, "image-cache");
+    const cache = await lstat(cacheDir);
+    if (!cache.isDirectory() || cache.isSymbolicLink()) return expectedRefs.map(() => null);
+    const realCache = await realpath(cacheDir);
+    if (realCache !== join(imageRoot, sessionId) || !realCache.startsWith(`${imageRoot}${sep}`)) return expectedRefs.map(() => null);
+    for (const ref of expectedRefs) {
+      const blob = ref.blobRef;
+      if (blob?.kind !== "session-blob" || !Number.isSafeInteger(blob.byteLength) || blob.byteLength < 1 || blob.byteLength > 8 * 1024 * 1024
+        || typeof blob.digest !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(blob.digest)
+        || !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(ref.mimeType)) { output.push(null); continue; }
+      const blobPath = join(cacheDir, `${blob.digest.slice(7)}.blob`);
+      let info;
+      try { info = await lstat(blobPath); } catch (error) { if (error?.code === "ENOENT") { output.push(null); continue; } throw error; }
+      if (!info.isFile() || info.isSymbolicLink() || info.size !== blob.byteLength) { output.push(null); continue; }
+      const actualPath = await realpath(blobPath);
+      if (!actualPath.startsWith(`${realCache}${sep}`)) { output.push(null); continue; }
+      const stored = await readFile(actualPath);
+      if (stored.length !== blob.byteLength || createHash("sha256").update(stored).digest("hex") !== blob.digest.slice(7)) { output.push(null); continue; }
+      const data = stored.toString("utf8");
+      const image = { type: "image", data, mimeType: ref.mimeType };
+      output.push(usableRewindImage(image) ? image : null);
+    }
+    return output;
+  } catch { return expectedRefs.map(() => null); }
+}
 function finalChannel(channel, role) {
   const value = text(channel)?.toLowerCase();
   if (!value) return true;
@@ -474,6 +515,7 @@ async function nativeRewindPoints(adapter, sessionId) {
       const raw = typeof row.text === "string" ? row.text : contentText(row.content, "user");
       const userText = stripInjectedContext(raw);
       if (!userText && !messageHasAttachments(row)) continue;
+      const imageRefs = imageBlobRefs(row);
       const timestampMs = rewindTimestamp(row);
       const point = {
         id,
@@ -481,6 +523,7 @@ async function nativeRewindPoints(adapter, sessionId) {
         reply: "",
         exact: false,
         requiresAttachments: messageHasAttachments(row),
+        ...(imageRefs.length ? { imageRefs } : {}),
         ...(timestampMs === null ? {} : { timestampMs }),
       };
       points.push(point);
@@ -797,6 +840,11 @@ export const myflickerAcpExtension = {
       throw new Error("The MyFlicker session changed while reading native rewind points");
     }
     return nativeRewindPoints(adapter, sessionId);
+  },
+
+  async readRewindImages(adapter, { sourceSessionId, imageRefs } = {}) {
+    if (adapter.sessionId !== sourceSessionId || !Array.isArray(imageRefs)) return imageRefs?.map(() => null) ?? [];
+    return readMyflickerRewindImages(await localTranscriptFile(adapter, sourceSessionId), sourceSessionId, imageRefs);
   },
 
   /**

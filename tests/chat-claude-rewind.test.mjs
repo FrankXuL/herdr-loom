@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { RewindSessionAliases, rewindDraftScopeKey } from "../mods/chat/rewind.js";
+import { loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
 import {
   CLAUDE_REWIND_CONTROL_PREFIX,
   CLAUDE_REWIND_LIST_CONTROL,
@@ -82,6 +83,66 @@ function lifecycleAdapter({ sourcePath, replacementPath, sourceId, sourcePoints,
   };
   return { adapter, emitted, starts, forkCalls };
 }
+
+test("providers-loader wires Claude rewind to the trusted helper module and appHome sidecar", async (t) => {
+  const appHome = await mkdtemp(join(tmpdir(), "herdr-claude-loader-test-"));
+  t.after(() => rm(appHome, { recursive: true, force: true }));
+  const sourceId = randomUUID();
+  const sourcePath = join(appHome, "sessions", `${sourceId}.jsonl`);
+  const points = [
+    { id: randomUUID(), text: "retained prompt", at: "retained-assistant" },
+    { id: randomUUID(), text: "correction point", at: "removed-assistant" },
+  ];
+  const events = [];
+  const forkCalls = [];
+  let currentHistory = points.map(({ text }) => ({ type: "user_message", text, images: 0 }));
+  await mkdir(dirname(sourcePath), { recursive: true });
+  await writeFile(sourcePath, "source transcript fixture", "utf8");
+  const adapter = {
+    capabilities: { fork: true },
+    sessionId: sourceId,
+    file: sourcePath,
+    forked: null,
+    async prompt() { return { disposition: "started" }; },
+    async forkPoints() { return points.map(({ id, text }) => ({ id, text })); },
+    async fork(pointId) {
+      forkCalls.push(pointId);
+      const pointIndex = points.findIndex((point) => point.id === pointId);
+      const point = points[pointIndex];
+      this.forked = { from: sourceId, fromFile: sourcePath, at: point.at, file: join(dirname(sourcePath), `${randomUUID()}.jsonl`) };
+      await this.restart(this.forked.file);
+      currentHistory = points.slice(0, pointIndex).map(({ text }) => ({ type: "user_message", text, images: 0 }));
+    },
+    async restart(path) { await this.start(path, {}); },
+    async switchSession(path) { await this.restart(path); },
+    async start(path) {
+      this.file = path;
+      this.sessionId = path.split("/").at(-1).replace(/\.jsonl$/, "");
+      this.emit({ type: "session", id: this.sessionId, file: path });
+    },
+    async history() { return currentHistory; },
+    emit(event) { events.push(event); },
+  };
+
+  const providers = await loadProviderFactories({
+    appHome,
+    nativeHooks: { claude: { create: () => adapter, tuiSession: () => ({ session: sourcePath }) } },
+  });
+  const wrapped = providers.claude.create({ cwd: appHome, args: [] });
+  assert.equal(wrapped.herdrClaudeRewind, true);
+  assert.equal(wrapped.capabilities.claudeRewind, true);
+  await wrapped.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
+  const listed = await wrapped.forkPoints();
+  await wrapped.prompt({ text: `${CLAUDE_REWIND_CONTROL_PREFIX}${listed[1].id}`, images: [] });
+
+  const aliasesPath = join(appHome, "data", "herdr-chat", "rewind-session-aliases.json");
+  const state = JSON.parse(await readFile(aliasesPath, "utf8"));
+  const replacementPath = state.aliases.claude[sourcePath];
+  assert.ok(replacementPath, "the wrapper writes into this configured appHome's sidecar");
+  assert.equal(state.rewindHistory.claude[replacementPath].pending, true);
+  assert.deepEqual(forkCalls, [points[1].id]);
+  assert.deepEqual(events.map((event) => event.file), [replacementPath]);
+});
 
 test("Claude rewind exposes opaque one-time point ids only after Loom asks for its point list", async (t) => {
   const config = await configured(t);
@@ -284,6 +345,10 @@ test("Claude pending rewind restores its native fork on cold start without dupli
   });
   assert.deepEqual(fixture.forkCalls, [], "cold recovery resumes the saved fork intent and never calls fork a second time");
   assert.deepEqual(fixture.emitted.map((event) => event.file), [replacementPath], "session publication waits until the source prefix is verified");
+
+  await fixture.adapter.switchSession(sourcePath);
+  assert.equal(fixture.adapter.file, replacementPath, "a saved /resume ref resolves through the durable alias in a warm Host");
+  assert.equal(fixture.forkCalls.length, 0, "resolving the old /resume ref does not replay fork");
 
   await fixture.adapter.prompt({ text: CLAUDE_REWIND_LIST_CONTROL, images: [] });
   const listed = await fixture.adapter.forkPoints();

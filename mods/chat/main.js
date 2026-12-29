@@ -3990,12 +3990,45 @@ export default class HerdrChat extends View {
             const scope = SCOPES[picker.scopes.index];
             const d = await this.req("sessions", { scope, query: picker.query, refresh: again }, cx);
             if (!live()) return;
+            const provider = this.providerId();
+            if (["codex", "pi", "claude"].includes(provider)) {
+              await this.rewindAliases.load();
+              if (!live()) return;
+            }
             const now = Date.now();
             picker.empty = scope === "all" ? "No sessions yet" : "No sessions in this folder yet";
             // A host from before this picker (a chat open across the upgrade) ignores `query`, has no
             // `loading`: the picker filters what it sent itself, as it did then.
             if (d && !("loading" in d)) picker.onQuery = null;
-            picker.setItems((d?.sessions ?? []).map((s) => row(s, scope, now)), { progress: d?.loading ?? null }, cx);
+            const sessions = Array.isArray(d?.sessions) ? d.sessions : [];
+            const listedPaths = new Set(sessions.map((session) => session?.path).filter((path) => typeof path === "string" && path));
+            const seenPaths = new Set();
+            const visible = [];
+            for (const session of sessions) {
+              if (typeof session?.path !== "string" || !session.path) {
+                visible.push(session);
+                continue;
+              }
+              const canonical = this.rewindAliases.resolve(provider, session.path);
+              if (canonical === session.path) {
+                if (!seenPaths.has(canonical)) visible.push(session);
+                seenPaths.add(canonical);
+                continue;
+              }
+              if (listedPaths.has(canonical) || seenPaths.has(canonical)) continue;
+              const pending = this.rewindAliases.recovery(provider, session.path);
+              if (pending?.pending !== true || picker.query.trim()) continue;
+              visible.push({
+                ...session,
+                path: canonical,
+                name: `Rewound ${this.providerName()} session`,
+                firstMessage: "",
+                messageCount: null,
+                modified: null,
+              });
+              seenPaths.add(canonical);
+            }
+            picker.setItems(visible.map((session) => row(session, scope, now)), { progress: d?.loading ?? null }, cx);
             this.debug.mark();
             cx.notify();
             if (!d?.loading) return;

@@ -442,7 +442,11 @@ export function enhanceClaudeRewindAdapter(adapter, {
   adapter.switchSession = async function switchSessionAfterClaudeRewind(path) {
     if (rewindOperation) await rewindOperation.catch(() => {});
     const alias = rewindPathAlias;
-    const target = alias && path === alias.from && adapter.sessionId === alias.replacementId ? alias.to : path;
+    let target = alias && path === alias.from && adapter.sessionId === alias.replacementId ? alias.to : path;
+    if (target === path && typeof path === "string" && path) {
+      const store = await aliasStore();
+      target = store.resolve("claude", path);
+    }
     const result = await originalSwitchSession(target);
     if (alias && (path === alias.from || path === alias.to)) rewindPathAlias = null;
     return result;

@@ -14,6 +14,7 @@ import { SendQueueCoordinator, primaryRecipientId } from "../mods/chat/send-queu
 import * as turnEvents from "../mods/chat/turn-events.js";
 import { createAutonomousFixture, enable, ROOT } from "./autonomous-test-fixture.mjs";
 
+const DEFAULT_PROVIDER = "pi";
 const source = (file) => readFile(new URL(`mods/chat/${file}`, `file://${ROOT}/`), "utf8");
 const chromeSource = await source("chrome.js");
 const mainSource = await source("main.js");
@@ -56,6 +57,7 @@ class FakeElement {
   constructor(kind = "element") { this.kind = kind; this.nodes = []; }
   id(value) { this.idValue = value; return this; }
   h(value) { this.height = value; return this; }
+  p(value) { this.padding = value; return this; }
   min_h(value) { this.minHeight = value; return this; }
   px(value) { this.paddingX = value; return this; }
   py(value) { this.paddingY = value; return this; }
@@ -81,6 +83,7 @@ class FakeElement {
   on_click(handler) { this.clickHandler = handler; return this; }
   tooltip(value) { this.tooltipText = value; return this; }
   bg(value) { this.background = value; return this; }
+  shadow_md() { return this; }
   child(value) { this.nodes.push(value); return this; }
   children(values) { this.nodes.push(...values); return this; }
   when(condition, render) { return condition ? render(this) : this; }
@@ -90,6 +93,8 @@ function footerFixture() {
   const statusWidth = block(chromeSource, "const STATUS_MAX = 28;", "function ring(");
   const ring = block(chromeSource, "function ring(", "function chipEl(");
   const chipHelpers = block(chromeSource, "function chipEl(", "function surface(");
+  const surfaceHelper = block(chromeSource, "function surface(", "function formatCount(");
+  const chatActions = block(chromeSource, "function chatActionsPopover(", "// The composer footer's controls");
   const footer = block(chromeSource, "export function footerTier(", "function statusesPopover(")
     .replaceAll("export function", "function");
   const makeElement = (kind) => () => new FakeElement(kind);
@@ -98,7 +103,7 @@ function footerFixture() {
   return new Function(
     "div", "svg", "v_flex", "h_flex", "Popover", "MOD", "alpha", "count", "icon", "money",
     "providerIcon", "spans", "spansText", "unwrapHc", "withKey", "planProgress", "planSteps", "statusesPopover",
-    `${statusWidth}\n${ring}\n${chipHelpers}\n${footer}\nreturn { footerControls, footerTier };`,
+    `${statusWidth}\n${ring}\n${chipHelpers}\n${surfaceHelper}\n${chatActions}\n${footer}\nreturn { footerControls, footerTier };`,
   )(
     makeElement("div"), makeElement("svg"), makeElement("v_flex"), makeElement("h_flex"), {
       new: () => Object.assign(new FakeElement("popover"), {
@@ -126,7 +131,7 @@ function allElements(node, out = []) {
 function chatFixture({ commands = [], autonomous = null, capabilities = null } = {}) {
   const chatClass = block(mainSource, "export default class HerdrChat extends View {", "\n}\n\n// The open picker in the debug dump")
     .replace("export default", "");
-  const Chat = new Function("View", "Picker", `${chatClass}\n}\nreturn HerdrChat;`)(class View {}, class Picker {});
+  const Chat = new Function("View", "Picker", "DEFAULT_PROVIDER", `${chatClass}\n}\nreturn HerdrChat;`)(class View {}, class Picker {}, DEFAULT_PROVIDER);
   const chat = new Chat();
   chat.store = { state: { commands, capabilities, sessionFile: null } };
   chat.autonomous = autonomous;

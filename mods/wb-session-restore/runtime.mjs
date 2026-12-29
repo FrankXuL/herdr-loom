@@ -307,7 +307,8 @@ export function createSessionRestoreDriver(api = {}) {
       for (const action of plan.actions) {
         const pane = action.pane;
         const provider = current.providerRegistry.find((record) => record?.id === (pane?.agent ?? pane?.provider));
-        if (pane?.kind !== "agent" || !pane.sessionFile || provider?.history?.driver !== "myflicker-jsonl") continue;
+        const sessionRef = pane?.sessionFile ?? pane?.sessionId;
+        if (pane?.kind !== "agent" || !sessionRef || !provider) continue;
         const split = action.command?.kind === "pane.split";
         const resolved = await cli("command", [JSON.stringify(pane), JSON.stringify({
           ...(typeof api.appHome === "string" ? { appHome: api.appHome } : {}),
@@ -317,7 +318,18 @@ export function createSessionRestoreDriver(api = {}) {
           ...(split ? { targetPaneId: action.command.args.pane } : {}),
           splitDirection: action.splitDirection || "right",
         })]);
-        if (resolved?.kind && resolved?.args) action.command = resolved;
+        if (!resolved?.kind || !resolved?.args || resolved.providerId !== provider.id || resolved.sourceRef !== sessionRef
+          || typeof resolved.resolvedRef !== "string" || !resolved.resolvedRef
+          || resolved.kind !== action.command?.kind || resolved.key !== action.command?.key) {
+          throw new Error(`Saved TUI restore target changed for ${action.key}`);
+        }
+        if (resolved.kind === "pane.split" && resolved.args.pane !== action.command.args.pane) {
+          throw new Error(`Saved TUI restore pane changed for ${action.key}`);
+        }
+        if (resolved.kind === "tab.new" && resolved.args.space !== action.command.args.space) {
+          throw new Error(`Saved TUI restore space changed for ${action.key}`);
+        }
+        action.command = { kind: resolved.kind, key: resolved.key, args: resolved.args };
       }
     }
     return { ready: true, inventory: current, plan };

@@ -5,7 +5,7 @@ import { DelegationController } from "../mods/chat/delegation.js";
 import { DelegationSidecar } from "../mods/chat/sidecar.js";
 import { complete, createAutonomousFixture, enable } from "./autonomous-test-fixture.mjs";
 
-function createHarness(files = new Map()) {
+function createHarness(files = new Map(), { now = Date.now } = {}) {
   const channels = new Map();
   let shutdowns = 0;
   const io = {
@@ -16,6 +16,7 @@ function createHarness(files = new Map()) {
   const controller = new DelegationController({
     installedProviders: async () => ["codex"],
     persist,
+    now,
     startHost: async ({ id, onUpdate }) => {
       channels.set(id, onUpdate);
       onUpdate({ sessionFile: `/synthetic/delegated/${id}.jsonl` });
@@ -33,21 +34,111 @@ function createHarness(files = new Map()) {
   return { controller, persist, files, channels, shutdownCount: () => shutdowns };
 }
 
+test("rewind preserves a completed Delegation Run when native anchor IDs were rebuilt", async (t) => {
+  let now = 1_000;
+  const h = createHarness(new Map(), { now: () => now });
+  t.after(() => h.controller.close());
+  const primarySessionFile = "/synthetic/primary/codex.jsonl";
+  await h.controller.setPrimarySession(primarySessionFile);
+
+  const earlier = await h.controller.dispatch({
+    provider: "codex", text: "earlier request", images: [], anchorItemId: "u-old-native-id",
+  });
+  now = 1_500;
+  h.channels.get(earlier.sessionId)({ status: "completed", result: "earlier result" }, earlier.id);
+  await h.persist.flush();
+
+  const restarted = createHarness(h.files, { now: () => now });
+  t.after(() => restarted.controller.close());
+  await restarted.controller.setPrimarySession(primarySessionFile);
+  assert.equal(restarted.controller.runs[0].terminalAt, 1_500, "the recorded completion time survives sidecar restoration");
+  await restarted.controller.rewindPrimarySession(primarySessionFile, new Set(["u-rebuilt-native-id"]), { cutTimestamp: 2_000 });
+
+  assert.deepEqual(restarted.controller.runs.map((run) => run.id), [earlier.id], "timestamp proof keeps earlier history despite regenerated native item IDs");
+  assert.equal(restarted.controller.runs[0].result, "earlier result");
+});
+
+test("rewind removes a Delegation Run whose retained anchor completed only after the cut", async (t) => {
+  let now = 1_000;
+  const h = createHarness(new Map(), { now: () => now });
+  t.after(() => h.controller.close());
+  const primarySessionFile = "/synthetic/primary/codex.jsonl";
+  await h.controller.setPrimarySession(primarySessionFile);
+
+  const run = await h.controller.dispatch({ provider: "codex", text: "late completion", images: [], anchorItemId: "retained-anchor" });
+  now = 2_500;
+  h.channels.get(run.sessionId)({ status: "completed", result: "after the cut" }, run.id);
+
+  await h.controller.rewindPrimarySession(primarySessionFile, new Set(["retained-anchor"]), { cutTimestamp: 2_000 });
+
+  assert.deepEqual(h.controller.runs, [], "the retained anchor cannot authorize a result completed after rewind");
+  assert.equal(h.controller.runById.has(run.id), false, "the removed result is no longer addressable");
+});
+
+test("rewind without a verified cut timestamp prunes even an exact retained anchor", async (t) => {
+  let now = 1_000;
+  const h = createHarness(new Map(), { now: () => now });
+  t.after(() => h.controller.close());
+  const primarySessionFile = "/synthetic/primary/codex.jsonl";
+  await h.controller.setPrimarySession(primarySessionFile);
+
+  const run = await h.controller.dispatch({ provider: "codex", text: "unknown cut", images: [], anchorItemId: "retained-anchor" });
+  now = 1_500;
+  h.channels.get(run.sessionId)({ status: "completed", result: "cannot prove boundary" }, run.id);
+
+  await h.controller.rewindPrimarySession(primarySessionFile, new Set(["retained-anchor"]));
+
+  assert.deepEqual(h.controller.runs, [], "anchor identity alone cannot prove when the result completed");
+});
+
+test("legacy sidecars load, but duration is not used to guess a completion timestamp", async (t) => {
+  let now = 1_000;
+  const h = createHarness(new Map(), { now: () => now });
+  t.after(() => h.controller.close());
+  const primarySessionFile = "/synthetic/primary/legacy.jsonl";
+  await h.controller.setPrimarySession(primarySessionFile);
+  const run = await h.controller.dispatch({ provider: "codex", text: "old manifest", images: [], anchorItemId: "retained-anchor" });
+  now = 1_500;
+  h.channels.get(run.sessionId)({ status: "completed", result: "legacy result", durationMs: 500 }, run.id);
+  await h.persist.flush();
+
+  const [sidecarPath, serialized] = h.files.entries().next().value;
+  const legacy = JSON.parse(serialized);
+  delete legacy.runs[0].terminalAt;
+  legacy.runs[0].durationMs = 500;
+  h.files.set(sidecarPath, JSON.stringify(legacy));
+
+  const restarted = createHarness(h.files, { now: () => now });
+  t.after(() => restarted.controller.close());
+  await restarted.controller.setPrimarySession(primarySessionFile);
+  assert.equal(restarted.controller.runs[0].terminalAt, null, "older sidecars remain readable without fabricated timing");
+
+  await restarted.controller.rewindPrimarySession(primarySessionFile, new Set(["retained-anchor"]), { cutTimestamp: 2_000 });
+
+  assert.deepEqual(restarted.controller.runs, [], "duration cannot substitute for a recorded terminal time");
+});
+
 test("rewinding keeps only Delegation Runs with retained anchors, ignores late events, and persists the pruned history", async (t) => {
-  const h = createHarness();
+  let now = 1_000;
+  const h = createHarness(new Map(), { now: () => now });
   t.after(() => h.controller.close());
   const primarySessionFile = "/synthetic/primary/codex.jsonl";
   await h.controller.setPrimarySession(primarySessionFile);
 
   const kept = await h.controller.dispatch({ provider: "codex", text: "same task text", images: [], anchorItemId: "primary-item-1" });
+  now = 1_200;
   h.channels.get(kept.sessionId)({ status: "completed", result: "kept result" }, kept.id);
+  now = 2_500;
   const removed = await h.controller.dispatch({ target: { kind: "session", id: kept.sessionId }, text: "same task text", images: [], anchorItemId: "primary-item-4" });
+  now = 2_600;
   h.channels.get(kept.sessionId)({ status: "completed", result: "removed result" }, removed.id);
+  now = 3_000;
   const unanchored = await h.controller.dispatch({ target: { kind: "session", id: kept.sessionId }, text: "unanchored", images: [], anchorItemId: null });
+  now = 3_100;
   h.channels.get(kept.sessionId)({ status: "completed", result: "unanchored result" }, unanchored.id);
   await h.persist.flush();
 
-  await h.controller.rewindPrimarySession(primarySessionFile, new Set(["primary-item-1", "primary-item-2"]));
+  await h.controller.rewindPrimarySession(primarySessionFile, new Set(["primary-item-1", "primary-item-2"]), { cutTimestamp: 2_000 });
 
   assert.deepEqual(h.controller.runs.map((run) => run.id), [kept.id], "only runs anchored in retained top-level items remain");
   assert.equal(h.controller.runs[0].result, "kept result");
@@ -73,16 +164,20 @@ test("rewinding keeps only Delegation Runs with retained anchors, ignores late e
 
 test("a replacement Primary Chat path receives the pruned snapshot and the old sidecar stays pruned", async (t) => {
   const files = new Map();
-  const original = createHarness(files);
-  const replacement = createHarness(files);
+  let originalNow = 1_000;
+  const original = createHarness(files, { now: () => originalNow });
+  const replacement = createHarness(files, { now: () => 3_000 });
   t.after(() => original.controller.close());
   t.after(() => replacement.controller.close());
   const oldFile = "/synthetic/primary/before-rewind.jsonl";
   const newFile = "/synthetic/primary/after-rewind.jsonl";
   await original.controller.setPrimarySession(oldFile);
   const kept = await original.controller.dispatch({ provider: "codex", text: "kept", images: [], anchorItemId: "keep-1" });
+  originalNow = 1_200;
   original.channels.get(kept.sessionId)({ status: "completed", result: "kept" }, kept.id);
+  originalNow = 2_500;
   const removed = await original.controller.dispatch({ target: { kind: "session", id: kept.sessionId }, text: "removed", images: [], anchorItemId: "drop-2" });
+  originalNow = 2_600;
   original.channels.get(kept.sessionId)({ status: "completed", result: "removed" }, removed.id);
   await original.persist.flush();
 
@@ -92,7 +187,7 @@ test("a replacement Primary Chat path receives the pruned snapshot and the old s
   await replacement.persist.flush();
   await replacement.controller.close();
 
-  await original.controller.rewindPrimarySession(newFile, new Set(["keep-1"]));
+  await original.controller.rewindPrimarySession(newFile, new Set(["keep-1"]), { cutTimestamp: 2_000 });
 
   for (const sessionFile of [oldFile, newFile]) {
     const restarted = createHarness(files);

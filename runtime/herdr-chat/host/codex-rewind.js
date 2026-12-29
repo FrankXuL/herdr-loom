@@ -45,6 +45,12 @@ function historyIds(turns) {
   return turns.map((turn) => turn?.id).filter((id) => typeof id === "string" && id);
 }
 
+function nativeStartTimestampMs(turn) {
+  return typeof turn?.startedAt === "number" && Number.isFinite(turn.startedAt) && turn.startedAt >= 0
+    ? Math.floor(turn.startedAt * 1_000)
+    : null;
+}
+
 /** Add the Codex App Server rewind path without changing the upstream Host bundle. */
 export function enhanceCodexRewindAdapter(adapter, { createRef = () => randomUUID().replaceAll("-", "") } = {}) {
   if (!adapter || typeof adapter.prompt !== "function" || typeof adapter.forkPoints !== "function"
@@ -81,8 +87,9 @@ export function enhanceCodexRewindAdapter(adapter, { createRef = () => randomUUI
       const text = userText(turn);
       if (text === null || typeof turn?.id !== "string" || !turn.id) continue;
       const ref = createRef();
-      if (typeof ref !== "string" || !ref || ref.includes("~") || selected.has(ref)) throw new Error("Codex rewind could not create a unique selection reference");
-      const pointId = `${ref}~${encodeURIComponent(turn.id)}`;
+      if (typeof ref !== "string" || !ref || ref.includes("~") || ref.includes(":") || selected.has(ref)) throw new Error("Codex rewind could not create a unique selection reference");
+      const timestamp = nativeStartTimestampMs(turn);
+      const pointId = `${ref}${timestamp === null ? "" : `:${timestamp}`}~${encodeURIComponent(turn.id)}`;
       selected.set(pointId, { threadId, beforeTurnId: turn.id, snapshotIds });
       points.push({ id: pointId, text });
     }

@@ -42,7 +42,7 @@ function extractMethod(name) {
 
 const mainMethods = new Function(
   "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
 )(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents);
 
 let nextViewId = 0;
@@ -1278,6 +1278,39 @@ test("removing the last unsent item clears a stopped queue so a fresh send can s
 
   const fresh = queue.enqueue(recipient, { text: "new input" });
   assert.equal(queue.beginNext(recipient)?.item.id, fresh.id);
+});
+
+test("rewind keeps old queued work paused while a fresh correction sends and the session scope moves", () => {
+  const { queue } = queueHarness();
+  const oldRecipient = queue.bindPrimarySession("chat-rewind", "/old-rollout.jsonl");
+  const oldItem = queue.enqueue(oldRecipient, { text: "old queued follow-up", route: "primary" });
+  assert.equal(queue.pause(oldRecipient, "rewind", "Check this queued message after rewind"), true);
+
+  const correction = queue.beginRewindFollowup(oldRecipient, { text: "corrected message", route: "primary" });
+  assert.equal(correction.item.text, "corrected message");
+  assert.deepEqual(queue.stateFor(oldRecipient).items.map((item) => item.id), [correction.item.id, oldItem.id]);
+  assert.equal(queue.accept(oldRecipient, correction.runId), true);
+  assert.equal(queue.settle({ recipientId: oldRecipient, runId: correction.runId, status: "completed" }), true);
+  assert.equal(queue.beginNext(oldRecipient), null, "rewind leaves the previous FIFO paused");
+
+  const nextRecipient = queue.rebindPrimarySession("chat-rewind", "/old-rollout.jsonl", "/new-rollout.jsonl");
+  assert.notEqual(nextRecipient, oldRecipient);
+  assert.equal(queue.stateFor(oldRecipient).items.length, 0);
+  assert.deepEqual(queue.stateFor(nextRecipient).items.map((item) => item.id), [oldItem.id]);
+  assert.equal(queue.stateFor(nextRecipient).paused.status, "rewind");
+  assert.equal(queue.resume(nextRecipient), true);
+  assert.equal(queue.beginNext(nextRecipient)?.item.id, oldItem.id);
+});
+
+test("canceling rewind restores the queue pause that was already present", () => {
+  const { queue } = queueHarness();
+  const recipient = primaryRecipientId("chat-rewind-cancel");
+  queue.enqueue(recipient, { text: "pending" });
+  queue.pause(recipient, "stopped", "Stopped by the person");
+  const previous = queue.stateFor(recipient).paused;
+  queue.pause(recipient, "rewind", "Rewind preview");
+  assert.equal(queue.restorePause(recipient, previous), true);
+  assert.equal(queue.stateFor(recipient).paused.status, "stopped");
 });
 
 test("dispatch failure and confirmation rejection pause a pending edit until it is canceled", () => {

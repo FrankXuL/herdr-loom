@@ -143,12 +143,39 @@ test("rewind drafts survive reload and clear after the corrected message is acce
     },
   };
   const first = new RewindSessionAliases({ path: "/state/rewinds.json", io });
-  await first.saveDraft("chat-1", { text: "correct turn", requiresAttachments: true });
+  await first.saveDraft("chat-1", {
+    text: "correct turn",
+    requiresAttachments: true,
+    quotes: [{ id: "run:run-1", source: "Delegation Run", label: "codex #1", text: "quoted result" }],
+  });
+  await first.saveRecoveryDraft("chat-1", "rewind-recovery-1", {
+    text: "my other draft",
+    kind: "session",
+    sessionId: "delegated-1",
+    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
+  });
   const afterRestart = new RewindSessionAliases({ path: "/state/rewinds.json", io });
   await afterRestart.load();
 
   assert.equal(afterRestart.draft("chat-1").text, "correct turn");
   assert.equal(afterRestart.draft("chat-1").requiresAttachments, true);
+  assert.deepEqual(afterRestart.draft("chat-1").quotes, [{
+    id: "run:run-1",
+    source: "Delegation Run",
+    label: "codex #1",
+    text: "quoted result",
+  }]);
+  assert.deepEqual(afterRestart.draft("chat-1").recoveries, [{
+    id: "rewind-recovery-1",
+    text: "my other draft",
+    kind: "session",
+    sessionId: "delegated-1",
+    images: [{ path: "/tmp/attachment.png", size: 123, label: "attachment.png", pending: false }],
+    quotes: [{ id: "reply:reply-1", source: "Primary Agent", label: "reply", text: "reply text" }],
+  }]);
+  await afterRestart.removeRecoveryDraft("chat-1", "rewind-recovery-1");
+  assert.deepEqual(afterRestart.draft("chat-1").recoveries, []);
   await afterRestart.clearDraft("chat-1");
   assert.equal(afterRestart.draft("chat-1"), null);
 });

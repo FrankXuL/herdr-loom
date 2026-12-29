@@ -12,6 +12,7 @@ import {
   parseCodexTurn,
   parseMyFlickerTurn,
   parsePiTurn,
+  piActiveEntryIds,
   previewSession as historyPreviewSession,
   readCodexVisibleSession,
   readRewindAliases,
@@ -218,7 +219,12 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
   let hasCodexUserEvent = false;
   let subagent = false;
   const pendingTurns = [];
+  const piEntries = [];
   for await (const row of jsonl(sourceRef, onReadFile)) {
+    if (driver === "pi-jsonl") {
+      if (typeof row.id === "string" && row.id) piEntries.push({ id: row.id, parentId: row.parentId, type: row.type, customType: row.customType });
+      else if (row.type === "message") piEntries.push({ type: "message" });
+    }
     const rowUpdatedAt = timestampMs(row.updated_at ?? row.created_at ?? row.timestamp ?? row.occurredAt);
     if (rowUpdatedAt != null) {
       updatedAt = Math.max(updatedAt, rowUpdatedAt);
@@ -267,10 +273,12 @@ async function readJsonlSession(provider, sessionRef, sourceRef, driver, stat, f
     else if (driver === "myflicker-jsonl") turn = parseMyFlickerTurn(row);
     if (!turn) continue;
     if (driver === "codex-jsonl" && turn.role === "user" && turn.source === "event") hasCodexUserEvent = true;
-    pendingTurns.push(turn);
+    pendingTurns.push(driver === "pi-jsonl" ? { ...turn, entryId: typeof row.id === "string" ? row.id : null } : turn);
   }
 
+  const piActiveIds = driver === "pi-jsonl" ? piActiveEntryIds(piEntries) : null;
   for (const turn of pendingTurns) {
+    if (driver === "pi-jsonl" && piActiveIds && (turn.entryId === null || !piActiveIds.has(turn.entryId))) continue;
     if (driver === "codex-jsonl" && hasCodexUserEvent && turn.role === "user" && turn.source !== "event") continue;
     const text = turn.role === "user" ? stripInjectedContext(turn.text) : trimmed(turn.text);
     if (!text) continue;
@@ -336,6 +344,14 @@ async function* jsonlFilesInDirectories(root, acceptDirectory = () => true, acce
       if (entry.isFile() && entry.name.endsWith(".jsonl") && !entry.name.endsWith(".lock") && acceptFile(entry.name)) {
         yield { sessionRef: path.join(directoryPath, entry.name) };
       }
+    }
+  }
+}
+
+async function* jsonlFilesInRoot(root) {
+  for (const entry of await entriesOrEmpty(root)) {
+    if (entry.isFile() && entry.name.endsWith(".jsonl") && !entry.name.endsWith(".lock")) {
+      yield { sessionRef: path.join(root, entry.name) };
     }
   }
 }
@@ -409,7 +425,7 @@ async function* agySessionFiles(root) {
   }
 }
 
-async function* sessionFiles(provider, roots, rewindAliases = null) {
+async function* sessionFiles(provider, roots, rewindAliases = null, { includePiRootFiles = false } = {}) {
   const driver = provider.history.driver;
   const emitted = new Set();
   for (const root of roots) {
@@ -423,7 +439,10 @@ async function* sessionFiles(provider, roots, rewindAliases = null) {
         yield { ...descriptor, ...(id ? index.get(id) : null), ...(rewindHistory ? { rewindHistory: true } : {}) };
       }
     }
-    else if (driver === "pi-jsonl") yield* jsonlFilesInDirectories(root, (name) => name.startsWith("--") && name.endsWith("--"));
+    else if (driver === "pi-jsonl") {
+      if (includePiRootFiles) yield* jsonlFilesInRoot(root);
+      yield* jsonlFilesInDirectories(root, (name) => name.startsWith("--") && name.endsWith("--"));
+    }
     else if (driver === "myflicker-jsonl") yield* jsonlFilesInDirectories(root);
     else if (driver === "agy-jsonl") yield* agySessionFiles(root);
   }
@@ -437,9 +456,10 @@ async function* sessionFiles(provider, roots, rewindAliases = null) {
   }
 }
 
-async function* sessionFileBatches(provider, roots, rewindAliases = null, batchSize = SESSION_STAT_BATCH_SIZE) {
+async function* sessionFileBatches(provider, roots, rewindAliases = null, options = {}) {
+  const batchSize = options.batchSize ?? SESSION_STAT_BATCH_SIZE;
   let batch = [];
-  for await (const descriptor of sessionFiles(provider, roots, rewindAliases)) {
+  for await (const descriptor of sessionFiles(provider, roots, rewindAliases, options)) {
     batch.push(descriptor);
     if (batch.length === batchSize) {
       yield batch;
@@ -791,7 +811,9 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
     for (const provider of records) {
       const myflickerIds = new Set();
       const activeRewindTargets = rewindTargets(rewindAliases, provider.id);
-      for await (const descriptors of sessionFileBatches(provider, historyRoots(provider, rootOptions), rewindAliases)) {
+      const includePiRootFiles = provider.history.driver === "pi-jsonl"
+        && provider.history.envRoot && typeof env[provider.history.envRoot] === "string" && Boolean(env[provider.history.envRoot]);
+      for await (const descriptors of sessionFileBatches(provider, historyRoots(provider, rootOptions), rewindAliases, { includePiRootFiles })) {
         const visibleDescriptors = descriptors.filter((descriptor) =>
           resolveRewindSession(rewindAliases, provider.id, descriptor.sessionRef) === descriptor.sessionRef);
         const statsByDescriptor = await Promise.all(visibleDescriptors.map((descriptor) => sessionStat(descriptor, provider.history.driver)));

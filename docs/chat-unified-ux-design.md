@@ -38,9 +38,10 @@ Show input cache rate in Chat and in an Agent terminal when that session supplie
 
 ## Context details
 
-- Clicking a context ring opens a detail view with used, remaining, and maximum context counts when those values are available from the session. Identify the scope of those counts.
-- List only input references, files, and tool-produced sources that the client can confirm were included in the submitted input. Mark unavailable provenance as unknown; do not imply that an observed source list is exhaustive when the client cannot verify it.
-- Do not invent model-internal token categories or claims about what the model retained. Context details report only known counts and confirmed input sources.
+- Clicking a context ring opens context details with available used, remaining, and maximum context counts, their usage scope, and runtime telemetry.
+- Keep existing supported context-window switching available in context details.
+- Do not list submitted-input sources per execution or provide links to them.
+- Do not invent model-internal token categories or claims about what the model retained.
 - In a **Group Chat**, show context details for the selected **Group Member**. Do not combine members' context counts into a group-wide total.
 
 ## Acceptance criteria
@@ -51,7 +52,7 @@ The design is accepted in implementation when all of the following can be demons
 2. Queue tests cover an idle send, a busy recipient, existing backlog, two independent Group Members, shared queues across composer and Peek entry points for the same recipient, edit/remove before dispatch, retained attachments and Quote Chips, Send now only when the current turn accepts the message, Move to front otherwise when applicable, stop/error pause and continuation, a fresh message after user stop, Primary Chat native-session isolation in the same tab and first binding, restore with unconfirmed delivery, later delivery confirmation, explicit Retry/Mark sent when delivery remains unknown, and a confirmation wait. Each normal or handled completion dispatches at most one queue head. Move to front changes only the selected pending item's position and does not interrupt the current turn.
 3. `wb-file-preview` checks cover Markdown and Mermaid rendering, previewable image enlargement, return to the same document position on close, and linked images whose original click remains distinct from enlargement. File/web link destinations and existing native Chat viewers remain intact, and source remains accessible on preview failure.
 4. Cache-rate checks distinguish valid zero from unknown telemetry, show the source counts and their scope for a known rate, and show no percentage when its inputs are unavailable. Chat and supported Agent terminals follow the same distinction.
-5. Context-detail checks show available used/remaining/limit values and scope, show only confirmed input sources, label unknown provenance honestly, and isolate Group Member details.
+5. Context-detail checks show available usage values and scope with runtime telemetry, retain existing context-window switching, omit per-execution submitted-input source lists and links, and isolate the selected Group Member's details.
 6. Search, copy, Quote Chip references, and permission/approval error details remain usable with the new timeline presentation.
 
 These criteria describe intended behavior. They do not assert that any of it has already shipped.

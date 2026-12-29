@@ -139,18 +139,11 @@ test("the empty Group Chat says what it is and where it runs", () => {
 
 
 
-test("the Group Chat context popover follows the addressed member, reports only that member, and exposes sources/cache", () => {
+test("the Group Chat context popover follows the addressed member, reports only that member, and ends with cache telemetry", () => {
   const members = [
     member({ id: "s-1", label: "codex #1", lastActiveAt: 30, model: "Codex Model", usage: { percent: 20, contextTokens: 20_000, contextWindow: 100_000 }, telemetry: { cacheHitPct: 22 } }),
     member({ id: "s-2", provider: "claude", label: "claude #1", lastActiveAt: 10, model: { name: "Claude Model", contextWindow: 200_000 }, usage: { percent: 40, contextTokens: 80_000, contextWindow: 200_000 }, telemetry: { cacheHitPct: 65, cacheReadTokens: 30_000, effectiveInputTokens: 40_000, cacheScope: "this execution", cacheSource: "member telemetry" } }),
   ];
-  const snapshots = {
-    "s-1": { status: "sent", itemId: "turn-codex", text: "Codex input", images: [], tools: [], pendingToolCount: 0 },
-    "s-2": { status: "sent", itemId: "turn-claude", text: "Claude input", images: [{ path: "/repo/diagram.png" }], tools: [
-      { id: "tool-claude-first", title: "Read member context" },
-      { id: "tool-claude-second", title: "Inspect diagram" },
-    ], pendingToolCount: 0 },
-  };
   const requested = [];
   const view = {
     groupMode: true,
@@ -159,10 +152,10 @@ test("the Group Chat context popover follows the addressed member, reports only 
     store: { state: { model: { name: "PRIMARY MUST NOT LEAK" }, usage: { contextTokens: 999_999 }, telemetry: { cacheHitPct: 99 } } },
     group: { roster: () => members },
     composer: { delegationTarget: () => ({ sessionId: "s-2" }) },
-    contextSourceSnapshot(id) { requested.push(id); return snapshots[id] ?? null; },
-    contextSourceExpanded: (key) => key === "context-source-prompt",
-    openContextSource(source) { view.openedSource = source; },
-    toggleContextSource() {},
+    contextSourceSnapshot(id) {
+      requested.push(id);
+      return { status: "sent", itemId: `turn-${id}`, text: `${id} input`, images: [], tools: [], pendingToolCount: 0 };
+    },
     groupControl() {},
     groupProviders: [],
     setContextDetailsOpen(open) { this.contextDetailsOpen = open; },
@@ -185,34 +178,26 @@ test("the Group Chat context popover follows the addressed member, reports only 
   assert.match(detailText, /claude #1 · context details/);
   assert.match(detailText, /Claude Model/);
   assert.match(detailText, /80,000 tokens \/ 200,000 tokens · 40% used/);
+  assert.match(detailText, /Context usage source/);
+  assert.match(detailText, /Provider Runtime usage/);
   assert.match(detailText, /Cache hit rate/);
   assert.match(detailText, /65%/);
   assert.match(detailText, /30,000 \/ 40,000 tokens/);
-  assert.match(detailText, /Claude input/);
-  assert.match(detailText, /diagram\.png/);
-  assert.match(detailText, /Read member context/);
-  assert.match(detailText, /Inspect diagram/);
-  const firstTool = walkNodes(panel).find((node) => node.idValue === "context-source-tool-1");
-  const secondTool = walkNodes(panel).find((node) => node.idValue === "context-source-tool-2");
-  assert.ok(firstTool?.clickHandler && secondTool?.clickHandler, "each member tool source has its own visible action");
-  firstTool.clickHandler(null, {});
-  assert.deepEqual(view.openedSource, { kind: "row", rowId: "reply-turn-claude" }, "host child tool ids route to the parent Member Turn reply");
+  assert.match(textIn(panel.nodes.at(-1)), /^Range \/ source/);
+  assert.doesNotMatch(detailText, /Sources in this execution|Confirmed input sources|Source records do not describe|Claude input|Tool result|Quote Chip/);
+  assert.equal(walkNodes(panel).some((node) => String(node?.idValue ?? "").startsWith("context-source-")), false);
+  assert.equal(walkNodes(panel).filter((node) => node?.height === 1).length, 1, "the cache section keeps its divider without a second source divider");
+  assert.equal(walkNodes(panel).some((node) => node?.idValue === "context-detail-switch"), false, "Group Chat does not add a context-window picker");
   assert.doesNotMatch(detailText, /Codex Model|PRIMARY MUST NOT LEAK/);
-  assert.deepEqual(requested, ["s-2"], "input sources are read only while the detail popover is open");
+  assert.deepEqual(requested, [], "the context popover does not read member input sources");
 
   view.composer.delegationTarget = () => null;
   const recent = groupFooter(view, theme, { width: 500 });
   const recentPanel = walkNodes(recent).find((node) => node.idValue === "context-details");
   assert.match(textIn(recentPanel), /codex #1 · context details/);
   assert.match(textIn(recentPanel), /Codex Model/);
-  assert.deepEqual(requested, ["s-2", "s-1"], "without an @ target the most recently active member is selected");
-
-  view.composer.delegationTarget = () => ({ sessionId: "s-2" });
-  snapshots["s-2"] = { ...snapshots["s-2"], itemId: null };
-  const unknownToolTarget = groupFooter(view, theme, { width: 500 });
-  const readOnlyTool = walkNodes(unknownToolTarget).find((node) => node.idValue === "context-source-tool-1");
-  assert.ok(readOnlyTool);
-  assert.equal(readOnlyTool.clickHandler, undefined, "member tools stay read-only without a known parent reply row");
+  assert.match(textIn(recentPanel.nodes.at(-1)), /^Range \/ source/);
+  assert.deepEqual(requested, [], "member selection does not trigger input source reads");
 });
 
 test("the Group Chat context trigger stays compact and disappears without a member", () => {
@@ -222,8 +207,6 @@ test("the Group Chat context trigger stays compact and disappears without a memb
     contextDetailsOpen: false,
     group: { roster: () => [member({ usage: { percent: 50 } })] },
     composer: { delegationTarget: () => null },
-    contextSourceSnapshot: () => ({ status: "sent", itemId: "turn", text: "input", images: [], tools: [], pendingToolCount: 0 }),
-    contextSourceExpanded: () => false,
     groupControl() {},
     groupProviders: [],
     setContextDetailsOpen() {},

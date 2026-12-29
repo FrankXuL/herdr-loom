@@ -219,7 +219,7 @@ test("consecutive sends to two Group Members run at the same time", async () => 
   assert.deepEqual(controller.state().turns.map((turn) => turn.userBodySeq), [1, 2]);
 });
 
-test("Group Member context details use the latest host-confirmed queued echo, its own sources, and telemetry", async () => {
+test("Group Member dispatch retains its Member Turn and telemetry", async () => {
   const { controller, adapter } = await makeGroup({ seed: ["codex"] });
   const [member] = controller.active();
   const turn = await controller.dispatch({
@@ -231,23 +231,12 @@ test("Group Member context details use the latest host-confirmed queued echo, it
     usage: { contextTokens: 80_000, contextWindow: 200_000, percent: 40 },
     telemetry: { cacheHitPct: 62, cacheReadTokens: 31_000, effectiveInputTokens: 50_000 },
   };
-  host.store.items = [
-    { id: "old-user", kind: "user", source: "composer", text: "earlier" },
-    { id: "old-tool", kind: "tool", status: "done", title: "old read" },
-    { id: "queued-echo", kind: "user", source: "queued", text: "Check this diagram" },
-    { id: "queued-tool", kind: "tool", status: "completed", title: "Inspect diagram" },
-    { id: "queued-pending", kind: "tool", status: "running", title: "Write result" },
-  ];
-
-  const snapshot = controller.contextSourceSnapshot(member.id);
+  const [recordedTurn] = controller.state().turns;
   const rosterMember = controller.roster().find((entry) => entry.id === member.id);
 
-  assert.deepEqual(snapshot, {
-    status: "sent", itemId: turn.id, text: "Check this diagram",
-    images: [{ name: "diagram.png", path: "/repo/diagram.png" }],
-    tools: [{ id: "queued-tool", kind: "tool", status: "completed", title: "Inspect diagram" }],
-    pendingToolCount: 1,
-  });
+  assert.equal(recordedTurn.id, turn.id);
+  assert.equal(recordedTurn.text, "Check this diagram");
+  assert.equal(recordedTurn.userBodySeq, 1);
   assert.equal(rosterMember.usage.contextTokens, 80_000);
   assert.equal(rosterMember.telemetry.cacheHitPct, 62);
   assert.equal(rosterMember.model, "GPT-5");

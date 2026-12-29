@@ -888,43 +888,6 @@ export class GroupController {
     return { terminal: host.address ?? null, usage, model, telemetry };
   }
 
-  // The latest confirmed prompt for one Group Member, read from that member's
-  // native host timeline. Local queue entries never enter host.store.items.
-  contextSourceSnapshot(id) {
-    const host = this.#alive(id);
-    const items = host?.store?.items ?? host?.store?.state?.items ?? [];
-    let index = -1;
-    for (let at = items.length - 1; at >= 0; at--) {
-      const item = items[at];
-      if (item?.kind === "user" && (item.source === "composer" || item.source === "queued")) {
-        index = at;
-        break;
-      }
-    }
-    if (index < 0) return null;
-    const item = items[index];
-    const text = readableMemberText(item.text);
-    const turns = this.state()?.turns ?? [];
-    const turn = [...turns].reverse().find((entry) => entry.memberId === id && entry.userBodySeq != null
-      && readableMemberText(entry.text) === text) ?? null;
-    let end = items.length;
-    for (let at = index + 1; at < items.length; at++) {
-      if (items[at]?.kind === "user") { end = at; break; }
-    }
-    const runItems = items.slice(index + 1, end);
-    const tools = runItems.filter((entry) => entry?.kind === "tool");
-    const completedTools = tools.filter((entry) => entry.status === "done" || entry.status === "completed");
-    const pendingTools = tools.filter((entry) => entry.status === "running" || entry.status === "pending");
-    return {
-      status: "sent",
-      itemId: turn?.id ?? null,
-      text,
-      images: turn?.images ?? item.images ?? [],
-      tools: completedTools,
-      pendingToolCount: pendingTools.length,
-    };
-  }
-
   #liveState(id) {
     return this.runtimeFor(id).host?.store?.state ?? null;
   }

@@ -363,8 +363,6 @@ export default class HerdrChat extends View {
     this.cwd = p.cwd || null;
     this.store = new Store();
     this.contextDetailsOpen = false;
-    this.lastSentContext = null;
-    this.contextSourceOpen = new Set();
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
     this.expanded = new Set();
     this.chatFind = { open: false, input: null, matches: [], at: -1, pending: null };
@@ -2695,16 +2693,6 @@ export default class HerdrChat extends View {
       attempt.queueConfirmed = true;
     }
     if (event.accepted) attempt.accepted = true;
-    if (freshPrompt && attempt.item && !attempt.recovered && !attempt.contextSaved) {
-      this.lastSentContext = {
-        text: attempt.item.rawText ?? attempt.item.text,
-        itemId: freshPrompt.id,
-        quotes: [...(attempt.item.quotes ?? [])],
-        images: [...(attempt.item.images ?? [])],
-        at: Date.now(),
-      };
-      attempt.contextSaved = true;
-    }
     if (attempt.ackDisposition === "pending" && promptReturned && phase === "idle" && !waiting && !final
       && !attempt.stopRequested && !this.primaryStopRequested && active.phase !== "uncertain") {
       // The host can revoke an optimistic row after returning pending; keep the full payload under the existing
@@ -2758,7 +2746,7 @@ export default class HerdrChat extends View {
     const attachedPeek = this.sub && this.peekRecipientId === recipientId;
     if (route === "primary" || attachedPeek) {
       const attempt = {
-        runId, item, accepted: false, busySeen: false, stopRequested: false, contextSaved: false,
+        runId, item, accepted: false, busySeen: false, stopRequested: false,
         ackDisposition: null, steer,
         ignoreAborted: steer, previousAttempt: this.primaryQueueAttempt,
         baseItemIds: new Set(this.store.items.map((it) => it.id)),
@@ -4135,77 +4123,6 @@ export default class HerdrChat extends View {
     this.contextDetailsOpen = Boolean(open);
     this.debug.mark();
     cx?.notify();
-  }
-
-  openContextSource(source, cx) {
-    if (source?.kind === "file" && typeof source.path === "string") return this.openFile(source.path, null, cx);
-    if (typeof source?.rowId !== "string") return;
-    const rows = this.rows ?? this.chatRows();
-    const children = rows.children ?? this.children ?? new Map();
-    const parent = rows.find((row) => row.kind === "group" && row.id.startsWith("g-")
-      && row.items.some((item) => hasFindItem(item, source.rowId, children)));
-    if (parent) {
-      // A tool inside a folded work group is not a top-level timeline row. Open
-      // its existing parent first, then jump to that parent so the source is in
-      // view and the group card is highlighted.
-      this.groups.set(parent.id, true);
-      this.groupAnims.delete(parent.id);
-      this.revealGroupItem(parent, source.rowId, children);
-      this.rows = this.chatRows();
-      return this.jumpToTurn(parent.id, cx);
-    }
-    return this.jumpToTurn(source.rowId, cx);
-  }
-
-  contextSourceExpanded(key) {
-    return this.contextSourceOpen.has(key);
-  }
-
-  toggleContextSource(key, cx) {
-    if (this.contextSourceOpen.has(key)) this.contextSourceOpen.delete(key);
-    else this.contextSourceOpen.add(key);
-    this.debug.mark();
-    cx?.notify();
-  }
-
-  contextSourceSnapshot(memberId = null) {
-    if (this.groupMode) return memberId ? this.group?.contextSourceSnapshot(memberId) ?? null : null;
-    const items = this.store.items ?? [];
-    let index = -1;
-    for (let at = items.length - 1; at >= 0; at--) {
-      const item = items[at];
-      if (item.kind === "user" && (item.source === "composer" || item.source === "queued")) {
-        index = at;
-        break;
-      }
-    }
-    if (index < 0) return null;
-    const item = items[index];
-    // The host timeline only writes source="queued" from onUserEcho after its
-    // held prompt is actually drained and submitted. Client-side pending items
-    // live outside Store.items, so the same snapshot rule safely excludes them.
-    const current = this.lastSentContext?.itemId === item.id ? this.lastSentContext : null;
-    const visible = readableRunText(typedText(item));
-    const parsed = visible.includes(QUOTE_HEADER) ? parseQuotedMessage(visible) : null;
-    const quotes = current?.quotes ?? parsed?.quotes ?? [];
-    const imageRows = current?.images ?? (Array.isArray(item.images) ? item.images : []);
-    let end = items.length;
-    for (let at = index + 1; at < items.length; at++) {
-      if (items[at].kind === "user") { end = at; break; }
-    }
-    const runItems = items.slice(index + 1, end);
-    const tools = runItems.filter((entry) => entry.kind === "tool");
-    const completedTools = tools.filter((entry) => entry.status === "done" || entry.status === "completed");
-    const pendingTools = tools.filter((entry) => entry.status === "running" || entry.status === "pending");
-    return {
-      status: "sent",
-      itemId: item.id,
-      text: current?.text ?? parsed?.instruction ?? visible,
-      quotes,
-      images: imageRows,
-      tools: completedTools,
-      pendingToolCount: pendingTools.length,
-    };
   }
 
   // Text selected in a code block (codeview.js), on ⌘C.

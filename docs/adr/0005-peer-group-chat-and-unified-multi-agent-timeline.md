@@ -32,7 +32,7 @@ ADR-0001 and ADR-0002 establish single-owner **Primary Chats** with client-orche
 - **Chat content and context visibility**:
   - The `wb-file-preview` Markdown rendered view renders Mermaid and supported previewable images. Images can be enlarged and closed back to their original document position. A linked image keeps its original link click and destination and provides a separate enlarge action. Existing native Chat viewers remain in place, and source remains available when preview is unavailable or fails.
   - Chat and data-capable Agent terminals show provider-reported input cache rate together with counts and scope. A measured `0%` is distinct from unavailable telemetry, shown as **Unknown**; never derive a percentage without usable input counts.
-  - Clicking a context ring shows available used, remaining, and maximum counts plus scope and confirmed submitted-input references, files, and tool sources. Unknown provenance stays marked unknown. The UI does not invent model-internal categories or retention claims. **Group Chat** details are shown per **Group Member**.
+  - Clicking a context ring shows available used, remaining, and maximum context counts with their usage scope and runtime telemetry. Context details retain existing supported context-window switching and do not list submitted-input sources per execution or provide links to them. The UI does not invent model-internal categories or retention claims. **Group Chat** details are shown per **Group Member**.
 
 ## Considered Options
 

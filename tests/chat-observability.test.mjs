@@ -121,12 +121,7 @@ function footerView({ width, percent = 84.99, telemetry = null, statuses = [], t
   return {
     contextDetailsOpen: false,
     groupMode,
-    lastSentContext: {
-      text: "Summarize the preview changes",
-      itemId: "user-8",
-      quotes: [{ id: "reply:reply-4", source: "Primary Agent", label: "reply · Layout", text: "Keep it readable." }],
-      images: [{ path: "/repo/notes.png", size: 12_000 }],
-    },
+    contextSourceReads: 0,
     store: {
       state: {
         model: { name: "Codex", contextWindow: 200_000 },
@@ -150,8 +145,8 @@ function footerView({ width, percent = 84.99, telemetry = null, statuses = [], t
     providerName: () => "Codex",
     control() {},
     setContextDetailsOpen(open) { this.contextDetailsOpen = open; },
-    openContextSource(id) { this.openedSource = id; },
     contextSourceSnapshot() {
+      this.contextSourceReads += 1;
       return sourceSnapshot ?? {
         status: "sent", itemId: "user-8", text: "Summarize the preview changes",
         quotes: [{ id: "reply:reply-4", source: "Primary Agent", label: "reply · Layout", text: "Keep it readable." }],
@@ -160,7 +155,6 @@ function footerView({ width, percent = 84.99, telemetry = null, statuses = [], t
         pendingToolCount: 0,
       };
     },
-    contextSourceExpanded() { return false; },
     visibleStatuses: () => statuses,
     hiddenStatuses: () => [],
   };
@@ -335,71 +329,7 @@ test("chat publishes telemetry with usage and the current host address", () => {
     telemetry: { rate: 42, rateEstimated: true, streaming: true },
   }]);
 });
-test("context source snapshot is anchored to the latest sent user item and only completed tools in that turn", () => {
-  const Chat = chatHarness();
-  const chat = Object.create(Chat.prototype);
-  chat.lastSentContext = null;
-  chat.store = { items: [
-    { id: "old-user", kind: "user", source: "composer", text: "previous prompt" },
-    { id: "old-tool", kind: "tool", status: "done", title: "old read" },
-    { id: "current-user", kind: "user", source: "composer", text: "current prompt", images: ["/repo/a.png"] },
-    { id: "tool-done", kind: "tool", status: "done", title: "read current" },
-    { id: "tool-running", kind: "tool", status: "running", title: "write current" },
-  ] };
-  const snapshot = chat.contextSourceSnapshot();
-  assert.equal(snapshot.itemId, "current-user");
-  assert.equal(snapshot.text, "current prompt");
-  assert.deepEqual(snapshot.images, ["/repo/a.png"]);
-  assert.deepEqual(snapshot.tools.map((item) => item.id), ["tool-done"]);
-  assert.equal(snapshot.pendingToolCount, 1);
-
-  chat.sendQueue = { list: () => [{ text: "still only in the client queue" }] };
-  assert.equal(chat.contextSourceSnapshot().itemId, "current-user", "a client-only queued message is not part of the host timeline");
-  chat.store.items.push(
-    { id: "queued-user", kind: "user", source: "queued", text: "follow-up after this turn", images: ["/repo/follow-up.png"] },
-    { id: "queued-tool", kind: "tool", status: "completed", title: "read follow-up" },
-  );
-  const queuedEcho = chat.contextSourceSnapshot();
-  assert.equal(queuedEcho.status, "sent", "a queued-source item in the host timeline is a confirmed sent echo");
-  assert.equal(queuedEcho.itemId, "queued-user");
-  assert.equal(queuedEcho.text, "follow-up after this turn");
-  assert.deepEqual(queuedEcho.images, ["/repo/follow-up.png"]);
-  assert.deepEqual(queuedEcho.tools.map((item) => item.id), ["queued-tool"]);
-});
-
-test("opening a tool context source expands its folded g group and jumps to that group row", () => {
-  const Chat = chatHarness();
-  const items = [
-    { id: "user-1", kind: "user", source: "composer", text: "inspect" },
-    { id: "tool-read", kind: "tool", status: "done", title: "Read file" },
-    { id: "assistant-live", kind: "assistant", text: "Still working", streaming: true },
-  ];
-  const state = { phase: "working" };
-  const chat = Object.create(Chat.prototype);
-  chat.store = { items, state };
-  chat.rows = buildRows(items, state);
-  const [workGroup] = chat.rows.filter((row) => row.kind === "group");
-  assert.equal(workGroup.id, "g-tool-read");
-  chat.chatRows = () => buildRows(items, state);
-  chat.groups = new Map();
-  chat.groupPages = new Map();
-  chat.groupScrolls = new Map();
-  chat.groupAnims = new Map();
-  chat.timeline = { top: 500, sticky: true, viewH: 200, h: () => 80 };
-  chat.debug = { mark() {} };
-  chat.jumpState = { arrived: new Set() };
-  chat.jump = null;
-  chat.jumpFlash = null;
-  const cx = { notify() {}, timer: { after() {} } };
-
-  chat.openContextSource({ kind: "row", rowId: "tool-read" }, cx);
-
-  assert.equal(chat.groups.get("g-tool-read"), true, "the folded source group opens before navigation");
-  assert.equal(chat.jumpFlash.rowId, "g-tool-read", "the source is anchored to its visible parent group");
-  assert.equal(chat.timeline.top, 32, "navigation moves the timeline to the group's top after the prior user row");
-});
-
-test("context-source and find navigation select the page containing the target card", () => {
+test("find navigation selects the page containing the target card", () => {
   const Chat = chatHarness();
   const items = [{ id: "user-1", kind: "user", text: "inspect" }];
   for (let i = 0; i < 43; i++) items.push({ id: `tool-${i}`, kind: "tool", status: "done", title: `Tool ${i}` });
@@ -419,11 +349,6 @@ test("context-source and find navigation select the page containing the target c
   chat.jumpToTurn = () => "jumped";
   chat.expanded = new Set();
   chat.chatFind = {};
-
-  for (const [target, page] of [["tool-0", 0], ["tool-17", 1], ["tool-42", 3], ["nested-tool", 1]]) {
-    chat.openContextSource({ kind: "row", rowId: target }, {});
-    assert.equal(chat.groupPages.get(group.id) ?? 3, page, `context source ${target} lands on page ${page + 1}`);
-  }
 
   for (const [target, page] of [["tool-0", 0], ["tool-17", 1], ["tool-42", 3], ["nested-tool", 1]]) {
     const match = { itemId: target, rowId: group.id, expandKeys: [group.id, ...(target === "nested-tool" ? ["kids:tool-17", target] : [])] };
@@ -502,7 +427,7 @@ test("footer renders compact rates with context details while preserving tier an
   assert.match(textIn(tokensOnly.nodes.find((node) => node?.kind === "popover").triggerNode), /—/);
 });
 
-test("context and cache status open one per-chat usage panel with counts and source actions", () => {
+test("context and cache status open one per-chat usage panel with counts and no source list", () => {
   const { footerControls } = footerHarness();
   const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", blocked: "blocked", ansi1: "alert", popover: "popover", accent: "accent" };
   const telemetry = {
@@ -528,17 +453,14 @@ test("context and cache status open one per-chat usage panel with counts and sou
   assert.match(textIn(openPopover.contentNode), /96,000/);
   assert.match(textIn(openPopover.contentNode), /120,000/);
   assert.match(textIn(openPopover.contentNode), /this execution/i);
-  assert.match(textIn(openPopover.contentNode), /Quote Chip/);
-  assert.match(textIn(openPopover.contentNode), /Explicit attachment/);
-  assert.match(textIn(openPopover.contentNode), /Tool result/);
-  const toolSource = walkNodes(openPopover.contentNode).find((node) => node?.idValue === "context-source-tools");
-  assert.ok(toolSource?.clickHandler, "the confirmed tool source is actionable");
-  toolSource.clickHandler(null, { notify() {} });
-  assert.deepEqual(view.openedSource, { kind: "row", rowId: "tool-8" }, "clicking the tool source locates its timeline row");
+  assert.match(textIn(openPopover.contentNode.nodes.at(-1)), /^Range \/ source/);
+  assert.doesNotMatch(textIn(openPopover.contentNode), /Sources in this execution|Confirmed input sources|Source records do not describe|Quote Chip|Explicit attachment|Tool result/);
+  assert.equal(walkNodes(openPopover.contentNode).some((node) => String(node?.idValue ?? "").startsWith("context-source-")), false);
+  assert.equal(view.contextSourceReads, 0, "opening the usage panel does not read the latest prompt or tool history");
 });
 
 
-test("each quote, attachment, and tool source stays visible and opens its own timeline target", () => {
+test("the usage panel ignores prompt, Quote Chip, attachment, and tool source records", () => {
   const { footerControls } = footerHarness();
   const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", border: "border", blocked: "blocked", ansi1: "alert", popover: "popover", accent: "accent" };
   const view = footerView({
@@ -561,24 +483,9 @@ test("each quote, attachment, and tool source stays visible and opens its own ti
   collapsed.nodes.find((node) => node?.kind === "popover").openHandler(true, { notify() {} });
   const details = footerControls(view, theme, { width: 600 }).nodes.find((node) => node?.kind === "popover").contentNode;
   const detailText = textIn(details);
-  assert.match(detailText, /first quote/);
-  assert.match(detailText, /second quote/);
-  assert.match(detailText, /first\.png/);
-  assert.match(detailText, /second\.png/);
-  assert.match(detailText, /Earlier tool output/);
-  assert.match(detailText, /Latest tool output/);
-
-  const clickSource = (id) => {
-    const row = walkNodes(details).find((node) => node?.idValue === id);
-    assert.ok(row?.clickHandler, `${id} is independently actionable`);
-    row.clickHandler(null, { notify() {} });
-  };
-  clickSource("context-source-quote-2");
-  assert.deepEqual(view.openedSource, { kind: "row", rowId: "reply-12" });
-  clickSource("context-source-file-2");
-  assert.deepEqual(view.openedSource, { kind: "file", path: "/repo/second.png" });
-  clickSource("context-source-tool-1");
-  assert.deepEqual(view.openedSource, { kind: "row", rowId: "tool-early" });
+  assert.doesNotMatch(detailText, /Sources in this execution|first quote|second quote|first\.png|second\.png|Earlier tool output|Latest tool output/);
+  assert.equal(walkNodes(details).some((node) => String(node?.idValue ?? "").startsWith("context-source-")), false);
+  assert.equal(view.contextSourceReads, 0, "source records are not read when a usage panel opens");
 });
 
 test("context status stays visible at md width and the compact warning begins at 85 percent", () => {

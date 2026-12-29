@@ -47,137 +47,7 @@ function metricRow(label, value, t, id = null) {
   return id ? row.id(id) : row;
 }
 
-function contextSources(v, sent = v.contextSourceSnapshot?.()) {
-  if (!sent || sent.status === "queued") return sent?.status === "queued" ? [{
-    key: "context-source-queued",
-    label: "Current request",
-    detail: "Queued · not started",
-    source: null,
-    expandable: false,
-  }] : [];
-  const sources = [{
-    key: "context-source-prompt",
-    label: "User input",
-    detail: "Sent in this execution",
-    text: String(sent.text ?? ""),
-    source: sent.itemId ? { kind: "row", rowId: sent.itemId } : null,
-    expandable: true,
-  }];
-  const quoteRowId = (quote) => {
-    const id = String(quote?.id ?? "");
-    return id.startsWith("reply:") ? id.slice("reply:".length)
-      : id.startsWith("run:") ? `reply-${id.slice("run:".length)}` : null;
-  };
-  const quotes = sent.quotes ?? [];
-  if (quotes.length === 1) {
-    const quote = quotes[0];
-    const rowId = quoteRowId(quote);
-    sources.push({
-      key: "context-source-quotes",
-      label: "Quote Chips",
-      detail: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}`,
-      text: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}\n${quote?.text ?? ""}`,
-      source: rowId ? { kind: "row", rowId } : null,
-      expandable: true,
-    });
-  } else {
-    quotes.forEach((quote, index) => {
-      const rowId = quoteRowId(quote);
-      sources.push({
-        key: `context-source-quote-${index + 1}`,
-        label: `Quote Chip ${index + 1}`,
-        detail: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}`,
-        text: `${quote?.source ?? "Source"} · ${quote?.label ?? "quoted content"}\n${quote?.text ?? ""}`,
-        source: rowId ? { kind: "row", rowId } : null,
-        expandable: true,
-      });
-    });
-  }
-  const imagePaths = (sent.images ?? []).map((image) => typeof image === "string" ? image : image?.path)
-    .filter((path) => typeof path === "string" && path)
-    .map((path) => ({ path, file: path.split(/[\\/]/).at(-1) || path }));
-  if (imagePaths.length === 1) {
-    const image = imagePaths[0];
-    sources.push({
-      key: "context-source-files",
-      label: "Explicit attachment",
-      detail: image.file,
-      text: image.path,
-      source: { kind: "file", path: image.path },
-      expandable: false,
-    });
-  } else {
-    imagePaths.forEach((image, index) => sources.push({
-      key: `context-source-file-${index + 1}`,
-      label: `Attachment ${index + 1}`,
-      detail: image.file,
-      text: image.path,
-      source: { kind: "file", path: image.path },
-      expandable: false,
-    }));
-  }
-  const tools = sent.tools ?? [];
-  const toolRowId = (tool) => v.groupMode
-    ? (sent.itemId ? `reply-${sent.itemId}` : null)
-    : (typeof tool?.id === "string" ? tool.id : null);
-  const toolName = (tool) => tool?.title ?? tool?.name ?? tool?.tool?.name ?? tool?.tool ?? "Tool";
-  if (tools.length === 1) {
-    const tool = tools[0];
-    const rowId = toolRowId(tool);
-    sources.push({
-      key: "context-source-tools",
-      label: "Tool result",
-      detail: `1 completed · ${toolName(tool)}`,
-      source: rowId ? { kind: "row", rowId } : null,
-      expandable: false,
-    });
-  } else {
-    tools.forEach((tool, index) => {
-      const rowId = toolRowId(tool);
-      sources.push({
-        key: `context-source-tool-${index + 1}`,
-        label: "Tool result",
-        detail: toolName(tool),
-        source: rowId ? { kind: "row", rowId } : null,
-        expandable: false,
-      });
-    });
-  }
-  if (sent.pendingToolCount > 0) sources.push({
-    key: "context-source-pending-tools",
-    label: "Tool activity",
-    detail: `${sent.pendingToolCount} running · results not available yet`,
-    source: null,
-    expandable: false,
-  });
-  else if (!tools.length) sources.push({
-    key: "context-source-tools-empty",
-    label: "Tool results",
-    detail: "No completed tool results recorded",
-    source: null,
-    expandable: false,
-  });
-  return sources;
-}
-
-function contextSourceRow(v, t, source) {
-  const expanded = source.expandable && v.contextSourceExpanded?.(source.key);
-  const act = (_event, cx) => {
-    if (source.source) v.openContextSource?.(source.source, cx);
-    else if (source.expandable) v.toggleContextSource?.(source.key, cx);
-  };
-  const clickable = Boolean(source.source || source.expandable);
-  let row = h_flex().id(source.key).gap(12).px(6).py(4).rounded(5).items_center().justify_between()
-    .text_size(11.5).text_color(t.foreground)
-    .child(div().child(source.label))
-    .child(div().max_w(190).truncate().text_color(t.dim).child(source.detail));
-  if (clickable) row = row.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act);
-  return v_flex().gap(2).child(row)
-    .when(Boolean(expanded), (element) => element.child(div().id(`${source.key}-preview`).px(6).text_size(11).text_color(t.dim)
-      .child(String(source.text ?? "").length > 400 ? `${String(source.text).slice(0, 400)}…` : String(source.text ?? ""))));
-}
-
-function contextDetails(v, t, { member = null, sourceSnapshot } = {}) {
+function contextDetails(v, t, { member = null } = {}) {
   const state = member ? { model: member.modelInfo ?? (typeof member.model === "object" ? member.model : { name: member.model }), usage: member.usage, telemetry: member.telemetry }
     : v.groupMode ? {} : v.store.state;
   const usage = state.usage ?? {};
@@ -203,13 +73,18 @@ function contextDetails(v, t, { member = null, sourceSnapshot } = {}) {
   const cacheLabel = cachePct != null ? `${Math.round(cachePct)}%`
     : cacheStatus === "no_input" ? "Unavailable · no input" : "Unknown";
   const row = (label, value, id) => metricRow(label, value, t, id);
-  const sent = sourceSnapshot === undefined ? v.contextSourceSnapshot?.(member?.id) : sourceSnapshot;
-  const sources = contextSources(v, sent);
   const usageLabel = `${used == null ? "Not reported" : `${formatCount(used)} tokens`}${window == null ? "" : ` / ${formatCount(window)} tokens`}${percent == null ? "" : ` · ${Math.floor(percent)}% used`}`;
   const cacheInputs = `${typeof telemetry.cacheReadTokens === "number" ? formatCount(telemetry.cacheReadTokens) : "Not reported"} / ${typeof telemetry.effectiveInputTokens === "number" ? formatCount(telemetry.effectiveInputTokens) : "Not reported"} tokens`;
-  let panel = surface(t).id("context-details").p(10).gap(7).max_w(340).max_h(380).overflow_y_scroll()
-    .child(h_flex().items_center().justify_between().child(div().text_size(13).font_medium().text_color(t.foreground)
-      .child(member ? `${member.label} · context details` : "Context details")))
+  const contextSwitch = (contextCap?.options?.length ?? 0) > 1
+    ? div().id("context-detail-switch").cursor_pointer().px(6).py(4).rounded(5).text_size(11.5)
+      .text_color(t.accent ?? t.foreground).hover((s) => s.bg(t.hover))
+      .on_click((_event, cx) => v.control("chip:context", cx)).child("Change context window ›")
+    : null;
+  return surface(t).id("context-details").p(10).gap(7).max_w(340).max_h(380).overflow_y_scroll()
+    .child(h_flex().flex_wrap().gap(4).items_center().justify_between()
+      .child(div().text_size(13).font_medium().text_color(t.foreground)
+        .child(member ? `${member.label} · context details` : "Context details"))
+      .children([contextSwitch].filter(Boolean)))
     .child(row("Model", state.model?.name ?? state.model?.id ?? "Not reported"))
     .child(row("Context used", usageLabel))
     .child(row("Remaining", remaining == null ? "Not reported" : `${formatCount(remaining)} tokens`))
@@ -221,22 +96,7 @@ function contextDetails(v, t, { member = null, sourceSnapshot } = {}) {
     .child(row("Rate", cacheLabel))
     .child(row("Cache read / effective input", cacheInputs))
     .child(row("Cache write", typeof telemetry.cacheWriteTokens === "number" ? `${formatCount(telemetry.cacheWriteTokens)} tokens` : "Not reported"))
-    .child(row("Range / source", `${telemetry.cacheScope ?? (cachePct != null ? "This execution" : "Not reported")} · ${telemetry.cacheSource ?? "Provider Runtime telemetry"}`))
-    .child(div().h(1).my(2).bg(t.border))
-    .child(div().text_size(12).font_medium().text_color(t.foreground).child("Sources in this execution"));
-  if (sources.length) {
-    for (const source of sources) panel = panel.child(contextSourceRow(v, t, source));
-  } else {
-    panel = panel.child(div().text_size(11.5).text_color(t.dim).child("Confirmed input sources are not available for this execution."));
-  }
-  if ((contextCap?.options?.length ?? 0) > 1) {
-    panel = panel.child(div().id("context-detail-switch").cursor_pointer().px(6).py(4).rounded(5).text_size(11.5)
-      .text_color(t.accent ?? t.foreground).hover((s) => s.bg(t.hover))
-      .on_click((_event, cx) => v.control("chip:context", cx)).child("Change context window ›"));
-  }
-  panel = panel.child(div().text_size(10.5).text_color(t.dim)
-    .child("Source records do not describe what the model still retains."));
-  return panel;
+    .child(row("Range / source", `${telemetry.cacheScope ?? (cachePct != null ? "This execution" : "Not reported")} · ${telemetry.cacheSource ?? "Provider Runtime telemetry"}`));
 }
 
 // The composer footer's controls, left to right. `v` is the view (main.js).
@@ -811,7 +671,6 @@ export function groupFooter(v, t, { width }) {
   const active = roster.filter((entry) => entry.status === "open" && !entry.promoted).slice().sort(byRecentActivity);
   const targetId = v.composer?.delegationTarget?.()?.sessionId ?? null;
   const selected = active.find((entry) => entry.id === targetId) ?? active[0] ?? null;
-  const sourceSnapshot = selected && v.contextDetailsOpen ? v.contextSourceSnapshot?.(selected.id) : null;
   const { chips, overflow } = footerMembers(roster, { width });
   const shown = chips.map((chip) => chipEl(`member-chip-${chip.id}`, t, {
     tip: `${chip.label} · ${MEMBER_WORD[chip.state] ?? "Cold"}${chip.model ? ` · ${chip.model}` : ""}${chip.usage?.percent != null ? ` · ${Math.round(chip.usage.percent)}% context` : ""} · click to address`,
@@ -838,7 +697,7 @@ export function groupFooter(v, t, { width }) {
   const contextPopover = selected ? Popover.new("group-context-details").anchor("bottom_left").open(Boolean(v.contextDetailsOpen))
     .on_open_change((next, cx) => v.setContextDetailsOpen(next, cx))
     .trigger(contextTrigger)
-    .content(v.contextDetailsOpen ? contextDetails(v, t, { member: selected, sourceSnapshot }) : div()) : null;
+    .content(v.contextDetailsOpen ? contextDetails(v, t, { member: selected }) : div()) : null;
   const trigger = chipEl("members", t, { tip: "Group Members: Peek, ↗ Tab, Close, Stop, or add one", active: open })
     .child(icon("bot", 12)).when(width >= 260, (element) => element.child(open ? "Members" : overflow > 0 ? `+${overflow}` : "+"));
   return h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden()

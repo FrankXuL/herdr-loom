@@ -145,6 +145,7 @@ const theme = { foreground: "fg", muted: "muted", hover: "hover", dim: "dim", an
 
 function footer({ width, usage = null, telemetry = null, caps = { contextWindow, providerRuntime }, model = { name: "MyFlicker" }, thinking = null, serviceTier = null, switchingControl = null }) {
   const { footerControls } = footerHarness();
+  const sourceReads = [];
   const view = {
     contextDetailsOpen: false,
     store: { state: { model, thinking, serviceTier, capabilities: caps, usage, telemetry } },
@@ -152,12 +153,16 @@ function footer({ width, usage = null, telemetry = null, caps = { contextWindow,
     providerName: () => "MyFlicker",
     control: (name) => { view.lastControl = name; },
     setContextDetailsOpen(open) { this.contextDetailsOpen = Boolean(open); },
+    contextSourceSnapshot() {
+      sourceReads.push("primary");
+      return { status: "sent", itemId: "user-8", text: "inspect the patch", quotes: [], images: [], tools: [], pendingToolCount: 0 };
+    },
     visibleStatuses: () => [],
     hiddenStatuses: () => [],
     switchingControl,
   };
   const rendered = footerControls(view, theme, { width });
-  return { rendered, view };
+  return { rendered, view, sourceReads };
 }
 
 const chip = (rendered, id) => walkNodes(rendered).find((child) => child?.idValue === id);
@@ -202,11 +207,15 @@ test("the unified model pill holds window and Provider Runtime while telemetry s
   }
 });
 
-test("the context and cache summary opens a detail popover with the context-window action", () => {
+test("the context and cache summary puts the window action above cache telemetry and ends at Range / source", () => {
   const { footerControls } = footerHarness();
   const usage = { contextTokens: 200_000, contextWindow: 1_000_000, percent: 20 };
   for (const [width, tier] of [[180, "xs"], [250, "sm"], [400, "md"], [600, "full"]]) {
-    const { rendered, view } = footer({ width, usage });
+    const telemetry = {
+      cacheHitPct: 71, cacheReadTokens: 10_000, effectiveInputTokens: 12_000,
+      cacheWriteTokens: 500, cacheScope: "this execution", cacheSource: "provider telemetry",
+    };
+    const { rendered, view, sourceReads } = footer({ width, usage, telemetry });
     const popover = usagePopover(rendered);
     const context = walkNodes(popover?.triggerNode).find((node) => node?.idValue === "chip-context");
     assert.ok(context, `${tier} renders subtle context telemetry once usage arrives`);
@@ -217,9 +226,22 @@ test("the context and cache summary opens a detail popover with the context-wind
     popover.openHandler(true, { notify() {} });
     assert.equal(view.contextDetailsOpen, true, `${tier} opens the usage details popover`);
     const details = usagePopover(footerControls(view, theme, { width })).contentNode;
-    assert.match(textIn(details), /Context details/);
+    const detailText = textIn(details);
+    assert.match(detailText, /Context details/);
+    assert.match(detailText, /Context usage source/);
+    assert.match(detailText, /Provider Runtime usage/);
     const changeWindow = walkNodes(details).find((node) => node?.idValue === "context-detail-switch");
     assert.ok(changeWindow, `${tier} exposes context-window selection in the details popover`);
+    assert.equal(typeof changeWindow.clickHandler, "function", `${tier} keeps the context-window action clickable`);
+    const switchIndex = details.nodes.findIndex((node) => walkNodes(node).includes(changeWindow));
+    const cacheIndex = details.nodes.findIndex((node) => textIn(node).includes("Cache hit rate"));
+    assert.ok(switchIndex >= 0 && switchIndex < cacheIndex, `${tier} keeps the context-window action in the upper usage section`);
+    assert.match(textIn(details.nodes.at(-1)), /^Range \/ source/);
+    assert.match(textIn(details.nodes.at(-1)), /this execution · provider telemetry/i);
+    assert.equal(walkNodes(details).filter((node) => node?.height === 1).length, 1, "the cache section keeps its divider without a second source divider");
+    assert.doesNotMatch(detailText, /Sources in this execution|Confirmed input sources|Source records do not describe|User input|Tool result|Quote Chip/);
+    assert.equal(walkNodes(details).some((node) => String(node?.idValue ?? "").startsWith("context-source-")), false);
+    assert.deepEqual(sourceReads, [], `${tier} does not read per-execution input sources`);
     changeWindow.clickHandler(null, {});
     assert.equal(view.lastControl, "chip:context");
     assert.match(context.tooltipText, /\/context-window/);

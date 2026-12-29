@@ -10,6 +10,7 @@ import {
 } from "../mods/chat/send-queue.js";
 import { composeOutgoingMessage } from "../mods/chat/delegation.js";
 import { planMemberSend } from "../mods/chat/group-controller.js";
+import { rewindDraftScopeKey, RewindSessionAliases } from "../mods/chat/rewind.js";
 import * as turnEvents from "../mods/chat/turn-events.js";
 import { CHAT_TURN_SCENARIOS, scenarioUpserts } from "./helpers/chat-turn-scenarios.mjs";
 
@@ -41,9 +42,9 @@ function extractMethod(name) {
 }
 
 const mainMethods = new Function(
-  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents",
-  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "control", "close"].map(extractMethod).join(",\n")} };`,
-)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents);
+  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER",
+  `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "providerId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
+)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex");
 
 let nextViewId = 0;
 
@@ -58,7 +59,9 @@ function primaryView({ phase = "idle", steer = false, request = async () => ({ d
     primaryQueueSessionFile: null, primaryQueueBindingInitialized: false,
     sendQueue: new SendQueueCoordinator({ read: () => backing.value, write: (value) => { backing.value = value; }, createId: (prefix) => `view-${viewId}-${prefix}-${++nextId}`, now: () => nextId }),
     composer: {
-      value: "", chips: [], quotes: [],
+      value: "", chips: [], quotes: [], recoveries: [],
+      hasDraft() { return Boolean(this.value || this.chips.length || this.quotes.length); },
+      restoreDraft(draft) { this.value = draft.text ?? ""; this.chips = [...(draft.images ?? [])]; this.quotes = [...(draft.quotes ?? [])]; },
       delegationTarget: () => null,
       message() { return this.value; },
       clear() { this.value = ""; this.chips = []; this.quotes = []; },
@@ -111,6 +114,47 @@ function queueHarness() {
   });
   return { queue, get state() { return state; } };
 }
+
+test("a rewind correction stays with its native session across /new and restores when that session reopens", async () => {
+  let fileText = null;
+  const aliases = new RewindSessionAliases({
+    path: "/state/rewind-session-aliases.json",
+    io: {
+      async readFile() { return fileText; },
+      async write(_path, next, expected) {
+        if (expected !== fileText) throw Object.assign(new Error("changed"), { conflict: true });
+        fileText = next;
+      },
+    },
+  });
+  const originalKey = rewindDraftScopeKey("codex", "/sessions/original.jsonl");
+  await aliases.saveDraft(originalKey, { text: "edit the rewound turn" });
+  const view = primaryView();
+  Object.assign(view, {
+    provider: "codex", rewindAliases: aliases, rewindDraftActive: false,
+    rewindDraftSaving: Promise.resolve(), rewindDraftKey: null,
+    rewindDraftRequestedSessionFile: null, rewindDraftScopeToken: 0,
+    rewindDraftSaveToken: 0, rewindRequiresAttachments: false, rewindPending: null,
+    flash() {}, log() {},
+  });
+  const cx = sendCx();
+
+  view.syncRewindDraftScope("/sessions/original.jsonl", cx);
+  await cx.flush();
+  assert.equal(view.composer.value, "edit the rewound turn");
+  assert.equal(view.rewindDraftActive, true);
+
+  view.syncRewindDraftScope("/sessions/new.jsonl", cx);
+  await cx.flush();
+  const newKey = rewindDraftScopeKey("codex", "/sessions/new.jsonl");
+  assert.equal(view.composer.value, "");
+  assert.equal(aliases.draft(newKey), null, "the old correction is not copied into a new Codex session");
+  assert.equal(aliases.draft(originalKey).text, "edit the rewound turn");
+
+  view.syncRewindDraftScope("/sessions/original.jsonl", cx);
+  await cx.flush();
+  assert.equal(view.composer.value, "edit the rewound turn", "reopening the original native session restores its correction");
+});
 
 test("ordinary send admission sends only for an idle empty recipient; explicit send now alone can steer", () => {
   assert.equal(planSendAdmission({ busy: false, hasPending: false }), "send");

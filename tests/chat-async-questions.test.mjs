@@ -100,6 +100,7 @@ test("the timeline's real option, Other field and Submit controls send both answ
     asyncQuestions: manager, debug: { mark() {} }, composer: { value: "a draft in progress" },
     req: async (...args) => { sent.push(args); return { disposition: "queued" }; },
     flash: () => assert.fail("send should succeed"), answerAsyncQuestion,
+    guardRewindPending: () => true,
   };
   const cx = makeCx();
   const context = { t: theme, asyncQuestion: (id) => manager.get(id), answerAsyncQuestion: (...args) => view.answerAsyncQuestion(...args) };
@@ -131,7 +132,7 @@ test("two independent question events in one turn keep their controls and submis
   const second = item("c-2", [{ title: "Second?", options: ["Later"] }], "Second?\n\n- Later");
   manager.patch({ upsert: [first, second] }, "/one.jsonl");
   const sends = [], cx = makeCx();
-  const view = { asyncQuestions: manager, debug: { mark() {} }, answerAsyncQuestion, flash() {}, req: async (_op, args) => { sends.push(args); return { disposition: "started" }; } };
+  const view = { asyncQuestions: manager, debug: { mark() {} }, answerAsyncQuestion, flash() {}, guardRewindPending: () => true, req: async (_op, args) => { sends.push(args); return { disposition: "started" }; } };
   const context = { t: theme, asyncQuestion: (id) => manager.get(id), answerAsyncQuestion: (...args) => view.answerAsyncQuestion(...args) };
   find(custom(first, context), "async-c-1-q-0-0")._props.on_click[0]({}, cx);
   find(custom(first, context), "async-c-1-submit")._props.on_click[0]({}, cx);
@@ -151,7 +152,7 @@ test("rejected and later returned sends preserve the selections and allow a retr
   manager.snapshot([item()], "/one.jsonl");
   const card = manager.get("c-1");
   const cx = makeCx();
-  const view = { asyncQuestions: manager, debug: { mark() {} }, answerAsyncQuestion, flash() {}, req: async () => { throw new NotTaken("offline"); } };
+  const view = { asyncQuestions: manager, debug: { mark() {} }, answerAsyncQuestion, flash() {}, guardRewindPending: () => true, req: async () => { throw new NotTaken("offline"); } };
   const context = { t: theme, asyncQuestion: (id) => manager.get(id), answerAsyncQuestion: (...args) => view.answerAsyncQuestion(...args) };
   const render = () => custom(item(), context);
   find(render(), "async-c-1-q-0-1")._props.on_click[0]({}, cx);

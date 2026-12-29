@@ -68,6 +68,7 @@ import {
   REWIND_SESSION_ALIASES_FILE,
   RewindSessionAliases,
   codexRewindTurnId,
+  rewindDraftScopeKey,
   rewindPointRows,
   rewindKeptAnchorIds,
   rewindPreview,
@@ -380,6 +381,9 @@ export default class HerdrChat extends View {
     this.rewindPending = null;
     this.rewindDraftActive = false;
     this.rewindDraftSaving = Promise.resolve();
+    this.rewindDraftKey = null;
+    this.rewindDraftRequestedSessionFile = null;
+    this.rewindDraftScopeToken = 0;
     this.rewindBlocked = null;
     this.contextDetailsOpen = false;
     this.timeline = new Timeline("herdr-chat-timeline", uiScale);
@@ -442,7 +446,7 @@ export default class HerdrChat extends View {
       placeholder: p.mode === "group"
         ? "Message a @Group Member…"
         : `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
-      onChange: (cx) => { this.updateMenu(cx); this.persistRewindDraft(); this.debug.mark(); cx.notify(); },
+      onChange: (cx) => { this.updateMenu(cx); this.persistRewindDraft(cx); this.debug.mark(); cx.notify(); },
       onPasteOther: (cx) => this.pasteImage(cx),
       // req logs a failure. An older host has no detach_image: its chips aren't the chat's copies.
       // A Group Chat never copies an image into a primary attachment dir: the
@@ -571,7 +575,6 @@ export default class HerdrChat extends View {
     this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
     cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
     this.conn.start(cx);
-    if (!this.sub) this.restoreRewindDraft(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
     // dialog's countdown. Cheap when nothing changed (no notify).
@@ -1310,6 +1313,7 @@ export default class HerdrChat extends View {
   afterState(cx, { snapshot = false } = {}) {
     const s = this.store.state;
     const file = typeof s.sessionFile === "string" && s.sessionFile ? s.sessionFile : null;
+    if (!this.sub && file) this.syncRewindDraftScope(file, cx);
     const wasBound = this.primaryQueueBindingInitialized;
     const previousFile = this.primaryQueueSessionFile;
     this.syncPrimaryQueueScope(file);
@@ -1511,6 +1515,7 @@ export default class HerdrChat extends View {
     const hostBuiltin = Boolean(m && !images.length && cmd?.source === "builtin");
     if (!hostBuiltin) {
       const savedRewindDraft = this.rewindDraftActive;
+      const savedRewindDraftKey = this.rewindDraftKey;
       this.rewindDraftActive = false;
       let admitted = false;
       try {
@@ -1533,12 +1538,16 @@ export default class HerdrChat extends View {
         throw error;
       }
       if (savedRewindDraft) {
-        if (admitted) this.rewindAliases.clearDraft(this.chat).catch((error) => this.log(`rewind draft cleanup: ${message(error)}`));
+        if (admitted && savedRewindDraftKey) this.rewindAliases.clearDraft(savedRewindDraftKey).catch((error) => this.log(`rewind draft cleanup: ${message(error)}`));
         else this.rewindDraftActive = true;
       }
       return admitted;
     }
+    const keepRewindDraftForSessionSwitch = this.rewindDraftActive && /^(?:new|resume)$/i.test(m?.[1] ?? "");
+    const savedRewindDraftActive = this.rewindDraftActive;
+    if (keepRewindDraftForSessionSwitch) this.rewindDraftActive = false;
     this.composer.clear();
+    if (keepRewindDraftForSessionSwitch) this.rewindDraftActive = savedRewindDraftActive;
     this.timeline.toBottom();
     // A failed send's draft goes back to the composer (a rejection after the host answered `pending`
     // comes back as `editorText` instead). A send that timed out or lost the link may have gone through
@@ -2009,7 +2018,7 @@ export default class HerdrChat extends View {
     if (!this.guardRewindPending("restore a composer draft", cx)) return;
     const draft = this.composer.removeRecovery(id);
     if (!draft) return;
-    if (draft.rewindRecoveryId) this.rewindAliases.removeRecoveryDraft(this.chat, draft.rewindRecoveryId)
+    if (draft.rewindRecoveryId && this.rewindDraftKey) this.rewindAliases.removeRecoveryDraft(this.rewindDraftKey, draft.rewindRecoveryId)
       .catch((error) => this.log(`rewind recovery cleanup failed: ${message(error)}`));
     if (this.composer.hasDraft()) this.composer.addRecovery(this.composer.draft(), "saved");
     this.composer.restoreDraft(draft);
@@ -2024,7 +2033,7 @@ export default class HerdrChat extends View {
     if (!this.guardRewindPending("dismiss a composer draft", cx)) return;
     const draft = this.composer.removeRecovery(id);
     if (!draft) return;
-    if (draft.rewindRecoveryId) this.rewindAliases.removeRecoveryDraft(this.chat, draft.rewindRecoveryId)
+    if (draft.rewindRecoveryId && this.rewindDraftKey) this.rewindAliases.removeRecoveryDraft(this.rewindDraftKey, draft.rewindRecoveryId)
       .catch((error) => this.log(`rewind recovery cleanup failed: ${message(error)}`));
     for (const image of draft.images ?? []) {
       if (image.pending || this.composer.ownsChip(image)) continue;
@@ -4055,44 +4064,88 @@ export default class HerdrChat extends View {
     return false;
   }
 
-  restoreRewindDraft(cx) {
+  rewindDraftSnapshot() {
+    return {
+      text: this.composer.value,
+      requiresAttachments: this.rewindRequiresAttachments === true,
+      images: [...this.composer.chips],
+      quotes: [...(this.composer.quotes ?? [])],
+    };
+  }
+
+  syncRewindDraftScope(sessionFile, cx) {
+    const provider = this.providerId();
+    if (this.sub || provider !== "codex" || !sessionFile || this.rewindPending) return;
+    if (this.rewindDraftRequestedSessionFile === sessionFile) return;
+    this.rewindDraftRequestedSessionFile = sessionFile;
+    const token = this.rewindDraftScopeToken += 1;
     cx.spawn(async (cx) => {
       try {
         await this.rewindAliases.load();
-        const saved = this.rewindAliases.draft(this.chat);
-        if (!saved) return;
-        if (!this.composer.hasDraft()) {
-          this.rewindDraftActive = true;
-          this.rewindRequiresAttachments = saved.requiresAttachments === true;
-          this.composer.restoreDraft(saved);
-          if (this.rewindRequiresAttachments) this.flash("The restored rewind draft needs its original attachment added again", cx);
+        if (token !== this.rewindDraftScopeToken) return;
+        const canonicalFile = this.rewindAliases.resolve(provider, sessionFile);
+        const nextKey = rewindDraftScopeKey(provider, canonicalFile);
+        if (!nextKey || nextKey === this.rewindDraftKey) return;
+
+        const previousKey = this.rewindDraftKey;
+        const leavingDraft = this.rewindDraftActive ? this.rewindDraftSnapshot() : null;
+        const leavingHasContent = leavingDraft && (leavingDraft.text || leavingDraft.requiresAttachments
+          || leavingDraft.images.length || leavingDraft.quotes.length);
+        this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
+        if (previousKey && leavingHasContent) {
+          this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(previousKey, leavingDraft));
+          await this.rewindDraftSaving;
         }
-        for (const draft of saved.recoveries ?? []) {
-          if (this.composer.recoveries.some((entry) => entry.rewindRecoveryId === draft.id)) continue;
-          const recovery = this.composer.addRecovery({ ...draft, label: draft.label ?? "Before rewind" }, "saved");
-          if (recovery) recovery.rewindRecoveryId = draft.id;
+        if (token !== this.rewindDraftScopeToken) return;
+
+        const wasActive = this.rewindDraftActive;
+        this.rewindDraftActive = false;
+        this.rewindRequiresAttachments = false;
+        if (wasActive) {
+          for (const recovery of [...this.composer.recoveries]) {
+            if (recovery.rewindRecoveryId) this.composer.removeRecovery(recovery.id);
+          }
+          this.composer.clear();
         }
-        this.debug.mark();
-        cx.notify();
+        this.rewindDraftKey = nextKey;
+        this.restoreRewindDraft(nextKey, token, cx);
       } catch (error) {
+        if (token === this.rewindDraftScopeToken) this.rewindDraftRequestedSessionFile = null;
         this.flash(`rewind draft: ${message(error)}`, cx);
         cx.notify();
       }
     });
   }
 
+  restoreRewindDraft(scopeKey, token, cx) {
+    if (token !== this.rewindDraftScopeToken || scopeKey !== this.rewindDraftKey) return;
+    const saved = this.rewindAliases.draft(scopeKey);
+    if (!saved) return;
+    if (!this.composer.hasDraft()) {
+      this.rewindDraftActive = true;
+      this.rewindRequiresAttachments = saved.requiresAttachments === true;
+      this.composer.restoreDraft(saved);
+      if (this.rewindRequiresAttachments) this.flash("The restored rewind draft needs its original attachment added again", cx);
+    }
+    for (const draft of saved.recoveries ?? []) {
+      if (this.composer.recoveries.some((entry) => entry.rewindRecoveryId === draft.id)) continue;
+      const recovery = this.composer.addRecovery({ ...draft, label: draft.label ?? "Before rewind" }, "saved");
+      if (recovery) recovery.rewindRecoveryId = draft.id;
+    }
+    this.debug.mark();
+    cx.notify();
+  }
+
   persistRewindDraft(cx) {
-    if (!this.rewindDraftActive) return;
+    const scopeKey = this.rewindDraftKey;
+    if (!this.rewindDraftActive || !scopeKey) return;
     const token = this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
     cx?.timer?.after?.(250, (cx) => {
-      if (token !== this.rewindDraftSaveToken || !this.rewindDraftActive) return;
-      const draft = {
-        text: this.composer.value,
-        requiresAttachments: this.rewindRequiresAttachments === true,
-        images: [...this.composer.chips],
-        quotes: [...(this.composer.quotes ?? [])],
-      };
-      this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(this.chat, draft)).catch((error) => {
+      if (token !== this.rewindDraftSaveToken || !this.rewindDraftActive || scopeKey !== this.rewindDraftKey) return;
+      const draft = this.rewindDraftSnapshot();
+      const command = /^\/(?:new|resume)(?:\s|$)/i.test(draft.text.trim());
+      if (command) return;
+      this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(scopeKey, draft)).catch((error) => {
         this.log(`rewind draft save failed: ${message(error)}`);
         this.flash(`Could not save the rewind draft: ${message(error)}`, cx);
         cx.notify();
@@ -4110,7 +4163,9 @@ export default class HerdrChat extends View {
     const id = pending.recoveryId ?? `rewind-${hexId(8)}`;
     pending.recoveryId = id;
     const saved = { ...draft, label: draft.label ?? "Before rewind" };
-    await this.rewindAliases.saveRecoveryDraft(this.chat, id, saved);
+    const scopeKey = this.rewindDraftKey
+      ?? rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", pending.oldSessionFile));
+    await this.rewindAliases.saveRecoveryDraft(scopeKey, id, saved);
     if (!this.composer.recoveries.some((entry) => entry.rewindRecoveryId === id)) {
       const recovery = this.composer.addRecovery(saved, "saved");
       if (recovery) recovery.rewindRecoveryId = id;
@@ -4122,7 +4177,9 @@ export default class HerdrChat extends View {
     const id = pending?.recoveryId;
     if (!id) return;
     try {
-      await this.rewindAliases.removeRecoveryDraft(this.chat, id);
+      const scopeKey = this.rewindDraftKey
+        ?? rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", pending.oldSessionFile));
+      await this.rewindAliases.removeRecoveryDraft(scopeKey, id);
       const recovery = this.composer.recoveries.find((entry) => entry.rewindRecoveryId === id);
       if (recovery) this.composer.removeRecovery(recovery.id);
     } catch (error) {
@@ -4287,10 +4344,15 @@ export default class HerdrChat extends View {
     await this.delegation?.rewindPrimarySession?.(newSessionFile, new Set(pending.keptAnchorIds));
     this.primarySessionFile = newSessionFile;
     this.rewindBlocked = null;
-    this.rewindDraftActive = true;
+    this.rewindDraftScopeToken += 1;
+    this.rewindDraftRequestedSessionFile = newSessionFile;
+    this.rewindDraftKey = rewindDraftScopeKey("codex", this.rewindAliases.resolve("codex", newSessionFile));
+    this.rewindDraftSaveToken = (this.rewindDraftSaveToken ?? 0) + 1;
+    this.rewindDraftActive = false;
     this.rewindRequiresAttachments = pending.preview.requiresAttachments;
     this.composer.restoreDraft({ text: pending.preview.text, images: [], quotes: pending.preview.quotes ?? [] });
-    await this.rewindAliases.saveDraft(this.chat, {
+    this.rewindDraftActive = true;
+    await this.rewindAliases.saveDraft(this.rewindDraftKey, {
       text: pending.preview.text,
       requiresAttachments: pending.preview.requiresAttachments,
       quotes: pending.preview.quotes ?? [],

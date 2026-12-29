@@ -32,6 +32,12 @@ export function codexRewindTurnId(value) {
 const emptyAliases = () => ({ version: 1, aliases: {}, drafts: {}, rewindHistory: {} });
 const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 
+/** A correction draft belongs to one provider's canonical native conversation. */
+export function rewindDraftScopeKey(provider, sessionFile) {
+  if (typeof provider !== "string" || !provider || typeof sessionFile !== "string" || !sessionFile) return null;
+  return `session:${encodeURIComponent(provider)}:${encodeURIComponent(sessionFile)}`;
+}
+
 function normalizeComposerDraft(value) {
   const draft = isObject(value) ? value : {};
   const images = (Array.isArray(draft.images) ? draft.images : []).slice(0, 32).map((image) => {
@@ -137,7 +143,25 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       [latest]: { sourcePath: from, beforeTurnId: metadata.beforeTurnId },
     };
   }
-  return { version: 1, aliases, drafts: prev.drafts, rewindHistory };
+  const drafts = { ...prev.drafts };
+  const sourceDraftKey = rewindDraftScopeKey(provider, from);
+  const targetDraftKey = rewindDraftScopeKey(provider, latest);
+  if (sourceDraftKey && targetDraftKey && sourceDraftKey !== targetDraftKey && drafts[sourceDraftKey]) {
+    const sourceDraft = drafts[sourceDraftKey];
+    const targetDraft = drafts[targetDraftKey];
+    const recoveries = new Map();
+    for (const recovery of [...(sourceDraft.recoveries ?? []), ...(targetDraft?.recoveries ?? [])]) {
+      recoveries.set(recovery.id, recovery);
+    }
+    drafts[targetDraftKey] = {
+      ...sourceDraft,
+      ...(targetDraft ?? {}),
+      recoveries: [...recoveries.values()].slice(-16),
+      updatedAt: Math.max(sourceDraft.updatedAt ?? 0, targetDraft?.updatedAt ?? 0) || null,
+    };
+    delete drafts[sourceDraftKey];
+  }
+  return { version: 1, aliases, drafts, rewindHistory };
 }
 
 /** CAS-backed persistence shared by the Chat mod and history CLI. */

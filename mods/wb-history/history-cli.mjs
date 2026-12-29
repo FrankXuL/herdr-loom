@@ -1385,7 +1385,7 @@ async function listMyFlicker(cwd, requestedCwd, provider, { projectsRoots, paths
       if (data.cwd && !await sameCwd(data.cwd, cwd)) continue;
       if (lockCwd && !await sameCwd(lockCwd, cwd)) continue;
       if (!data.cwd && !lockCwd && target && !await sameCwd(target.metadata.cwd, cwd)) continue;
-      if ((data.cwd || lockCwd) && await isMyFlickerRewindSource(aliases, id, cwd)) continue;
+      if (await isMyFlickerRewindSource(aliases, id, cwd)) continue;
       if (sessions.has(id)) continue;
       const visible = target ? withRewindContext(target.metadata, data) : data;
       const firstMessage = trimText(visible.firstMessage, MAX_FIRST_MESSAGE);

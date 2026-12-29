@@ -1020,8 +1020,13 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
             const sourceMetadata = await Promise.all(descriptor.rewindSourceMetadata.map(async (metadata) => ({
               ...metadata,
               normalizedCwd: await normalizedCwd(metadata.cwd),
+              projectName: context.paths.myflickerProjectSlug(metadata.cwd),
             })));
-            if (actualCwd && sourceMetadata.some((metadata) => metadata.normalizedCwd === actualCwd)) continue;
+            const projectName = path.basename(path.dirname(descriptor.physicalRef ?? descriptor.sessionRef));
+            const matchesSource = actualCwd
+              ? sourceMetadata.some((metadata) => metadata.normalizedCwd === actualCwd)
+              : sourceMetadata.some((metadata) => metadata.projectName === projectName);
+            if (matchesSource) continue;
           }
           if (provider.history.driver === "myflicker-jsonl" && descriptor.physicalRef && rewindMetadata
             && record.cwd && await normalizedCwd(rewindMetadata.cwd) !== await normalizedCwd(record.cwd)) {

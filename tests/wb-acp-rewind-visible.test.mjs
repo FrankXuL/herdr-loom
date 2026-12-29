@@ -468,7 +468,6 @@ test("MyFlicker same-ID copy in another project keeps its normal search row and 
     { type: "message", role: "user", text: "OTHER_PROJECT_COPY_BODY" },
     { type: "message", role: "assistant", text: "OTHER_PROJECT_COPY_REPLY" },
   ));
-  await writeFile(path.join(otherProject, `${sourceId}.lock`), JSON.stringify({ cwd: normalizedOtherCwd }));
   await writeFile(replacementPath, jsonl(
     { type: "session", cwd: normalizedSourceCwd },
     { type: "message", role: "user", text: "LATEST_REPLACEMENT_BODY" },
@@ -490,7 +489,7 @@ test("MyFlicker same-ID copy in another project keeps its normal search row and 
   await indexSessions(options);
   const sourceSearch = await searchSessions({ ...options, cwd: sourceCwd, query: "REMOVED_SOURCE_ONLY" });
   assert.deepEqual(sourceSearch, []);
-  const copySearch = await searchSessions({ ...options, cwd: otherCwd, query: "OTHER_PROJECT_COPY_BODY" });
+  const copySearch = await searchSessions({ ...options, query: "OTHER_PROJECT_COPY_BODY" });
   assert.equal(copySearch.length, 1);
   assert.equal(copySearch[0].sessionRef, otherCopyPath);
   assert.equal(copySearch[0].title, "OTHER_PROJECT_TITLE");
@@ -508,4 +507,63 @@ test("MyFlicker same-ID copy in another project keeps its normal search row and 
     { role: "user", text: "OTHER_PROJECT_COPY_BODY" },
     { role: "assistant", text: "OTHER_PROJECT_COPY_REPLY" },
   ]);
+});
+
+test("MyFlicker pending restart hides source rows when transcript and lock omit cwd", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "wb-acp-no-cwd-home-"));
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-acp-no-cwd-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+  const cwd = path.join(home, "synthetic-workspace");
+  await mkdir(cwd);
+  const normalizedCwd = await realpath(cwd);
+  const configHome = path.join(home, "myflicker");
+  const project = path.join(configHome, ".myflicker", "projects", myflickerProjectSlug(normalizedCwd));
+  await mkdir(project, { recursive: true });
+  const sourceId = "c9ae4cccceb6a570565d782421a65d2f";
+  const replacementId = "eea8a6cdf3b25e1d154130b2f65c7158";
+  const sourceRef = path.join(home, ".local", "state", "herdr-chat", "acp", "myflicker", `${sourceId}.jsonl`);
+  const replacementRef = path.join(home, ".local", "state", "herdr-chat", "acp", "myflicker", `${replacementId}.jsonl`);
+  const sourcePath = path.join(project, `${sourceId}.jsonl`);
+  const replacementPath = path.join(project, `${replacementId}.jsonl`);
+  const rounds = Array.from({ length: 6 }, (_, index) => [
+    { type: "message", role: "user", text: `SOURCE_USER_${index + 1}` },
+    { type: "message", role: "assistant", text: `SOURCE_REPLY_${index + 1}` },
+  ]).flat();
+  const prefix = rounds.slice(0, 6).filter((row) => row.role === "user").map((row, index) => ({
+    id: `stable-${index + 1}`,
+    text: row.text,
+    reply: rounds[index * 2 + 1].text,
+  }));
+  await writeFile(sourcePath, jsonl({ type: "config", config: {} }, ...rounds));
+  await writeFile(replacementPath, jsonl({ type: "config", config: {} }, { type: "session-favorite", favorite: false }));
+  const options = { appHome, home, env: { TAKUMI_CONFIG_HOME: configHome } };
+  await writeAliases(appHome, {
+    aliases: { myflicker: { [sourceRef]: replacementRef } },
+    rewindHistory: { myflicker: { [replacementRef]: {
+      sourcePath: sourceRef,
+      sourceId,
+      replacementId,
+      mode: "context",
+      pending: true,
+      cwd: normalizedCwd,
+      prefix,
+    } } },
+  });
+
+  await indexSessions(options);
+  assert.deepEqual(await searchSessions({ ...options, query: "SOURCE_USER_6" }), []);
+  const prefixSearch = await searchSessions({ ...options, query: "SOURCE_USER_1" });
+  assert.equal(prefixSearch.length, 1);
+  assert.equal(prefixSearch[0].sessionRef, replacementRef);
+
+  const listed = await listSessions({ ...options, cwd, provider: "myflicker" });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].sessionRef, replacementRef);
+  assert.equal(listed[0].messageCount, 6);
+  const oldEntryPreview = await previewSession({ ...options, provider: "myflicker", ref: sourcePath, turns: 30 });
+  assert.equal(oldEntryPreview.turns.length, 6);
+  assert.equal(oldEntryPreview.turns[0].text, "SOURCE_USER_1");
 });

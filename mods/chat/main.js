@@ -1462,6 +1462,7 @@ export default class HerdrChat extends View {
         this.flash("Use /rewind on its own, without attachments or Quote Chips", cx);
         return false;
       }
+      if (this.rewindBlocked) return this.retryBlockedRewind(cx);
       return this.openRewindPicker(cx, this.composer.draft());
     }
     const localCommand = /^\/(\S+)/.exec(this.composer.value.trim())?.[1];
@@ -3016,6 +3017,10 @@ export default class HerdrChat extends View {
   }
 
   pendingQueueControl(op, itemId, cx, expectedRunId = null) {
+    if (["now", "retry", "continue"].includes(op) && this.rewindBlocked) {
+      this.flash(`The ${this.providerName()} history is blocked. Use /rewind to retry history verification first.`, cx);
+      return;
+    }
     if (["now", "retry", "continue"].includes(op) && !this.guardRewindPending("send queued messages", cx)) return;
     const row = this.sendQueue.all().find((entry) => entry.item.id === itemId);
     if (!row || !this.queueRecipientVisible(row.recipientId)) return;
@@ -4098,9 +4103,44 @@ export default class HerdrChat extends View {
   }
 
   guardRewindPending(action, cx) {
+    if (this.rewindBlocked) {
+      this.flash(`The ${this.providerName()} history is blocked. Use /rewind to retry history verification before you ${action}.`, cx);
+      return false;
+    }
     if (!this.rewindPending) return true;
     this.flash(`Wait until the ${this.providerName()} rewind finishes before you ${action}`, cx);
     return false;
+  }
+
+  retryBlockedRewind(cx) {
+    const blocked = this.rewindBlocked;
+    if (!blocked || blocked.checking) return false;
+    blocked.checking = true;
+    cx.spawn(async (cx) => {
+      try {
+        await this.req("switch_session", { path: blocked.sessionFile }, cx, { timeout: 90_000 });
+        const ids = await this.loadRewindTurnIds(cx, this.rewindProviderId());
+        if (this.sameRewindTurnIds(ids, blocked.pending.expectedTurnIds)) {
+          await this.finishRewind(blocked.pending, this.store.state.sessionFile ?? blocked.pending.newSessionFile ?? blocked.sessionFile, cx);
+          return;
+        }
+        if (this.sameRewindTurnIds(ids, blocked.pending.snapshotTurnIds)) {
+          await this.removePreviousRewindDraft(blocked.pending);
+          this.rewindBlocked = null;
+          this.cancelRewindPending(blocked.pending);
+          this.flash(`${this.providerName()} history is back at its original cut. The rewind was not applied; your draft is still available.`, cx);
+          return;
+        }
+        this.flash(`${this.providerName()} history is still blocked because neither the original nor selected cut could be verified.`, cx);
+      } catch (error) {
+        this.flash(`${this.providerName()} history is still blocked. Use /rewind to retry history verification. ${message(error)}`, cx);
+      } finally {
+        blocked.checking = false;
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+    return true;
   }
 
   // The three Loom wrappers share one protocol shape. A provider must opt in
@@ -4348,6 +4388,7 @@ export default class HerdrChat extends View {
   }
 
   openRewindPicker(cx, draft = this.composer.draft(), sourceItem = null) {
+    if (this.rewindBlocked) return this.retryBlockedRewind(cx);
     if (this.rewindPending) return this.flash(`A ${this.providerName()} rewind is already in progress`, cx);
     if (sourceItem && !this.canRewindItem(sourceItem)) return false;
     const reason = this.rewindUnavailableReason();
@@ -4794,12 +4835,20 @@ export default class HerdrChat extends View {
         } catch (reloadError) {
           this.log(`rewind verification failed: ${message(reloadError)}`);
         }
-        this.rewindBlocked = { sessionFile: pending.oldSessionFile, at: Date.now() };
-        this.rewindDraftActive = true;
         const attachments = pending.attachmentRestore;
+        this.rewindBlocked = {
+          sessionFile: pending.oldSessionFile,
+          expectedTurnIds: pending.expectedTurnIds,
+          preview: pending.preview,
+          images: attachments?.images ?? [],
+          requiresAttachments: attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments),
+          pending,
+          at: Date.now(),
+        };
+        this.rewindDraftActive = true;
         this.rewindRequiresAttachments = attachments?.missing > 0 || (!attachments && pending.preview.requiresAttachments);
         this.composer.restoreDraft({ text: pending.preview.text, images: attachments?.images ?? [], quotes: pending.preview.quotes ?? [] });
-        this.rewindPending = null;
+        pending.status = "blocked";
         this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked until the session is reloaded. ${detail}`, cx);
         this.debug.mark();
         cx.notify();

@@ -148,7 +148,7 @@ function timeline(turns = 6) {
   }).flat();
 }
 
-function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null, attachFailures = [] } = {}) {
+function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", savedDraft = null, quotePrompt = null, dropControlReply = false, switchFailures = 0, sessionFile = "/sessions/original.jsonl", nextSessionFile = null, provider = "codex", capabilities = null, commands = [], replacementHistory = null, reboundRecipient = null, attachFailures = [] } = {}) {
   const activeCapabilities = capabilities ?? (provider === "codex" ? { codexRewind: true } : {});
   const listControl = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", `${provider}-rewind`);
   const controlPrefix = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", `${provider}-rewind`);
@@ -198,6 +198,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
   let persistedDraft = savedDraft;
   const queue = {
     state: { items: queueItems, paused: null, active: null, editing: null },
+    all() { return this.state.items.map((item) => ({ recipientId: "primary:c-rewind-test", item, active: null })); },
     stateFor() { return this.state; },
     pause(_recipient, kind, reason) {
       if (this.state.paused) return false;
@@ -269,6 +270,7 @@ function fixture({ queueItems = [], initialTurns = 6, initialText = "/rewind", s
         return { path: `/attached/${String(args.path).split("/").at(-1)}`, size: { w: 800, h: 600 } };
       }
       if (op === "switch_session") {
+        if (switchFailures > 0) { switchFailures--; throw new Error("history reload disconnected"); }
         const kept = activePoints.length;
         data.items = timeline(kept);
         if (nextSessionFile) data.state.sessionFile = nextSessionFile;
@@ -519,6 +521,35 @@ test("a lost control reply is resolved by rereading Codex history without applyi
     "recovering a dropped reply never reissues the native cut control");
   assert.equal(h.admissions.length, 0, "recovery does not send the restored prompt");
   assert.match(h.flashes.at(-1), /Rewind recovered after reload/);
+});
+
+test("a blocked rewind can only verify the applied cut and keeps queued sends paused", async () => {
+  const queued = { id: "queued-after-rewind", text: "send after verification" };
+  const h = fixture({ queueItems: [queued], switchFailures: 2 });
+  h.chat.send(h.cx);
+  await h.settle();
+  h.chat.picker.choose(2, h.cx, { via: "click" });
+  h.chat.picker.choose(0, h.cx, { via: "click" });
+  await h.settle();
+  assert.ok(h.chat.rewindBlocked);
+  const appliesBefore = h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length;
+  h.chat.pendingQueueControl("continue", queued.id, h.cx);
+  h.chat.pendingQueueControl("now", queued.id, h.cx);
+  h.composer.set("a direct message must wait");
+  h.chat.send(h.cx);
+  assert.equal(h.admissions.length, 0);
+  h.composer.set("/rewind");
+  h.chat.send(h.cx);
+  await h.settle();
+  assert.equal(h.chat.rewindBlocked, null);
+  assert.equal(h.chat.rewindPending, null);
+  assert.equal(h.composer.value, "Continue");
+  assert.equal(h.savedDraft().text, "Continue", "verified recovery persists the selected editable draft");
+  assert.equal(h.queue.state.paused?.status, "rewind");
+  assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, appliesBefore,
+    "/rewind retries history verification without reapplying the cut");
+  assert.equal(h.admissions.length, 0);
+  assert.equal(h.requests.filter(({ op, args }) => op === "send" && String(args?.text ?? "").startsWith(CODEX_REWIND_CONTROL_PREFIX)).length, 1);
 });
 
 test("ordinary send, queued Send now, and Continue are blocked while rewind is awaiting confirmation", async () => {

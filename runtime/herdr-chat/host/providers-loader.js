@@ -136,8 +136,8 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
           }
           if (provider.id === "pi") return enhancePiRewindAdapter(adapter);
           if (provider.id === "agy") {
-            enhanceAgyRewindAdapter(adapter);
             const enhanced = enhanceAgyAdapter(adapter);
+            enhanceAgyRewindAdapter(enhanced);
             return enhanceAcpRewindAdapter(enhanced, {
               provider: "agy",
               stateFile: rewindAliasesFile,

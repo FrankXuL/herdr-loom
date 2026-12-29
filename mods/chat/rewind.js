@@ -176,6 +176,7 @@ function normalizeAliases(value) {
         ...(typeof entry.pending === "boolean" ? { pending: entry.pending } : {}),
         ...(mode ? { mode } : {}),
         ...(typeof entry.cwd === "string" && entry.cwd ? { cwd: entry.cwd } : {}),
+        ...(typeof entry.projectDir === "string" && entry.projectDir ? { projectDir: entry.projectDir } : {}),
         ...(Array.isArray(entry.prefix) ? { prefix: cleanContextPrefix(entry.prefix) } : {}),
       };
     }
@@ -205,7 +206,20 @@ function myflickerSessionReference(value) {
   return null;
 }
 
-function myflickerReplacementId(state, sessionId) {
+function myflickerProjectDirectory(value) {
+  if (typeof value !== "string" || !value) return null;
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
+  const separator = normalized.lastIndexOf("/");
+  return separator < 0 ? "" : normalized.slice(0, separator);
+}
+
+function normalizedProjectDirectory(value) {
+  return typeof value === "string" && value
+    ? value.replace(/\\/g, "/").replace(/\/+$/, "")
+    : null;
+}
+
+function myflickerReplacementId(state, sessionId, sourceDirectory) {
   const history = state?.version === 1 && isObject(state.rewindHistory)
     ? state.rewindHistory.myflicker
     : null;
@@ -216,6 +230,8 @@ function myflickerReplacementId(state, sessionId) {
       || metadata.sourceId !== sessionId) continue;
     if (myflickerSessionReference(metadata.sourcePath)?.id !== metadata.sourceId
       || myflickerSessionReference(newRef)?.id !== metadata.replacementId) continue;
+    const projectDir = normalizedProjectDirectory(metadata.projectDir);
+    if (projectDir && normalizedProjectDirectory(sourceDirectory) !== projectDir) continue;
     return metadata.replacementId;
   }
   return null;
@@ -240,7 +256,7 @@ export function resolveRewindSession(state, provider, reference) {
   for (let i = 0; i < 100; i++) {
     const identity = providerId === "myflicker" ? myflickerSessionReference(current) : null;
     if (identity?.kind === "physical") {
-      const replacementId = myflickerReplacementId(state, identity.id);
+      const replacementId = myflickerReplacementId(state, identity.id, myflickerProjectDirectory(current));
       if (replacementId && replacementId !== identity.id) {
         const nextReference = replaceMyflickerReferenceId(current, identity, replacementId);
         if (seen.has(nextReference)) break;
@@ -264,7 +280,7 @@ export function resolveRewindSession(state, provider, reference) {
       continue;
     }
     if (providerId !== "myflicker") break;
-    const replacementId = identity && myflickerReplacementId(state, identity.id);
+    const replacementId = identity && myflickerReplacementId(state, identity.id, myflickerProjectDirectory(current));
     if (!identity || !replacementId || replacementId === identity.id) break;
     const nextReference = replaceMyflickerReferenceId(current, identity, replacementId);
     if (seen.has(nextReference)) break;
@@ -306,6 +322,7 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       ...(typeof metadata.pending === "boolean" ? { pending: metadata.pending } : {}),
       ...(metadata.mode === "exact" || metadata.mode === "context" ? { mode: metadata.mode } : {}),
       ...(typeof metadata.cwd === "string" && metadata.cwd ? { cwd: metadata.cwd } : {}),
+      ...(typeof metadata.projectDir === "string" && metadata.projectDir ? { projectDir: metadata.projectDir } : {}),
       ...(Array.isArray(metadata.prefix) ? { prefix: cleanContextPrefix(metadata.prefix) } : {}),
     };
     rewindHistory[provider] = { ...(rewindHistory[provider] ?? {}), [latest]: entry };

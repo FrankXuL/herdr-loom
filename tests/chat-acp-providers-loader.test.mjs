@@ -6,6 +6,101 @@ import path from "node:path";
 import test from "node:test";
 
 import { appHomeFromArgs, loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
+import { acpRewindApplyPrefix, acpRewindListControl } from "../runtime/herdr-chat/host/acp-rewind.js";
+
+class LoaderReplayMapper {
+  constructor() {
+    this.user = "";
+    this.reply = "";
+  }
+  onUpdate(update) {
+    const value = typeof update?.content?.text === "string" ? update.content.text : "";
+    if (update?.sessionUpdate === "user_message_chunk") this.user += value;
+    if (update?.sessionUpdate === "agent_message_chunk") this.reply += value;
+    return [];
+  }
+  finishTurn() {
+    return [
+      ...(this.user ? [{ type: "user_message", text: this.user, images: 0, source: "composer" }] : []),
+      ...(this.reply ? [{ type: "assistant_end", content: [{ type: "text", text: this.reply }], stopReason: "stop" }] : []),
+    ];
+  }
+}
+
+test("provider loader keeps staged Agy fork reload updates visible to rewind verification", async (t) => {
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "herdr-agy-rewind-loader-"));
+  t.after(() => rm(appHome, { recursive: true, force: true }));
+  const calls = [];
+  let adapter;
+  const process = {
+    exited: false,
+    async request(method, params) {
+      calls.push({ method, params });
+      if (method === "initialize") {
+        return { agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } };
+      }
+      if (method === "session/fork") return { sessionId: "verified-child-session" };
+      if (method === "session/load") {
+        const sid = params.sessionId;
+        const updates = [
+          ["user_message_chunk", { type: "text", text: "first request" }],
+          ["agent_message_chunk", { type: "text", text: "first answer" }, "step-1"],
+        ];
+        for (const [sessionUpdate, content, messageId] of updates) {
+          adapter.onNotification("session/update", { sessionId: sid, update: { sessionUpdate, content, ...(messageId ? { messageId } : {}) } });
+        }
+        return { sessionId: sid, title: "verified fork" };
+      }
+      return {};
+    },
+    notify() {},
+  };
+  const { agy } = await loadProviderFactories({
+    appHome,
+    nativeHooks: {
+      agy: {
+        create: (opts) => {
+          adapter = {
+            ...opts,
+            id: "agy",
+            name: "Antigravity",
+            sessionId: "source-session",
+            proc: process,
+            mapper: new LoaderReplayMapper(),
+            loadedHistory: [],
+            activePrompt: false,
+            aborting: false,
+            asks: new Map(),
+            modelRef: () => "agy/synthetic",
+            async prompt() { return { disposition: "started" }; },
+            onNotification() {},
+            emit() {},
+          };
+          return adapter;
+        },
+        tuiSession: () => ({}),
+      },
+    },
+  });
+  const native = agy.create({ cwd: "/synthetic/workspace", args: [], command: "agy" });
+  await process.request("initialize", {});
+  const notify = (sessionId, sessionUpdate, content, messageId) => native.onNotification("session/update", {
+    sessionId,
+    update: { sessionUpdate, content, ...(messageId ? { messageId } : {}) },
+  });
+  notify("source-session", "user_message_chunk", { type: "text", text: "first request" });
+  notify("source-session", "agent_message_chunk", { type: "text", text: "first answer" }, "step-1");
+  notify("source-session", "user_message_chunk", { type: "text", text: "second request" });
+  notify("source-session", "agent_message_chunk", { type: "text", text: "second answer" }, "step-3");
+
+  await native.prompt({ text: acpRewindListControl("agy"), images: [] });
+  const rows = await native.forkPoints();
+  assert.equal(rows.length, 2);
+  await assert.doesNotReject(native.prompt({ text: `${acpRewindApplyPrefix("agy")}${rows[1].id}`, images: [] }));
+
+  assert.equal(native.sessionId, "verified-child-session");
+  assert.deepEqual(calls.filter((call) => call.method === "session/load").map((call) => call.params.sessionId), ["verified-child-session"]);
+});
 
 test("reads app-home only from host arguments before the provider separator", () => {
   assert.equal(appHomeFromArgs(["serve", "--app-home", "/host/home", "--", "--app-home", "/provider/home"]), "/host/home");

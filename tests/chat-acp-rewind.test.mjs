@@ -10,7 +10,7 @@ import {
   rewindDraftScopeKey,
   stripRewindContext,
 } from "../mods/chat/rewind.js";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { myflickerProjectSlug, myflickerSessionFile } from "../runtime/providers/history-paths.mjs";
@@ -66,6 +66,83 @@ test("MyFlicker ACP list control returns encoded native point rows without sendi
   ]);
   assert.deepEqual(state.sent, []);
   assert.equal(state.adapter.capabilities.myflickerRewind, true);
+});
+
+test("Host alias routing reloads the replacement from the old ref and overlays its context prefix", async () => {
+  const sourceRef = "/acp/source-session.jsonl";
+  const replacementRef = "/acp/replacement-session.jsonl";
+  const rejectedRef = "/acp/rejected-session.jsonl";
+  const sourcePathToLatest = new Map([[sourceRef, replacementRef], [rejectedRef, sourceRef]]);
+  const prefix = [
+    { id: "before-one", text: "prior request", reply: "prior answer" },
+    { id: "before-two", text: "unfinished prior request", reply: "" },
+  ];
+  const historyByRef = new Map([[replacementRef, [
+    { type: "user_message", text: "manual correction", images: 0, source: "composer" },
+    { type: "assistant_end", content: [{ type: "text", text: "new answer" }], stopReason: "stop" },
+  ]]]);
+  const aliases = {
+    async load() {},
+    resolve(_provider, reference) {
+      let current = reference;
+      for (let index = 0; index < 5; index += 1) {
+        const next = sourcePathToLatest.get(current);
+        if (!next || next === current) break;
+        current = next;
+      }
+      return current;
+    },
+    resolvedHistory(_provider, reference) {
+      return this.resolve("myflicker", reference) === replacementRef ? { mode: "context", prefix } : null;
+    },
+  };
+  const calls = [];
+  const adapter = {
+    id: "myflicker",
+    sessionId: null,
+    loadedHistory: [],
+    opts: { cwd: "/workspace/project" },
+    capabilities: { fork: false },
+    acpRewind: { async listPoints(sessionId) {
+      calls.push(["points", sessionId]);
+      return [{ id: "correction-id", text: "manual correction", reply: "new answer", exact: false }];
+    } },
+    sessionRef(id) { return `/acp/${id}.jsonl`; },
+    async start(session) {
+      calls.push(["start", session]);
+      this.sessionId = "replacement-session";
+      this.loadedHistory = historyByRef.get(replacementRef) ?? [];
+      return { streaming: false, hasHistory: this.loadedHistory.length > 0 };
+    },
+    async switchSession(reference) {
+      calls.push(["switch", reference]);
+      this.sessionId = reference.split("/").at(-1).replace(/\.jsonl$/, "");
+      this.loadedHistory = historyByRef.get(reference) ?? [];
+    },
+    async history() { return this.loadedHistory; },
+    sessions: { async list() { return [
+      { path: sourceRef, name: "old" },
+      { path: replacementRef, name: "replacement" },
+      { path: rejectedRef, name: "unverified" },
+      { path: "/acp/other-session.jsonl", name: "other" },
+    ]; } },
+    async prompt() { return { disposition: "started" }; },
+    emit() {},
+  };
+  enhanceAcpRewindAdapter(adapter, { provider: "myflicker", helpers: helpers(), aliasStore: aliases });
+
+  await adapter.start(sourceRef, {});
+  assert.deepEqual(calls.find(([kind]) => kind === "start"), ["start", replacementRef]);
+  await adapter.switchSession(sourceRef);
+  assert.deepEqual(calls.find(([kind]) => kind === "switch"), ["switch", replacementRef]);
+  const history = await adapter.history();
+  assert.deepEqual(history.filter((event) => event.type === "user_message").map((event) => event.text), ["prior request", "unfinished prior request", "manual correction"]);
+  assert.deepEqual(history.filter((event) => event.type === "assistant_end").map((event) => event.content[0].text), ["prior answer", "new answer"]);
+
+  await adapter.prompt({ id: "list", text: LIST, images: [] });
+  const rows = await adapter.forkPoints();
+  assert.deepEqual(rows.map((row) => decodeRewindPointText(row.text).text), ["prior request", "unfinished prior request", "manual correction"]);
+  assert.deepEqual((await adapter.sessions.list()).map((session) => session.path), [replacementRef, "/acp/other-session.jsonl"]);
 });
 
 test("a normal message bypasses rewind control and keeps the original ACP prompt", async () => {
@@ -376,6 +453,8 @@ test("MyFlicker factory persists a context rebuild and restores its one-time ref
   const sourceSessionId = "native-reload-source";
   const replacementSessionId = "native-reload-replacement";
   const sourceTranscript = myflickerSessionFile(cwd, sourceSessionId, { configHome });
+  const replacementTranscript = myflickerSessionFile(cwd, replacementSessionId, { configHome });
+  const replacementTurns = [];
   await mkdir(dirname(sourceTranscript), { recursive: true });
   await writeFile(sourceTranscript, [
     JSON.stringify({ type: "message", role: "user", id: "native-turn-1", uuid: "native-turn-1", content: "prior user request" }),
@@ -392,8 +471,26 @@ test("MyFlicker factory persists a context rebuild and restores its one-time ref
       async request(method, params) {
         calls.push({ method, params });
         if (method === "session/new") return { sessionId: replacementSessionId };
-        if (method === "session/load") return { sessionId: params.sessionId };
-        if (method === "session/prompt") return { stopReason: "end_turn" };
+        if (method === "session/load") {
+          if (params.sessionId === replacementSessionId) for (const turn of replacementTurns) {
+            adapter.onNotification("session/update", { sessionId: replacementSessionId, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: turn.user } } });
+            adapter.onNotification("session/update", { sessionId: replacementSessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: turn.reply }, messageId: turn.id } });
+          }
+          return { sessionId: params.sessionId };
+        }
+        if (method === "session/prompt") {
+          const text = String(params.prompt?.[0]?.text ?? "");
+          const turn = { id: `replacement-answer-${replacementTurns.length + 1}`, user: stripRewindContext(text), reply: `reply ${replacementTurns.length + 1}` };
+          replacementTurns.push(turn);
+          await mkdir(dirname(replacementTranscript), { recursive: true });
+          await appendFile(replacementTranscript, [
+            JSON.stringify({ type: "message", role: "user", id: `replacement-user-${replacementTurns.length}`, uuid: `replacement-user-${replacementTurns.length}`, content: turn.user }),
+            JSON.stringify({ type: "message", role: "assistant", id: turn.id, content: [{ type: "text", text: turn.reply }] }),
+          ].join("\n") + "\n");
+          adapter.onNotification("session/update", { sessionId: replacementSessionId, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: turn.user } } });
+          adapter.onNotification("session/update", { sessionId: replacementSessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: turn.reply }, messageId: turn.id } });
+          return { stopReason: "end_turn" };
+        }
         return {};
       },
       notify() {},
@@ -422,17 +519,41 @@ test("MyFlicker factory persists a context rebuild and restores its one-time ref
   assert.deepEqual(beforeRestart.rewindHistory.myflicker[replacementRef].prefix, [
     { id: "native-turn-1", text: "prior user request", reply: "prior final answer" },
   ]);
+  assert.equal(beforeRestart.rewindHistory.myflicker[replacementRef].projectDir, dirname(replacementTranscript));
   assert.equal(beforeRestart.drafts[rewindDraftScopeKey("myflicker", replacementRef)].text, "selected request");
+
+  await first.switchSession(sourceRef);
+  assert.equal(first.sessionId, replacementSessionId, "View's immediate refresh of the old ref opens the replacement");
+  assert.deepEqual((await first.history()).filter((event) => event.type === "user_message").map((event) => event.text), ["prior user request"]);
+  await first.prompt({ id: "rewind-list-after-refresh", text: LIST, images: [] });
+  assert.deepEqual((await first.forkPoints()).map((point) => decodeRewindPointText(point.text).text), ["prior user request"]);
 
   const restarted = createAdapter();
   const restartedCalls = [];
   const restartedEvents = [];
   attachProcess(restarted, restartedCalls, restartedEvents);
-  await restarted.switchSession(restarted.sessionRef(replacementSessionId));
+  await restarted.switchSession(sourceRef);
+  assert.deepEqual((await restarted.history()).filter((event) => event.type === "user_message").map((event) => event.text), ["prior user request"]);
+  await restarted.prompt({ id: "rewind-list-after-restart", text: LIST, images: [] });
+  assert.deepEqual((await restarted.forkPoints()).map((point) => decodeRewindPointText(point.text).text), ["prior user request"]);
+  assert.equal(restartedCalls.some((call) => call.method === "session/prompt"), false, "restart list does not issue a provider prompt");
   const correction = "after restart correction";
   assert.deepEqual(await restarted.prompt({ id: "restart-correction", text: correction, images: [] }), { disposition: "started" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(await restarted.prompt({ id: "next-turn", text: "ordinary follow-up", images: [] }), { disposition: "started" });
+
+  const afterCorrectionRestart = createAdapter();
+  const afterCorrectionCalls = [];
+  const afterCorrectionEvents = [];
+  attachProcess(afterCorrectionRestart, afterCorrectionCalls, afterCorrectionEvents);
+  await afterCorrectionRestart.switchSession(sourceRef);
+  const fullHistory = await afterCorrectionRestart.history();
+  assert.deepEqual(fullHistory.filter((event) => event.type === "user_message").map((event) => event.text), [
+    "prior user request", "after restart correction", "ordinary follow-up",
+  ]);
+  assert.deepEqual(fullHistory.filter((event) => event.type === "assistant_end").map((event) => event.content[0].text), [
+    "prior final answer", "reply 1", "reply 2",
+  ]);
 
   const sent = restartedCalls.filter((call) => call.method === "session/prompt").map((call) => call.params.prompt[0].text);
   const expectedReference = rewindContextPreview([{ id: "native-turn-1", text: "prior user request", reply: "prior final answer" }]).reference;

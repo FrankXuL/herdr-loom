@@ -10,6 +10,7 @@ import {
   rewindPointRows,
   rewindPointTimestampMs,
   rewindPreview,
+  resolveRewindSession,
 } from "../mods/chat/rewind.js";
 
 function store() {
@@ -111,6 +112,45 @@ test("a staged exact replacement alias can roll back after a provider commit rac
   assert.deepEqual(restoredDraft.quotes, []);
   assert.deepEqual(restoredDraft.recoveries, []);
   assert.equal(aliases.draft(rewindDraftScopeKey("agy", replacementPath)), null);
+});
+
+test("MyFlicker physical ID rewrites stay in their recorded project while explicit and legacy aliases still resolve", () => {
+  const sourceOne = "/takumi/projects/project-one/shared-id.jsonl";
+  const sourceTwo = "/takumi/projects/project-two/shared-id.jsonl";
+  const replacementTwo = "/takumi/projects/project-two/replacement-id.jsonl";
+  const sourceTwoRef = "/home/user/.local/state/herdr-chat/acp/myflicker/shared-id.jsonl";
+  const replacementTwoRef = "/home/user/.local/state/herdr-chat/acp/myflicker/replacement-id.jsonl";
+  const explicitSource = "/takumi/projects/project-one/explicit-source.jsonl";
+  const explicitReplacement = "/takumi/projects/project-one/explicit-replacement.jsonl";
+  const legacySource = "/takumi/projects/project-three/legacy-id.jsonl";
+  const legacyReplacement = "/takumi/projects/project-three/legacy-replacement.jsonl";
+  const state = {
+    version: 1,
+    aliases: { myflicker: { [explicitSource]: explicitReplacement } },
+    drafts: {},
+    rewindHistory: { myflicker: {
+      [replacementTwoRef]: {
+        sourcePath: sourceTwoRef,
+        sourceId: "shared-id",
+        replacementId: "replacement-id",
+        beforeTurnId: "selected-turn",
+        mode: "context",
+        projectDir: "/takumi/projects/project-two",
+      },
+      [legacyReplacement]: {
+        sourcePath: legacySource,
+        sourceId: "legacy-id",
+        replacementId: "legacy-replacement",
+        beforeTurnId: "selected-turn",
+        mode: "context",
+      },
+    } },
+  };
+
+  assert.equal(resolveRewindSession(state, "myflicker", sourceTwo), replacementTwo);
+  assert.equal(resolveRewindSession(state, "myflicker", sourceOne), sourceOne, "same basename in another project is untouched");
+  assert.equal(resolveRewindSession(state, "myflicker", explicitSource), explicitReplacement, "explicit path alias keeps its behavior");
+  assert.equal(resolveRewindSession(state, "myflicker", legacySource), legacyReplacement, "old metadata without projectDir remains readable");
 });
 
 test("rewind image markers are provider-specific and keep the Codex default signature", () => {

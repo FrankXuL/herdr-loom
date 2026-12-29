@@ -965,6 +965,10 @@ export const myflickerAcpExtension = {
     stateFor(adapter).listUnsupported = true;
     return localSessionRows(adapter, scope === "cwd" ? "cwd" : "all");
   },
+
+  async rewindProjectDir(adapter, sessionId) {
+    return dirname(await localTranscriptFile(adapter, sessionId));
+  },
 };
 
 /** Return the extension hooks for a provider, or null when none apply. */

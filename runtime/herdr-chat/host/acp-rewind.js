@@ -111,6 +111,10 @@ export function enhanceAcpRewindAdapter(adapter, {
   if (!adapter || typeof adapter.prompt !== "function" || !["agy", "myflicker"].includes(provider)) return adapter;
   if (adapter.herdrAcpRewind) return adapter;
   const originalPrompt = adapter.prompt.bind(adapter);
+  const originalStart = typeof adapter.start === "function" ? adapter.start.bind(adapter) : null;
+  const originalSwitchSession = typeof adapter.switchSession === "function" ? adapter.switchSession.bind(adapter) : null;
+  const originalHistory = typeof adapter.history === "function" ? adapter.history.bind(adapter) : null;
+  const originalSessionList = typeof adapter.sessions?.list === "function" ? adapter.sessions.list.bind(adapter.sessions) : null;
   const originalForkPoints = typeof adapter.forkPoints === "function" ? adapter.forkPoints.bind(adapter) : null;
   const originalFork = typeof adapter.fork === "function" ? adapter.fork.bind(adapter) : null;
   let selected = new Map();
@@ -148,7 +152,8 @@ export function enhanceAcpRewindAdapter(adapter, {
       : await extensionList.call(adapter.extension, adapter, sourceSessionId);
     if (adapter.sessionId !== sourceSessionId) throw categoryError("stale-target", "The provider session changed while loading rewind points");
     if (!Array.isArray(points)) throw categoryError("provider-error", "The provider returned invalid rewind points");
-    return { sourceSessionId, points };
+    const prefix = await contextPrefixFor(sourceSessionId);
+    return { sourceSessionId, points: [...prefix, ...points] };
   }
   adapter.forkPoints = async function forkPointsForAcpRewind() {
     if (listingUntil < Date.now()) {
@@ -213,12 +218,31 @@ export function enhanceAcpRewindAdapter(adapter, {
       || (typeof adapter.sessionRef === "function" ? adapter.sessionRef(sessionId) : null)
       || sessionId;
   }
+  async function historyEntryFor(sessionId) {
+    if (!aliasStore && (typeof stateFile !== "string" || !stateFile)) {
+      return { store: null, reference: referenceFor(adapter, sessionId), entry: null };
+    }
+    const store = await aliases();
+    if (typeof store.load === "function") await store.load();
+    const reference = referenceFor(adapter, sessionId);
+    const entry = typeof store.resolvedHistory === "function" ? store.resolvedHistory(provider, reference) : null;
+    return { store, reference, entry };
+  }
+  async function contextPrefixFor(sessionId) {
+    if (typeof sessionId !== "string" || !sessionId) return [];
+    const { entry } = await historyEntryFor(sessionId);
+    return entry?.mode === "context" && Array.isArray(entry.prefix) ? entry.prefix : [];
+  }
   async function saveReplacement({ sourceSessionId, sourceRef, replacementSessionId, replacementRef, stableId, mode, prefix, point, pending = false }, { reversible = false } = {}) {
     const store = await aliases();
     if (typeof store.load === "function") await store.load();
+    const projectDir = provider === "myflicker" && typeof adapter.extension?.rewindProjectDir === "function"
+      ? await adapter.extension.rewindProjectDir(adapter, replacementSessionId)
+      : undefined;
     const metadata = {
       mode,
       cwd: typeof adapter.opts?.cwd === "string" ? adapter.opts.cwd : undefined,
+      ...(typeof projectDir === "string" && projectDir ? { projectDir } : {}),
       sourceId: sourceSessionId,
       replacementId: replacementSessionId,
       beforeTurnId: stableId,
@@ -303,6 +327,7 @@ export function enhanceAcpRewindAdapter(adapter, {
           : sourceCategory === "missing-session" ? "missing-session" : "provider-error";
       throw categoryError(category, error instanceof Error ? error.message : "Agy did not commit the verified fork");
     }
+    recoveredSessionRef = replacementRef;
     adapter.emit?.({ type: "session", id: replacementSessionId, file: replacementRef, name: null });
     return { disposition: "handled" };
   }
@@ -429,7 +454,22 @@ export function enhanceAcpRewindAdapter(adapter, {
     };
     return pendingContext;
   }
+  function rememberResolvedSession(sessionWasProvided) {
+    const sessionId = adapter.sessionId;
+    if (typeof sessionId !== "string" || !sessionId) return;
+    const reference = referenceFor(adapter, sessionId);
+    if (!sessionWasProvided || !aliasStore || typeof aliasStore.resolvedHistory !== "function") {
+      recoveredSessionRef = reference;
+      return;
+    }
+    const entry = aliasStore.resolvedHistory(provider, reference);
+    if (entry?.mode === "context" && entry.pending === true) return;
+    recoveredSessionRef = reference;
+  }
   async function sendWithPendingContext(prompt) {
+    if (!aliasStore) return originalPrompt(prompt);
+    const activeRef = referenceFor(adapter, adapter.sessionId);
+    if (activeRef && recoveredSessionRef === activeRef && !pendingContext) return originalPrompt(prompt);
     const pending = await restorePendingContext();
     if (!pending || adapter.sessionId !== pending.replacementSessionId) return originalPrompt(prompt);
     const body = typeof prompt?.text === "string" ? prompt.text : "";
@@ -451,6 +491,30 @@ export function enhanceAcpRewindAdapter(adapter, {
     }
     return result;
   }
+  function historyEventsForPrefix(prefix) {
+    const events = [];
+    for (const turn of prefix) {
+      const userText = typeof turn?.text === "string" ? turn.text : "";
+      const reply = typeof turn?.reply === "string" ? turn.reply : "";
+      const index = 0;
+      events.push({ type: "user_message", text: userText, images: 0, source: "composer", clientId: `rewind:${turn.id}` });
+      if (reply) events.push(
+        { type: "assistant_start" },
+        { type: "assistant_block_start", index, kind: "text" },
+        { type: "assistant_delta", index, kind: "text", delta: reply },
+        { type: "assistant_block_end", index, kind: "text", text: reply },
+        { type: "assistant_end", content: [{ type: "text", text: reply }], stopReason: "stop" },
+      );
+    }
+    return events;
+  }
+  async function resolveSessionReference(reference) {
+    if (typeof reference !== "string" || !reference) return reference;
+    if (!aliasStore && (typeof stateFile !== "string" || !stateFile)) return reference;
+    const store = await aliases();
+    if (typeof store.load === "function") await store.load();
+    return typeof store.resolve === "function" ? store.resolve(provider, reference) : reference;
+  }
   async function apply(ref) {
     const selection = selected.get(ref);
     selected.delete(ref);
@@ -467,6 +531,52 @@ export function enhanceAcpRewindAdapter(adapter, {
     const api = await helperApi();
     if (selection.mode === "exact") return applyExact(selection, sourceRef, points, index, api);
     return applyContext(selection, sourceRef, points, index, api);
+  }
+  if (originalStart) {
+    adapter.start = async function startFromResolvedReference(session, ...args) {
+      const resolved = await resolveSessionReference(session);
+      const result = await originalStart(resolved, ...args);
+      rememberResolvedSession(Boolean(session));
+      return result;
+    };
+  }
+  if (originalSwitchSession) {
+    adapter.switchSession = async function switchToResolvedReference(reference, ...args) {
+      const resolved = await resolveSessionReference(reference);
+      const result = await originalSwitchSession(resolved, ...args);
+      rememberResolvedSession(true);
+      return result;
+    };
+  }
+  if (originalHistory) {
+    adapter.history = async function historyWithContextPrefix(...args) {
+      const nativeHistory = await originalHistory(...args);
+      const { entry } = await historyEntryFor(adapter.sessionId);
+      if (entry?.mode !== "context" || !Array.isArray(entry.prefix) || entry.prefix.length === 0) return nativeHistory;
+      const api = await helperApi();
+      const cleanedNative = Array.isArray(nativeHistory)
+        ? nativeHistory.map((event) => event?.type === "user_message" && typeof event.text === "string"
+          ? { ...event, text: api.stripRewindContext(event.text) }
+          : event)
+        : [];
+      return [...historyEventsForPrefix(entry.prefix), ...cleanedNative];
+    };
+  }
+  if (originalSessionList) {
+    adapter.sessions = {
+      ...adapter.sessions,
+      list: async (...args) => {
+        const sessions = await originalSessionList(...args);
+        if (!Array.isArray(sessions) || (!aliasStore && (typeof stateFile !== "string" || !stateFile))) return sessions;
+        const store = await aliases();
+        if (typeof store.load === "function") await store.load();
+        return sessions.filter((session) => {
+          const reference = typeof session?.path === "string" ? session.path : "";
+          if (!reference) return true;
+          return typeof store.resolve !== "function" || store.resolve(provider, reference) === reference;
+        });
+      },
+    };
   }
   const capability = provider === "agy" ? "agyRewind" : "myflickerRewind";
   addCapability(adapter, capability);

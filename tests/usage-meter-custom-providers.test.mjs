@@ -239,6 +239,42 @@ test("live routing maps MyFlicker to its own bucket, label, and image glyph", as
   assert.equal(claude.path, "icons/claude.svg");
 });
 
+test("live routing defaults Pi to the bundled SVG while preserving explicit icon overrides", async () => {
+  const live = await loadLiveRouting();
+
+  for (const size of [12, 13]) {
+    const icon = live.renderBrandIcon("pi", "", size, "#123456");
+    assert.equal(icon.kind, "svg");
+    assert.equal(icon.path, "mods/chat/icons/providers/pi.svg");
+    assert.equal(icon.calls.find((call) => call.method === "size")?.args[0], size);
+    assert.deepEqual(plain(icon.calls.find((call) => call.method === "text_color")), {
+      method: "text_color",
+      args: ["#123456"],
+    });
+  }
+
+  const explicitBundledPath = live.renderBrandIcon("pi", "", 12, "#654321", {
+    kind: "svg",
+    path: "icons/pi.svg",
+  });
+  assert.equal(explicitBundledPath.kind, "svg");
+  assert.equal(explicitBundledPath.path, "icons/pi.svg");
+  assert.equal(explicitBundledPath.calls.find((call) => call.method === "size")?.args[0], 12);
+  assert.deepEqual(plain(explicitBundledPath.calls.find((call) => call.method === "text_color")), {
+    method: "text_color",
+    args: ["#654321"],
+  });
+
+  const explicitCustom = live.renderBrandIcon("pi", "", 13, "#fedcba", {
+    kind: "image",
+    path: "custom/pi.webp",
+  });
+  assert.equal(explicitCustom.kind, "image");
+  assert.equal(explicitCustom.path, "custom/pi.webp");
+  assert.equal(explicitCustom.calls.find((call) => call.method === "size")?.args[0], 13);
+  assert.equal(explicitCustom.calls.some((call) => call.method === "text_color"), false);
+});
+
 test("a command provider renders normalized cards with the MyFlicker icon and live match", async () => {
   const { exec, calls } = commandStub(JSON.stringify(warmGroupPayload()));
   const { fetchCustomProvider } = await loadProviderModules(herdrStub({ exec }));

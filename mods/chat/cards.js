@@ -138,7 +138,7 @@ function turnHeadRow(r, content, c) {
   const tint = providerTint(c.provider, t) ?? t.accent;
   const ts = r.kind === "item" ? r.item.ts : (r.items?.[0]?.ts ?? r.run?.ts);
   return railRow({
-    avatar: providerAvatar(`turn-avatar-${r.id}`, c.provider, tint, AVATAR),
+    avatar: providerAvatar(`turn-avatar-${r.id}`, c.provider, tint),
     content: [
       identityHead({
         id: `turn-head-${r.id}`,
@@ -261,10 +261,14 @@ function styleAgentBubble(el, t, { blocked = false, failed = false } = {}) {
     .bg(bg).border_1().border_color(border);
 }
 
-function providerAvatar(id, provider, tint, size = AVATAR) {
-  return h_flex().id(id).flex_none().size(size).rounded_full().items_center().justify_center()
+function providerAvatar(id, provider, tint) {
+  // Pi and Antigravity have marks near their canvas corners, so give both a safe margin inside the circular clip.
+  const fitMark = provider === "pi" || provider === "agy";
+  const imageSize = fitMark ? 19 : AVATAR - 2;
+  const image = providerIcon(provider, imageSize);
+  return h_flex().id(id).flex_none().size(AVATAR).rounded_full().overflow_hidden().items_center().justify_center()
     .bg(alpha(tint, 0.14)).border_1().border_color(alpha(tint, 0.28))
-    .child(providerIcon(provider, Math.round(size * 0.58)));
+    .child(fitMark ? image : image.rounded_full());
 }
 
 // The person at the keyboard: a soft accent circle with their initial, else Y.
@@ -1195,7 +1199,7 @@ export function delegationReply(r, c) {
   return v_flex().id(`delegation-reply-row-${run.id}`).w_full()
     .on_hover((h, cx) => c.setHover?.(`reply-${run.id}`, h, cx))
     .child(railRow({
-      avatar: providerAvatar(`delegation-avatar-${run.id}`, run.provider, tint, AVATAR),
+      avatar: providerAvatar(`delegation-avatar-${run.id}`, run.provider, tint),
       content: [head, bubble, slot],
     }));
 }

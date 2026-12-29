@@ -592,7 +592,7 @@ function resolveIconSpec(providerOrAgent, modelHint = "", explicitIcon = null) {
     return { bucket: "ollama", kind: "svg", path: "icons/ollama.svg" };
   }
   if (p === "opencode") return { bucket: "opencode", kind: "svg", path: "icons/opencode.svg" };
-  if (p === "pi") return { bucket: "pi", kind: "svg", path: "icons/pi.svg" };
+  if (p === "pi") return { bucket: "pi", kind: "svg", path: "mods/chat/icons/providers/pi.svg" };
   if (p === "cursor" || p === "cursor-agent") {
     return { bucket: "cursor", kind: "svg", path: "icons/cursor.svg" };
   }

@@ -478,8 +478,10 @@ test("a delegation reply renders inside a left-aligned rounded bubble with seman
   assert.equal(avatarBgOf(claude), `${theme.ansi5}/0.14`, "each Provider reads as itself");
   assert.equal(bubbleBorderOf(normal), `${theme.foreground}/0.11`, "normal reply bubble uses a subtle neutral border");
   assert.equal(avatarBgOf(blocked), `${theme.blocked}/0.14`, "a blocked avatar turns amber");
+  assert.equal(avatarBorderOf(blocked), `${theme.blocked}/0.28`, "the avatar's outer ring follows the blocked state");
   assert.equal(bubbleBorderOf(blocked), `${theme.blocked}/0.36`, "a blocked reply bubble wears an amber border");
   assert.equal(avatarBgOf(failed), `${theme.ansi1}/0.14`, "a failed avatar turns red");
+  assert.equal(avatarBorderOf(failed), `${theme.ansi1}/0.28`, "the avatar's outer ring follows the failed state");
   assert.equal(bubbleBorderOf(failed), `${theme.ansi1}/0.28`, "a failed reply bubble wears a red border");
 
   const warm = { id: "s-1", status: "open", promoted: false };
@@ -498,6 +500,54 @@ test("a delegation reply renders inside a left-aligned rounded bubble with seman
   assert.match(allText(element), /codex #1/);
   assert.match(allText(element), /Working/);
   assert.match(allText(element), /Working on it/, "streaming Markdown is the reply body");
+});
+
+test("provider avatars use a provider-sized image inside the shared circular rail across Primary Agent and member voices", () => {
+  const avatarCards = loadCards({
+    providerIcon: (provider, size) => {
+      return fakeElement().id(`provider-image-${provider}-${size}`).size(size).flex_none();
+    },
+  }, ["row"]);
+  const layouts = {
+    pi: { size: 19, rounded: false },
+    claude: { size: 26, rounded: true },
+    codex: { size: 26, rounded: true },
+    agy: { size: 19, rounded: false },
+    myflicker: { size: 26, rounded: true },
+  };
+  const providers = Object.keys(layouts);
+  const assertAvatar = (element, avatarId, provider) => {
+    const avatar = allNodes(element).find((node) => node._id === avatarId);
+    assert.ok(avatar, `${provider}: provider avatar exists`);
+    const image = allNodes(avatar).find((node) => String(node._id).startsWith(`provider-image-${provider}-`));
+    assert.ok(image, `${provider}: provider icon is inside this avatar`);
+    assert.equal(image._props.size?.[0], layouts[provider].size, `${provider}: uses its measured canvas size`);
+    assert.equal(Boolean(image._props.rounded_full), layouts[provider].rounded,
+      `${provider}: only square canvas assets receive image-layer circular cropping`);
+    assert.equal(avatar._props.size?.[0], 28, `${provider}: keeps the 28 px avatar slot`);
+    assert.ok(avatar._props.rounded_full, `${provider}: keeps the circular outside edge`);
+    assert.ok(avatar._props.overflow_hidden, `${provider}: clips image pixels to the inside of the ring`);
+    assert.ok(avatar._props.border_1, `${provider}: keeps the 1 px state ring`);
+  };
+
+  for (const provider of providers) {
+    const primaryId = `primary-${provider}`;
+    const primaryRow = buildRows([
+      { id: primaryId, kind: "assistant", ts: 1, text: "Primary Agent" },
+    ], state())[0];
+    const primary = avatarCards.row(primaryRow, context({ provider, providerLabel: provider }));
+    assertAvatar(primary, `turn-avatar-${primaryId}`, provider);
+
+    const run = {
+      id: `delegation-${provider}`, provider, label: provider, status: "completed", result: "Done",
+    };
+    const delegation = avatarCards.row({ id: `reply-${run.id}`, kind: "delegation-reply", run, latest: true }, context());
+    assertAvatar(delegation, `delegation-avatar-${run.id}`, provider);
+
+    const memberRun = { ...run, id: `member-${provider}` };
+    const member = avatarCards.row({ id: `reply-${memberRun.id}`, kind: "delegation-reply", run: memberRun, latest: true }, context({ groupMode: true }));
+    assertAvatar(member, `delegation-avatar-${memberRun.id}`, provider);
+  }
 });
 
 test("a working turn shows one pulse line with its progress and elapsed time, stream or not", () => {

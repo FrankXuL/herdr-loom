@@ -48,9 +48,9 @@ When an Antigravity Chat runs an **Orchestrator** model, Loom adds a footer Plan
 
 In a supported **Primary Chat**, type `/rewind` and choose from the turn preview, hover your own message and choose `Rewind to this turn…`, or select `Rewind to turn…` from the Chat menu. In a six-turn Chat, previewing turn 4 and confirming keeps turns 1–3, removes turns 4–6 from the active history, and restores the original turn 4 prompt as an editable draft. Edit it and send it yourself to continue. Workspace files stay unchanged.
 
-Where supported, `/fork` branches from a chosen turn and `/clone-session` copies the full session.
+Where supported, `/fork` creates a branch from a chosen turn. `/clone-session` copies the full session.
 
-MyFlicker always carries history into a new Chat, with a preview and explicit confirmation before creation. Agy follows this path only when it cannot reliably rewind to the exact turn. The carried history is attached once when you send manually. Earlier backend records may remain.
+For providers that support rebuilding in a new Chat, Loom shows a preview before creating it when exact rewind is unavailable. The confirmed history reference is attached once when you manually send the correction. If the selected turn is the first turn or the preview contains no carryable text, no history reference is attached. Earlier backend records may remain.
 
 ### Peer Group Chat
 

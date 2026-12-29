@@ -887,30 +887,41 @@ test("two-level openModelPicker navigates root/sub-panes, supports favorites, ke
   assert.equal(agyPicker.options.getFooterAction(), null, "Apply bar clears after successful apply");
 });
 
-test("the Primary Chat action menu stays visible at narrow widths and lists only supported actions", () => {
-  const caps = { codexRewind: true };
-  for (const width of [180, 250, 400, 600]) {
-    const h = footer({ width, provider: "codex", caps, commands: [{ name: "fork", handler: "client" }] });
-    const trigger = chip(h.rendered, "chat-actions");
-    assert.ok(trigger, `the compact menu remains visible at ${width}px`);
-    assert.equal(trigger.tooltipText, "Chat actions: Resume, Fork from message…, Rewind to turn…");
-    const popover = walkNodes(h.rendered).find((node) => node?.kind === "popover" && node?.triggerNode?.idValue === "chat-actions");
-    assert.ok(popover);
-    popover.openHandler(true, { notify() {} });
-    const open = h.footerControls(h.view, theme, { width });
-    const menu = walkNodes(open).find((node) => node?.idValue === "chat-actions-menu");
-    assert.ok(menu);
-    assert.match(textIn(menu), /Resume/);
-    assert.match(textIn(menu), /Fork from message…/);
-    assert.match(textIn(menu), /Rewind to turn…/);
-    const rewind = walkNodes(menu).find((node) => node?.idValue === "chat-action-rewind");
-    rewind.clickHandler({}, { notify() {} });
-    assert.equal(h.view.lastControl, "chat-action:rewind");
+test("the Primary Chat action menu follows the matching rewind capability for all five providers", () => {
+  const rewindCapabilities = [
+    ["codex", "codexRewind"], ["pi", "piRewind"], ["claude", "claudeRewind"],
+    ["agy", "agyRewind"], ["myflicker", "myflickerRewind"],
+  ];
+  for (const [provider, capability] of rewindCapabilities) {
+    for (const width of [180, 250, 400, 600]) {
+      const h = footer({ width, provider, caps: { [capability]: true }, commands: [{ name: "fork", handler: "client" }] });
+      const trigger = chip(h.rendered, "chat-actions");
+      assert.ok(trigger, `the compact menu remains visible at ${width}px for ${provider}`);
+      assert.equal(trigger.tooltipText, "Chat actions: Resume, Fork from message…, Rewind to turn…");
+      const popover = walkNodes(h.rendered).find((node) => node?.kind === "popover" && node?.triggerNode?.idValue === "chat-actions");
+      assert.ok(popover);
+      popover.openHandler(true, { notify() {} });
+      const open = h.footerControls(h.view, theme, { width });
+      const menu = walkNodes(open).find((node) => node?.idValue === "chat-actions-menu");
+      assert.ok(menu);
+      assert.match(textIn(menu), /Resume/);
+      assert.match(textIn(menu), /Fork from message…/);
+      assert.match(textIn(menu), /Rewind to turn…/);
+      const rewind = walkNodes(menu).find((node) => node?.idValue === "chat-action-rewind");
+      rewind.clickHandler({}, { notify() {} });
+      assert.equal(h.view.lastControl, "chat-action:rewind");
+    }
   }
 
-  const unsupported = footer({ width: 240, provider: "pi", caps: { codexRewind: true }, commands: [] });
-  assert.doesNotMatch(unsupported.rendered && textIn(unsupported.rendered), /Rewind to turn/);
-  const peek = footer({ width: 600, provider: "codex", caps, commands: [{ name: "fork" }], sub: "peek" });
+  for (const [provider, capability] of rewindCapabilities) {
+    const unsupported = footer({ width: 240, provider, caps: {}, commands: [] });
+    assert.doesNotMatch(textIn(unsupported.rendered), /Rewind to turn/, `${provider} hides rewind without capability`);
+    const mismatched = footer({ width: 240, provider, caps: {
+      [rewindCapabilities.find(([, other]) => other !== capability)[1]]: true,
+    }, commands: [] });
+    assert.doesNotMatch(textIn(mismatched.rendered), /Rewind to turn/, `${provider} ignores another provider's capability`);
+  }
+  const peek = footer({ width: 600, provider: "codex", caps: { codexRewind: true }, commands: [{ name: "fork" }], sub: "peek" });
   assert.equal(chip(peek.rendered, "chat-actions"), undefined, "Peek does not expose Primary Chat session actions");
 });
 

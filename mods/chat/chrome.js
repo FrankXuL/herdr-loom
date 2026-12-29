@@ -141,7 +141,9 @@ export function footerControls(v, t, { width }) {
   const forkAvailable = (s.commands ?? []).some((command) => command?.name === "fork");
   const rewindAvailable = (provider === "codex" && caps?.codexRewind === true)
     || (provider === "pi" && caps?.piRewind === true)
-    || (provider === "claude" && caps?.claudeRewind === true);
+    || (provider === "claude" && caps?.claudeRewind === true)
+    || (provider === "agy" && caps?.agyRewind === true)
+    || (provider === "myflicker" && caps?.myflickerRewind === true);
   const chatActions = primaryChat ? [
     { id: "resume", label: "Resume", icon: "folder" },
     ...(forkAvailable ? [{ id: "fork", label: "Fork from message…", icon: "git-branch" }] : []),

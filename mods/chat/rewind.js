@@ -8,19 +8,62 @@ export const CODEX_REWIND_CONTROL_PREFIX = "\u0000herdr-loom:codex-rewind:apply:
 export const CLAUDE_REWIND_LIST_CONTROL = CODEX_REWIND_LIST_CONTROL.replace("codex-rewind", "claude-rewind");
 export const CLAUDE_REWIND_CONTROL_PREFIX = CODEX_REWIND_CONTROL_PREFIX.replace("codex-rewind", "claude-rewind");
 export const REWIND_IMAGE_MARKER = "\u0000herdr-loom:codex-rewind:image:v1";
+const REWIND_POINT_TEXT_PREFIX = "\u0000herdr-loom:rewind-point:v1:";
+
+/** Encode one ACP user turn and its completed reply into the existing point.text field. */
+export function encodeRewindPointText(point) {
+  const value = isObject(point) ? point : {};
+  const payload = {
+    text: String(value.text ?? ""),
+    reply: typeof value.reply === "string" ? value.reply : "",
+    exact: value.exact === true,
+    requiresAttachments: value.requiresAttachments === true,
+  };
+  return `${REWIND_POINT_TEXT_PREFIX}${encodeURIComponent(JSON.stringify(payload))}`;
+}
+
+/** Decode one encoded ACP point, leaving ordinary provider text untouched. */
+export function decodeRewindPointText(value) {
+  const raw = String(value ?? "");
+  if (!raw.startsWith(REWIND_POINT_TEXT_PREFIX)) {
+    return { encoded: false, text: raw, reply: null, exact: false, requiresAttachments: false };
+  }
+  try {
+    const payload = JSON.parse(decodeURIComponent(raw.slice(REWIND_POINT_TEXT_PREFIX.length)));
+    if (!isObject(payload) || typeof payload.text !== "string"
+      || typeof payload.reply !== "string" || typeof payload.exact !== "boolean"
+      || typeof payload.requiresAttachments !== "boolean") throw new Error("invalid rewind point payload");
+    return {
+      encoded: true,
+      text: payload.text,
+      reply: payload.reply,
+      exact: payload.exact,
+      requiresAttachments: payload.requiresAttachments,
+    };
+  } catch {
+    return { encoded: false, text: raw, reply: null, exact: false, requiresAttachments: false };
+  }
+}
 
 export function rewindImageMarker(provider = "codex") {
   const name = typeof provider === "string" && provider ? provider : "codex";
   return REWIND_IMAGE_MARKER.replace("codex-rewind", `${name}-rewind`);
 }
 
-export function cleanRewindPointText(value, provider = "codex") {
+/** Remove complete generated context blocks without changing surrounding message text. */
+export function stripRewindContext(value) {
   const raw = String(value ?? "");
+  return raw.replace(/(^|\r?\n(?:\r?\n)?)\[\[herdr:rewind-context v=1 rounds=\d+\]\]\r?\n[\s\S]*?\r?\n\[\[\/herdr:rewind-context\]\](?=\r?\n|$)/g, "");
+}
+
+export function cleanRewindPointText(value, provider = "codex") {
+  const decoded = decodeRewindPointText(value);
+  const raw = decoded.text;
   const marker = rewindImageMarker(provider);
   const requiresAttachments = raw.includes(marker);
   return {
-    text: raw.split(marker).join("").trim(),
-    requiresAttachments,
+    text: stripRewindContext(raw).split(marker).join("").trim(),
+    requiresAttachments: decoded.requiresAttachments || requiresAttachments,
   };
 }
 
@@ -116,11 +159,14 @@ function normalizeAliases(value) {
     if (!provider || !isObject(map)) continue;
     const valid = {};
     for (const [targetPath, entry] of Object.entries(map)) {
+      const mode = entry?.mode === "exact" || entry?.mode === "context" ? entry.mode : null;
+      const hasBeforeTurnId = typeof entry?.beforeTurnId === "string" && entry.beforeTurnId;
       if (!targetPath || !isObject(entry) || typeof entry.sourcePath !== "string" || !entry.sourcePath
-        || typeof entry.beforeTurnId !== "string" || !entry.beforeTurnId) continue;
+        || (!hasBeforeTurnId && mode !== "context")) continue;
       valid[targetPath] = {
         sourcePath: entry.sourcePath,
-        beforeTurnId: entry.beforeTurnId,
+        ...(hasBeforeTurnId ? { beforeTurnId: entry.beforeTurnId } : {}),
+        ...(entry.beforeTurnId === null ? { beforeTurnId: null } : {}),
         ...(typeof entry.sourceId === "string" && entry.sourceId ? { sourceId: entry.sourceId } : {}),
         ...(typeof entry.beforeAssistantId === "string" && entry.beforeAssistantId ? { beforeAssistantId: entry.beforeAssistantId } : {}),
         ...(entry.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
@@ -128,6 +174,9 @@ function normalizeAliases(value) {
         ...(typeof entry.forkSourcePath === "string" && entry.forkSourcePath ? { forkSourcePath: entry.forkSourcePath } : {}),
         ...(typeof entry.forkSourceId === "string" && entry.forkSourceId ? { forkSourceId: entry.forkSourceId } : {}),
         ...(typeof entry.pending === "boolean" ? { pending: entry.pending } : {}),
+        ...(mode ? { mode } : {}),
+        ...(typeof entry.cwd === "string" && entry.cwd ? { cwd: entry.cwd } : {}),
+        ...(Array.isArray(entry.prefix) ? { prefix: cleanContextPrefix(entry.prefix) } : {}),
       };
     }
     if (Object.keys(valid).length) rewindHistory[provider] = valid;
@@ -168,10 +217,12 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
   if (Object.keys(map).length) aliases[provider] = map;
   else delete aliases[provider];
   const rewindHistory = { ...prev.rewindHistory };
-  if (metadata && typeof metadata.beforeTurnId === "string" && metadata.beforeTurnId && from !== latest) {
+  if (metadata && from !== latest && ((typeof metadata.beforeTurnId === "string" && metadata.beforeTurnId)
+    || metadata.mode === "context")) {
     const entry = {
       sourcePath: from,
-      beforeTurnId: metadata.beforeTurnId,
+      ...(typeof metadata.beforeTurnId === "string" && metadata.beforeTurnId ? { beforeTurnId: metadata.beforeTurnId } : {}),
+      ...(metadata.beforeTurnId === null ? { beforeTurnId: null } : {}),
       ...(typeof metadata.sourceId === "string" && metadata.sourceId ? { sourceId: metadata.sourceId } : {}),
       ...(typeof metadata.beforeAssistantId === "string" && metadata.beforeAssistantId ? { beforeAssistantId: metadata.beforeAssistantId } : {}),
       ...(metadata.beforeAssistantId === null ? { beforeAssistantId: null } : {}),
@@ -179,6 +230,9 @@ export function linkRewindSession(state, provider, from, to, metadata = null) {
       ...(typeof metadata.forkSourcePath === "string" && metadata.forkSourcePath ? { forkSourcePath: metadata.forkSourcePath } : {}),
       ...(typeof metadata.forkSourceId === "string" && metadata.forkSourceId ? { forkSourceId: metadata.forkSourceId } : {}),
       ...(typeof metadata.pending === "boolean" ? { pending: metadata.pending } : {}),
+      ...(metadata.mode === "exact" || metadata.mode === "context" ? { mode: metadata.mode } : {}),
+      ...(typeof metadata.cwd === "string" && metadata.cwd ? { cwd: metadata.cwd } : {}),
+      ...(Array.isArray(metadata.prefix) ? { prefix: cleanContextPrefix(metadata.prefix) } : {}),
     };
     rewindHistory[provider] = { ...(rewindHistory[provider] ?? {}), [latest]: entry };
   }
@@ -382,6 +436,79 @@ export class RewindSessionAliases {
   }
 }
 
+function cleanContextPart(value) {
+  return stripRewindContext(String(value ?? ""))
+    .replace(/\u0000herdr-loom:[a-z0-9-]+-rewind:image:v1/gi, "")
+    .trim();
+}
+
+function cleanContextPrefix(prefix) {
+  return (Array.isArray(prefix) ? prefix : []).map((entry) => {
+    if (!isObject(entry) || typeof entry.id !== "string" || !entry.id) return null;
+    const decoded = decodeRewindPointText(entry.text);
+    const rawText = typeof entry.text === "string" && !decoded.encoded ? entry.text : decoded.text;
+    const rawReply = typeof entry.reply === "string" ? entry.reply : decoded.reply;
+    const text = cleanContextPart(rawText);
+    const reply = cleanContextPart(rawReply);
+    return {
+      id: entry.id,
+      text,
+      reply,
+      ...(entry.requiresAttachments === true || decoded.requiresAttachments ? { requiresAttachments: true } : {}),
+      ...(Number.isSafeInteger(entry.timestampMs) && entry.timestampMs >= 0 ? { timestampMs: entry.timestampMs } : {}),
+    };
+  }).filter(Boolean);
+}
+
+function escapeContextBoundary(value) {
+  return String(value ?? "").replace(/\[\[\/?herdr:rewind-context\b/g, "\\$&");
+}
+
+function renderRewindContext(prefix) {
+  if (!prefix.length) return "";
+  const rounds = prefix.map((turn) => {
+    const user = `User: ${escapeContextBoundary(turn.text)}`;
+    return typeof turn.reply === "string" && turn.reply
+      ? `${user}\nAssistant: ${escapeContextBoundary(turn.reply)}`
+      : user;
+  });
+  return [
+    `[[herdr:rewind-context v=1 rounds=${rounds.length}]]`,
+    "Earlier conversation is included as reference only.",
+    rounds.join("\n\n"),
+    "[[/herdr:rewind-context]]",
+  ].join("\n");
+}
+
+function contextRange(prefix) {
+  if (!prefix.length) return null;
+  return { count: prefix.length, fromId: prefix[0].id, toId: prefix.at(-1).id };
+}
+
+/** Build the same bounded, readable reference string for the preview and Host prompt. */
+export function rewindContextPreview(prefix, options = {}) {
+  const fullPrefix = cleanContextPrefix(prefix);
+  const requestedMax = Number.isSafeInteger(options?.maxChars) && options.maxChars >= 0
+    ? options.maxChars
+    : 24_000;
+  let includedPrefix = [];
+  for (let index = fullPrefix.length - 1; index >= 0; index--) {
+    const candidate = [fullPrefix[index], ...includedPrefix];
+    if (renderRewindContext(candidate).length > requestedMax) break;
+    includedPrefix = candidate;
+  }
+  const reference = renderRewindContext(includedPrefix);
+  const omittedPrefix = fullPrefix.slice(0, fullPrefix.length - includedPrefix.length);
+  return {
+    text: reference,
+    reference,
+    prefix: fullPrefix,
+    includedPrefix,
+    included: contextRange(includedPrefix),
+    omitted: contextRange(omittedPrefix),
+  };
+}
+
 /** Add position and neighboring prompts to the newest-first backend points. */
 export function rewindPointRows(points, oneLine = defaultOneLine, provider = "codex") {
   if (typeof oneLine === "string") {
@@ -394,6 +521,7 @@ export function rewindPointRows(points, oneLine = defaultOneLine, provider = "co
     const before = oneLine(cleanRewindPointText(list[index + 1]?.text, provider).text) || "the start of the conversation";
     const after = oneLine(cleanRewindPointText(list[index - 1]?.text, provider).text) || "the latest message";
     const clean = cleanRewindPointText(point?.text, provider);
+    const decoded = decodeRewindPointText(point?.text);
     const turn = total - index;
     const label = oneLine(clean.text) || "(an image)";
     return {
@@ -404,6 +532,10 @@ export function rewindPointRows(points, oneLine = defaultOneLine, provider = "co
       point,
       text: clean.text,
       requiresAttachments: clean.requiresAttachments,
+      ...(decoded.encoded ? {
+        reply: stripRewindContext(decoded.reply).trim(),
+        exact: decoded.exact,
+      } : {}),
       provider,
       turn,
       total,
@@ -414,15 +546,22 @@ export function rewindPointRows(points, oneLine = defaultOneLine, provider = "co
 }
 
 /** The selected user turn is removed, along with every later turn. */
-export function rewindPreview(row, provider = row?.provider ?? "codex") {
+export function rewindPreview(row, provider = row?.provider ?? "codex", prefix = null, options = {}) {
   if (!row || !Number.isInteger(row.turn) || !Number.isInteger(row.total) || row.turn < 1 || row.turn > row.total) return null;
-  return {
+  const decoded = decodeRewindPointText(row.point?.text);
+  const preview = {
     turn: row.turn,
     total: row.total,
     keep: row.turn - 1,
     remove: row.total - row.turn + 1,
     ...cleanRewindPointText(row.point?.text, provider),
+    ...(decoded.encoded ? {
+      reply: stripRewindContext(decoded.reply).trim(),
+      exact: decoded.exact,
+    } : {}),
   };
+  if (Array.isArray(prefix)) preview.context = rewindContextPreview(prefix, options);
+  return preview;
 }
 
 /** Top-level timeline anchors preceding the selected user turn, or null until that turn is loaded. */

@@ -39,7 +39,7 @@ function methodBody(signature) {
 }
 
 function mainMethods(openOverlay) {
-  const names = ["composerQueueState", "queueRuntime", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "send", "sendDelegation", "sendMember", "peekDelegation", "peekMember"];
+  const names = ["composerQueueState", "queueRuntime", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "send", "sendDelegation", "sendMember", "peekDelegation", "peekMember", "guardRewindPending"];
   const methods = names.map((name) => methodBody(`  ${name}(`)).join(",\n");
   return new Function(
     "delegatedRecipientId", "groupRecipientId", "primaryRecipientId", "planSendAdmission", "planMemberSend", "composeOutgoingMessage", "openOverlay", "MOD", "NotTaken", "message", "turnEvents",

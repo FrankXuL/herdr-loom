@@ -631,6 +631,7 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
       },
       cwd: "/work",
       store: { state: { cwd: "/work" } },
+      guardRewindPending: () => true,
       flash: (text) => calls.flashes.push(text),
       openDelegationTab: async (target) => calls.opened.push(target),
       debug: { mark() {} },

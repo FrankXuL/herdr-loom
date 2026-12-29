@@ -53,7 +53,7 @@ test("pending Claude rewind history, old-entry preview, and search expose only t
     assistant("b3d4ebb7-2657-4b3c-9893-2d5908a53cc0", "126eb562-116b-44f6-96a4-8035561359c1", "REMOVED_ASSISTANT_R5"),
     user("023a2a71-74ad-4388-b836-34a710c20e7c", "b3d4ebb7-2657-4b3c-9893-2d5908a53cc0", "REMOVED_USER_R6"),
     assistant("56545dab-95d6-4356-9ac4-876e806dac8a", "023a2a71-74ad-4388-b836-34a710c20e7c", "REMOVED_ASSISTANT_R6"),
-    user("b678921f-10c4-4a82-9ad7-3ebcb837ccf1", "56545dab-95d6-4356-9ac4-876e806dac8a", "SIDECHAIN_SECRET"),
+    { ...user("b678921f-10c4-4a82-9ad7-3ebcb837ccf1", "56545dab-95d6-4356-9ac4-876e806dac8a", "SIDECHAIN_SECRET"), isSidechain: true },
     { type: "custom-title", sessionId: sourceId, customTitle: "REMOVED_TITLE_SECRET" },
   ));
 

@@ -582,6 +582,7 @@ test("dismissing recovery releases only unshared ready images and preserves curr
   let resolveAttach;
   const main = {
     composer,
+    guardRewindPending: () => true,
     req(op, args) {
       if (op === "attach_image") return new Promise((resolve) => { resolveAttach = resolve; });
       if (op === "detach_image") detached.push(args.path);
@@ -626,6 +627,7 @@ test("child chats keep file mentions and normal sends without delegation provide
     composer,
     groupMode: false,
     delegation: null,
+    guardRewindPending: () => true,
     delegationProviders,
     req: async () => ({ files: ["src/main.js"] }),
     providerId: () => "claude",
@@ -666,8 +668,9 @@ test("sending a provider-target draft uses delegation dispatch before the primar
   const send = getSendPrimary();
   const calls = [];
   const main = {
-    composer: { delegationTarget: () => ({ provider: "codex", label: "New task · Codex" }) },
+    composer: { value: "", delegationTarget: () => ({ provider: "codex", label: "New task · Codex" }) },
     delegation: {},
+    guardRewindPending: () => true,
     sendDelegation(cx) { calls.push(["delegation", cx]); return "delegated"; },
   };
   const cx = {};

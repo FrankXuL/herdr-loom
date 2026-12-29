@@ -213,6 +213,7 @@ test("normal send admission keeps the instruction and every attached Quote Chip 
   const flashes = [];
   const main = {
     composer,
+    guardRewindPending: () => true,
     primaryQueueRecipientId: primaryRecipientId(""),
     timeline: { toBottom() {} },
     editingQueued: null,

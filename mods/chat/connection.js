@@ -2,6 +2,7 @@ import { appHome, hc, knownAgents, readTextFile, terminals } from "herdr";
 import * as turnEvents from "./turn-events.js";
 import { openLink } from "./transport.js";
 import { Store } from "./store.js";
+import { REWIND_SESSION_ALIASES_FILE, resolveRewindSession } from "./rewind.js";
 import { DEFAULT_PROVIDER, MOD, PROVIDERS, message, providerFromAgentKey, providerRegistryReady } from "./util.js";
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
@@ -13,6 +14,23 @@ async function readJson(path) {
   } catch {
     return {};
   }
+}
+
+async function resolvedSessionFile(provider, sessionFile) {
+  if (provider !== "codex" || typeof sessionFile !== "string" || !sessionFile) return sessionFile;
+  const file = `${stateDir()}/${REWIND_SESSION_ALIASES_FILE}`;
+  let text;
+  try { text = await readTextFile(file); } catch (error) {
+    if (error?.code === "ENOENT") return sessionFile;
+    throw new Error(`Could not check the latest Codex session path: ${message(error)}`);
+  }
+  if (typeof text !== "string" || !text.trim()) return sessionFile;
+  let state;
+  try { state = JSON.parse(text); } catch { throw new Error("The saved Codex rewind map is invalid; open the latest session from Chat history"); }
+  if (!state || state.version !== 1 || !state.aliases || typeof state.aliases !== "object") {
+    throw new Error("The saved Codex rewind map has an unsupported format");
+  }
+  return resolveRewindSession(state, provider, sessionFile);
 }
 
 const DELEGATION_START_MS = 15000;
@@ -1369,6 +1387,7 @@ async function startOrReattachHost({ cx, id, provider, label, hostCwd, onUpdate,
   const labels = [`herdr-chat.chat=${id}`, `herdr-chat.role=${role}`];
   if (group) labels.push(`herdr-chat.group=${group}`);
   labels.push(`herdr-chat.provider=${provider}`);
+  sessionFile = await resolvedSessionFile(provider, sessionFile);
   const args = [
     "run", "--bg", "--json", "--keep", "--no-notify",
     ...(parentAddress ? ["--parent", parentAddress, "--outlive-parent"] : ["--no-parent"]),

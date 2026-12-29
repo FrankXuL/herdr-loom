@@ -7,6 +7,7 @@ import test from "node:test";
 import { loadProviderFactories } from "../runtime/herdr-chat/host/providers-loader.js";
 import {
   CODEX_REWIND_CONTROL_PREFIX,
+  CODEX_REWIND_IMAGE_MARKER,
   CODEX_REWIND_LIST_CONTROL,
   enhanceCodexRewindAdapter,
 } from "../runtime/herdr-chat/host/codex-rewind.js";
@@ -94,7 +95,7 @@ function harness(initialTurns, { busy = false, enhance = true } = {}) {
   };
 }
 
-test("rewind listing loads 201 turns and returns unique stable refs for user turns", async () => {
+test("rewind listing keeps unique opaque refs bound to their native cutpoint IDs", async () => {
   const turns = Array.from({ length: 201 }, (_, index) => {
     const number = index + 1;
     return turn(`turn-${number}`, number === 2 || number === 4 ? "Continue" : `prompt ${number}`);
@@ -110,7 +111,18 @@ test("rewind listing loads 201 turns and returns unique stable refs for user tur
   assert.equal(points[3].text, "Continue");
   assert.notEqual(points[1].id, "turn-2");
   assert.notEqual(points[1].id, points[3].id);
+  assert.equal(decodeURIComponent(points[1].id.slice(points[1].id.indexOf("~") + 1)), "turn-2");
+  assert.equal(decodeURIComponent(points[3].id.slice(points[3].id.indexOf("~") + 1)), "turn-4");
   assert.ok(points.every((point) => !point.text.includes("reply:")));
+});
+
+test("rewind listing marks image-bearing user turns for a local re-attach hint", async () => {
+  const image = turn("turn-image", "look at this");
+  image.items[0].content.push({ type: "image", data: "synthetic" });
+  const { adapter } = harness([image]);
+  await adapter.prompt({ text: CODEX_REWIND_LIST_CONTROL, images: [] });
+  const [point] = await adapter.forkPoints();
+  assert.equal(point.text, `look at this${CODEX_REWIND_IMAGE_MARKER}`);
 });
 
 test("a confirmed Codex rewind uses the selected turn itself and verifies the retained history", async () => {

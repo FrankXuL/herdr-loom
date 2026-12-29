@@ -212,6 +212,107 @@ test("Agy exact rewind reads the verified native database transcript and hides t
   assert.equal(kept[0].sessionRef, replacementRef);
 });
 
+test("Agy exact rewind prefers the complete native database over a correction-only transcript", async (t) => {
+  const sqlite = await import("node:sqlite").catch(() => null);
+  if (!sqlite?.DatabaseSync) {
+    t.skip("node:sqlite is unavailable; Agy transcript tests cover the local fallback");
+    return;
+  }
+  const home = await mkdtemp(path.join(os.tmpdir(), "wb-acp-agy-exact-db-home-"));
+  const appHome = await mkdtemp(path.join(os.tmpdir(), "wb-acp-agy-exact-db-app-"));
+  t.after(async () => Promise.all([
+    rm(home, { recursive: true, force: true }),
+    rm(appHome, { recursive: true, force: true }),
+  ]));
+  const cwd = path.join(home, "project");
+  await mkdir(cwd);
+  const normalizedCwd = await realpath(cwd);
+  const geminiRoot = path.join(home, ".gemini");
+  const profile = path.join(geminiRoot, "antigravity-cli");
+  const sourceId = "11111111-2222-3333-4444-555555555555";
+  const replacementId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const sourceRef = path.join(profile, "conversations", `${sourceId}.db`);
+  const replacementRef = path.join(profile, "conversations", `${replacementId}.db`);
+  const replacementTranscript = path.join(profile, "brain", replacementId, ".system_generated", "logs", "transcript_full.jsonl");
+  await Promise.all([sourceRef, replacementRef, replacementTranscript].map((file) => mkdir(path.dirname(file), { recursive: true })));
+  const writeDatabase = (file, turns) => {
+    const database = new sqlite.DatabaseSync(file);
+    database.exec("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB); CREATE TABLE trajectory_metadata_blob (data BLOB)");
+    database.prepare("INSERT INTO trajectory_metadata_blob VALUES (?)").run(agyWorkspaceBlob(normalizedCwd));
+    const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?)");
+    turns.forEach((turn, index) => insert.run(index, turn.role === "user" ? 14 : 15,
+      agyDatabaseStep(turn.role === "user" ? 14 : 15,
+        turn.role === "user" ? `<USER_REQUEST>${turn.text}</USER_REQUEST>` : turn.text)));
+    database.close();
+  };
+  const oldTurns = Array.from({ length: 6 }, (_, index) => [
+    { role: "user", text: `SOURCE_ONLY_USER_${index + 1}` },
+    { role: "assistant", text: `SOURCE_ONLY_REPLY_${index + 1}` },
+  ]).flat();
+  const retainedTurns = [
+    { role: "user", text: "DB_PREFIX_USER_1" },
+    { role: "assistant", text: "DB_PREFIX_REPLY_1" },
+    { role: "user", text: "DB_PREFIX_USER_2" },
+    { role: "assistant", text: "DB_PREFIX_REPLY_2" },
+    { role: "user", text: "DB_PREFIX_USER_3" },
+    { role: "assistant", text: "DB_PREFIX_REPLY_3" },
+    { role: "user", text: "CORRECTION_BODY" },
+    { role: "assistant", text: "CORRECTED_REPLY" },
+  ];
+  writeDatabase(sourceRef, oldTurns);
+  writeDatabase(replacementRef, retainedTurns);
+  await writeFile(replacementTranscript, jsonl(
+    { type: "USER_INPUT", content: "CORRECTION_BODY" },
+    { type: "PLANNER_RESPONSE", content: "CORRECTED_REPLY" },
+  ));
+  await writeFile(path.join(profile, "history.jsonl"), jsonl(
+    { conversationId: sourceId, workspace: normalizedCwd, display: "SOURCE_ONLY_TITLE" },
+    { conversationId: replacementId, workspace: normalizedCwd, display: "STALE_REPLACEMENT_TITLE" },
+  ));
+  const prefix = [1, 2, 3].map((number) => ({
+    id: `stable-${number}`,
+    text: `DB_PREFIX_USER_${number}`,
+    reply: `DB_PREFIX_REPLY_${number}`,
+  }));
+  const options = {
+    appHome,
+    home,
+    env: { GEMINI_HOME: geminiRoot },
+    runCommand: async () => ({ code: 1, stdout: "", stderr: "offline fixture" }),
+  };
+  await indexSessions(options);
+  await writeAliases(appHome, {
+    aliases: { agy: { [sourceRef]: replacementRef } },
+    rewindHistory: { agy: { [replacementRef]: {
+      sourcePath: sourceRef,
+      sourceId,
+      replacementId,
+      mode: "exact",
+      pending: false,
+      cwd: normalizedCwd,
+      prefix,
+    } } },
+  });
+
+  const listed = await listSessions({ ...options, cwd, provider: "agy" });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].sessionRef, replacementRef);
+  assert.equal(listed[0].title, null);
+  assert.equal(listed[0].firstMessage, "DB_PREFIX_USER_1");
+  assert.equal(listed[0].messageCount, 8);
+  assert.deepEqual((await previewSession({ ...options, provider: "agy", ref: sourceRef, turns: 30 })).turns, retainedTurns);
+  assert.deepEqual((await previewSession({ ...options, provider: "agy", ref: replacementRef, turns: 30 })).turns, retainedTurns);
+
+  await indexSessions(options);
+  assert.deepEqual(await searchSessions({ ...options, query: "SOURCE_ONLY_USER_6" }), []);
+  const prefixSearch = await searchSessions({ ...options, query: "DB_PREFIX_REPLY_1" });
+  assert.equal(prefixSearch.length, 1);
+  assert.equal(prefixSearch[0].sessionRef, replacementRef);
+  const correctionSearch = await searchSessions({ ...options, query: "CORRECTION_BODY" });
+  assert.equal(correctionSearch.length, 1);
+  assert.equal(correctionSearch[0].sessionRef, replacementRef);
+});
+
 test("Agy context rebuild projects its complete prefix over native SQLite history and strips the one-shot reference", async (t) => {
   const sqlite = await import("node:sqlite").catch(() => null);
   if (!sqlite?.DatabaseSync) {
@@ -566,4 +667,28 @@ test("MyFlicker pending restart hides source rows when transcript and lock omit 
   const oldEntryPreview = await previewSession({ ...options, provider: "myflicker", ref: sourcePath, turns: 30 });
   assert.equal(oldEntryPreview.turns.length, 6);
   assert.equal(oldEntryPreview.turns[0].text, "SOURCE_USER_1");
+
+  await writeFile(replacementPath, jsonl(
+    { type: "config", config: {} },
+    { type: "message", role: "user", text: "CORRECTION_BODY" },
+    { type: "message", role: "assistant", text: "CORRECTED_REPLY" },
+  ));
+  const corrected = await listSessions({ ...options, cwd, provider: "myflicker" });
+  assert.equal(corrected.length, 1);
+  assert.equal(corrected[0].messageCount, 8);
+  const correctedPreview = await previewSession({ ...options, provider: "myflicker", ref: sourcePath, turns: 30 });
+  assert.equal(correctedPreview.turns.length, 8);
+
+  await writeFile(replacementPath, jsonl(
+    { type: "config", config: {} },
+    { type: "message", role: "user", text: "CORRECTION_BODY" },
+    { type: "message", role: "assistant", text: "CORRECTED_REPLY" },
+    { type: "message", role: "user", text: "FOLLOW_UP_BODY" },
+    { type: "message", role: "assistant", text: "FOLLOW_UP_REPLY" },
+  ));
+  const followedUp = await listSessions({ ...options, cwd, provider: "myflicker" });
+  assert.equal(followedUp.length, 1);
+  assert.equal(followedUp[0].messageCount, 10);
+  const followUpPreview = await previewSession({ ...options, provider: "myflicker", ref: sourcePath, turns: 30 });
+  assert.equal(followUpPreview.turns.length, 10);
 });

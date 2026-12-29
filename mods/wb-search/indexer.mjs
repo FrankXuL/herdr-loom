@@ -789,10 +789,14 @@ async function readSession(provider, descriptor, stat, onReadFile = null, rewind
   }
   if (driver !== "agy-jsonl") return readJsonlSession(provider, descriptor.sessionRef, descriptor.sessionRef, driver, stat, null, null, null, onReadFile);
   const fallback = await readAgyHistory(descriptor.profileRoot, descriptor.id);
-  const data = descriptor.transcriptRef
+  const metadata = rewindAliases?.rewindHistory?.[provider.id]?.[descriptor.sessionRef];
+  const exactDatabase = metadata?.mode === "exact" && descriptor.transcriptRef
+    ? await readAgyDatabase(descriptor.profileRoot, descriptor.id)
+    : null;
+  const data = descriptor.transcriptRef && !exactDatabase?.turns.length
     ? await readJsonlSession(provider, descriptor.sessionRef, descriptor.transcriptRef, driver, stat, fallback.cwd, fallback.title, null, onReadFile)
     : null;
-  const databaseData = data ? null : await readAgyDatabase(descriptor.profileRoot, descriptor.id);
+  const databaseData = data ? null : exactDatabase ?? await readAgyDatabase(descriptor.profileRoot, descriptor.id);
   const turns = data
     ? null
     : databaseData.turns

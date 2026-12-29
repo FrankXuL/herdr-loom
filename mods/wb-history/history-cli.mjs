@@ -754,6 +754,8 @@ function withRewindContext(metadata, data, retain = 0) {
   return {
     ...data,
     ...collector,
+    firstMessage: collector.firstMessage || data?.firstMessage || "",
+    messageCount: prefix.length + (data?.messageCount ?? data?.turns?.length ?? 0),
     cwd: data?.cwd ?? metadata.cwd ?? null,
     title: null,
   };
@@ -1271,9 +1273,15 @@ async function listAgy(cwd, geminiRoot, {
       brainIds.get(profileRoot)?.has(id) ? fs.stat(transcriptRef).catch(() => null) : null,
     ]);
     if ((!dbStat || !dbStat.isFile()) && metadata?.mode !== "context") continue;
-    let data = transcriptStat?.isFile()
-      ? await readAgy(transcriptRef, 0)
-      : metadata ? await readAgyDatabase(sessionRef, 0) : null;
+    let data = null;
+    if (metadata?.mode === "exact" && dbStat?.isFile()) {
+      data = await readAgyDatabase(sessionRef, 0);
+      if (!data.messageCount && transcriptStat?.isFile()) data = await readAgy(transcriptRef, 0);
+    } else if (transcriptStat?.isFile()) {
+      data = await readAgy(transcriptRef, 0);
+    } else if (metadata) {
+      data = await readAgyDatabase(sessionRef, 0);
+    }
     if (metadata?.mode === "context") data = withRewindContext(metadata, data);
     const cli = cliRows.get(id);
     sessions.push({
@@ -1598,11 +1606,27 @@ export function historyProviderChoices(providers) {
   }));
 }
 
-async function agyPreviewPath(ref, home, env, configuredRoot = null) {
+async function agyPreviewPath(ref, home, env, configuredRoot = null, preferDatabase = false) {
   const id = path.basename(String(ref)).replace(/\.db$/i, "");
   if (!/^[A-Za-z0-9_-]{16,128}$/.test(id)) return null;
   const geminiRoot = configuredRoot ?? path.resolve(env.GEMINI_HOME || path.join(home, ".gemini"));
   const profiles = await geminiProfiles(geminiRoot);
+  if (preferDatabase) {
+    for (const profileRoot of profiles) {
+      const database = path.join(profileRoot, "conversations", `${id}.db`);
+      try {
+        if (!(await fs.stat(database)).isFile()) continue;
+        const [fullTranscript, transcript] = agyTranscriptPath(profileRoot, id);
+        let transcriptRef = null;
+        for (const file of [fullTranscript, transcript]) {
+          try {
+            if ((await fs.stat(file)).isFile()) { transcriptRef = file; break; }
+          } catch {}
+        }
+        return { database, ...(transcriptRef ? { transcript: transcriptRef } : {}), profileRoot, id };
+      } catch {}
+    }
+  }
   for (const profileRoot of profiles) {
     const [fullTranscript, transcript] = agyTranscriptPath(profileRoot, id);
     for (const file of [fullTranscript, transcript]) {
@@ -1695,8 +1719,16 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
   let transcript = resolvedRef;
   let agySource = null;
   if (driver === "agy-jsonl") {
-    agySource = await agyPreviewPath(resolvedRef, home, env, historyRoot(record, { home, env }));
-    transcript = agySource?.transcript ?? null;
+    agySource = await agyPreviewPath(
+      resolvedRef,
+      home,
+      env,
+      historyRoot(record, { home, env }),
+      rewindMetadata?.mode === "exact",
+    );
+    transcript = agySource?.database && rewindMetadata?.mode === "exact"
+      ? null
+      : agySource?.transcript ?? null;
   } else if (driver === "myflicker-jsonl") {
     const history = record.history;
     const override = history.envRoot && typeof env[history.envRoot] === "string" && env[history.envRoot]
@@ -1726,6 +1758,7 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
   } else if (driver === "agy-jsonl" && agySource?.database) {
     const historyDisplay = await readAgyHistoryDisplay(agySource.profileRoot, agySource.id);
     let data = await readAgyDatabase(agySource.database, count, historyDisplay);
+    if (!data.messageCount && agySource.transcript) data = await readAgy(agySource.transcript, count);
     if (rewindMetadata?.mode === "context") data = withRewindContext(rewindMetadata, data, count);
     visible = data.turns.map((turn) => ({ role: turn.role, text: trimText(turn.text, MAX_PREVIEW_TEXT) }));
   } else if (rewindMetadata?.mode === "context") {

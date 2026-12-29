@@ -84,6 +84,7 @@ export function liveSteps(it, children) {
 // terminal output. Ordinary work groups retain their live-card behavior.
 export function groupCards(r, open, children, limit = Infinity) {
   if (open) return r.items;
+  if (r.delegatedProcess) return [];
   if (r.executionGroup) {
     if (r.hasApproval) {
       let approval = null;
@@ -321,6 +322,48 @@ function executionProjection(items, state) {
   return byItem;
 }
 
+// Process items belong to another host, whose item IDs can collide with this
+// Chat or with another Delegated Session. Namespace both IDs and parent links.
+function delegationProcess(run) {
+  if (!Array.isArray(run.processItems) || !run.processItems.length) return null;
+  const prefix = `delegated:${encodeURIComponent(run.id)}:`;
+  const active = run.status === "starting" || run.status === "running";
+  const items = run.processItems.filter((item) => ["assistant", "thinking", "tool"].includes(item.kind)).map((item) => ({ ...item, id: prefix + item.id,
+    ...(item.parent ? { parent: prefix + item.parent } : {}),
+    ...(!active && item.streaming ? { streaming: false } : {}),
+    ...(!active && item.kind === "tool" && ["running", "pending"].includes(item.status) ? { status: "stopped" } : {}),
+  }));
+  const phase = active ? "working" : run.status === "failed" ? "error" : run.status === "stopped" ? "stopped" : "idle";
+  const projection = executionProjection(items, { phase, dialog: null });
+  const first = items.find((item) => projection.get(item)?.start);
+  const projected = first && projection.get(first)?.row;
+  if (!projected) return null;
+  const displayed = active ? run.streamText : run.noFinalReply ? run.partial : run.result;
+  const displayedIds = new Set();
+  if (typeof displayed === "string" && displayed.trim()) {
+    const tail = [];
+    let remaining = displayed;
+    for (let i = projected.items.length - 1; i >= 0; i--) {
+      const item = projected.items[i];
+      if (item.kind === "tool") break;
+      if (item.kind !== "assistant" || !item.text?.trim()) continue;
+      if (!remaining.endsWith(item.text)) break;
+      tail.push(item);
+      remaining = remaining.slice(0, -item.text.length);
+      if (!remaining) {
+        for (const entry of tail) displayedIds.add(entry.id);
+        break;
+      }
+      if (!remaining.endsWith("\n\n")) break;
+      remaining = remaining.slice(0, -2);
+    }
+  }
+  const processItems = projected.items.filter((item) => !displayedIds.has(item.id));
+  if (!processItems.length) return null;
+  return { ...projected, id: `g-delegated:${encodeURIComponent(run.id)}`, items: processItems,
+    children: childrenOf(items), delegatedProcess: true, hasApproval: false, progressItem: null };
+}
+
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"delegation-prompt"|"delegation-reply"|"footer"|"activity", ...},
 // with `rows.children` (childrenOf) for the agent cards and `rows.hasDelegations`
 // for the Primary Agent's speaker header. Delegation Runs are inserted by
@@ -372,6 +415,7 @@ export function buildRows(items, state, runs = []) {
       rows.push({
         id: `reply-${run.id}`, kind: "delegation-reply", run, latest: isLatest,
         dialog: run.dialog ?? null, waiting: run.waiting ?? null,
+        processGroup: delegationProcess(run),
       });
       continue;
     }

@@ -933,3 +933,164 @@ test("bubbles wear a 12 px radius with a 4 px tail, and notices/activity align t
   const activity = render({ id: "activity", kind: "activity" }, context({ activity: { text: "Working", since: 9_500 } }));
   assert.equal(activity._children[0]._props.pl?.[0], 38, "the live activity line shares the axis too");
 });
+
+test("Delegation Run process details are isolated, exclude the displayed answer, and preserve order", () => {
+  const make = (id) => ({ id, status: "completed", result: "final answer", processItems: [
+    { id: "thought", kind: "thinking", text: "reasoning", ts: 1 },
+    { id: "tool", kind: "tool", name: "read", status: "done", ts: 2 },
+    { id: "answer", kind: "assistant", text: "final answer", stopReason: "end_turn", ts: 3 },
+  ] });
+  const rows = buildRows([], state(), [make("a"), make("b")]);
+  const [a, b] = rows.filter((row) => row.kind === "delegation-reply");
+  assert.ok(a.processGroup && b.processGroup);
+  assert.notEqual(a.processGroup.id, b.processGroup.id);
+  assert.deepEqual(a.processGroup.items.map((item) => item.kind), ["thinking", "tool"]);
+  assert.notEqual(a.processGroup.items[0].id, b.processGroup.items[0].id);
+  assert.equal(defaultOpen(a.processGroup), false);
+});
+
+test("live Delegation Run displays last real event age and expandable process", () => {
+  const run = { id: "live", status: "running", ts: 1000, lastEventAt: 6000, progress: "Reading file", processItems: [
+    { id: "t", kind: "tool", name: "read", title: "Read file", status: "running", ts: 5000 },
+  ] };
+  const row = buildRows([], state(), [run]).find((r) => r.kind === "delegation-reply");
+  const folded = render(row, context());
+  assert.match(allText(folded), /Reading file/);
+  assert.match(allText(folded), /4(?:\.0)?s.*ago/);
+  assert.match(allText(folded), /Execution details/);
+  const realCards = loadCards({ duration: (ms) => `${ms / 1000}s` }, ["row"]);
+  const expanded = realCards.row(row, context({ groupOpen: () => true }));
+  assert.match(allText(expanded), /Read file/);
+});
+
+test("process expansion is scoped to each run and does not duplicate displayed live or stopped output", () => {
+  const make = (id, status, body) => ({ id, status, ts: 1000, ...(status === "running" ? { streamText: body } : { result: body }), processItems: [
+    { id: "step", kind: "tool", name: "read", status: "done", ts: 2000 },
+    { id: "message", kind: "assistant", text: body, streaming: status === "running", ts: 3000 },
+  ] });
+  const rows = buildRows([], state(), [make("one", "running", "live body"), make("two", "stopped", "stopped body")]);
+  const [one, two] = rows.filter((r) => r.kind === "delegation-reply");
+  assert.notEqual(one.processGroup.id, two.processGroup.id);
+  const realCards = loadCards({ duration: (ms) => `${ms / 1000}s` }, ["row"]);
+  let toggled;
+  const c = context({ groupOpen: () => true, toggle: (id) => { toggled = id; } });
+  const element = realCards.row(one, c);
+  assert.equal(allText(element).split("live body").length - 1, 1);
+  allNodes(element).find((node) => node._id === `grp-${one.processGroup.id}`).click({}, {});
+  assert.equal(toggled, one.processGroup.id);
+  assert.equal(allText(realCards.row(two, c)).split("stopped body").length - 1, 1);
+  assert.equal(defaultOpen(two.processGroup), false);
+});
+
+test("queued and waiting states are explicit and missing event time is honest", () => {
+  const queued = allText(render(replyRow({ id: "queued", status: "starting", progress: "Waiting for previous turn…" }), context()));
+  assert.match(queued, /Waiting for previous turn/);
+  assert.doesNotMatch(queued, /Working/);
+  assert.doesNotMatch(queued, /Waiting for first update/);
+  const working = allText(render(replyRow({ id: "working", status: "running" }), context()));
+  assert.match(working, /Waiting for first update/);
+  const waiting = allText(render(replyRow({ id: "waiting", status: "running", waiting: { title: "Input required" } }), context()));
+  assert.match(waiting, /Waiting for your response/);
+  assert.match(waiting, /Answer in Peek/);
+});
+
+test("settled runs do not animate stale streaming thoughts or running tools", () => {
+  const run = { id: "stopped", status: "stopped", result: "partial", processItems: [
+    { id: "thinking", kind: "thinking", text: "thought", streaming: true },
+    { id: "tool", kind: "tool", name: "read", status: "running" },
+  ] };
+  const group = buildRows([], state(), [run]).find((r) => r.kind === "delegation-reply").processGroup;
+  assert.equal(group.items[0].streaming, false);
+  assert.equal(group.items[1].status, "stopped");
+  assert.equal(run.processItems[0].streaming, true, "the host item is not mutated");
+  assert.equal(defaultOpen(group), false);
+});
+
+test("multi-part stopped output appears once outside its process history", () => {
+  const run = { id: "stop-parts", status: "stopped", result: "part one\n\npart two", processItems: [
+    { id: "tool", kind: "tool", name: "read", status: "done" },
+    { id: "a", kind: "assistant", text: "part one" },
+    { id: "b", kind: "assistant", text: "part two" },
+  ] };
+  const row = buildRows([], state(), [run]).find((r) => r.kind === "delegation-reply");
+  assert.deepEqual(row.processGroup.items.map((item) => item.kind), ["tool"]);
+});
+
+test("repeated process prose remains available when only the last copy is displayed", () => {
+  const run = { id: "repeat", status: "completed", noFinalReply: true, partial: "same text", processItems: [
+    { id: "earlier", kind: "assistant", text: "same text", phase: "commentary" },
+    { id: "tool", kind: "tool", name: "read", status: "done" },
+    { id: "later", kind: "assistant", text: "same text" },
+  ] };
+  const row = buildRows([], state(), [run]).find((r) => r.kind === "delegation-reply");
+  assert.equal(row.processGroup.items.filter((item) => item.kind === "assistant").length, 1);
+  assert.match(row.processGroup.items[0].id, /earlier$/);
+});
+
+test("hovering delegated process output never exposes Primary Chat reply actions", () => {
+  const run = { id: "scoped", status: "completed", result: "answer", processItems: [
+    { id: "progress", kind: "assistant", text: "preparing", phase: "commentary" },
+    { id: "tool", kind: "tool", name: "read", status: "done" },
+    { id: "answer", kind: "assistant", text: "answer", stopReason: "end_turn" },
+  ] };
+  const row = buildRows([], state(), [run]).find((r) => r.kind === "delegation-reply");
+  const progress = row.processGroup.items.find((item) => item.kind === "assistant");
+  const realCards = loadCards({}, ["row"]);
+  let toggled = null;
+  const nodes = allNodes(realCards.row(row, context({ groupOpen: () => true, hover: progress.id, quoteReply() {},
+    toggle: (id) => { toggled = id; } })));
+  assert.equal(nodes.some((node) => node._id === `quote-${progress.id}`), false);
+  const tool = row.processGroup.items.find((item) => item.kind === "tool");
+  nodes.find((node) => node._id === `tool-${tool.id}`).click({}, {});
+  assert.equal(toggled, tool.id, "tool details remain independently clickable");
+});
+
+function loadClockTick(source, clock) {
+  const start = source.indexOf("  clockTick() {");
+  const end = source.indexOf("\n  }", start);
+  assert.ok(start >= 0 && end > start);
+  return new Function("Date", `return function() { ${source.slice(start + "  clockTick() {".length, end)} };`)(clock);
+}
+
+test("clock refreshes an active Delegation Run while the Primary Chat is idle", async () => {
+  const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
+  let now = 6000, calls = 0;
+  const tickClock = loadClockTick(source, { now: () => now });
+  const view = { lastSec: 5, groupMode: false, store: { working: () => false, state: { dialog: null } },
+    timelineRuns: () => { calls++; return [{ status: "running" }]; } };
+  assert.equal(tickClock.call(view), true);
+  assert.equal(view.lastSec, 6);
+  assert.equal(tickClock.call(view), false);
+  assert.equal(calls, 1, "same-second ticks do not scan the runs");
+  view.timelineRuns = () => [{ status: "completed" }];
+  now = 7000;
+  assert.equal(tickClock.call(view), false);
+  view.store.working = () => true;
+  now = 8000;
+  assert.equal(tickClock.call(view), true, "Primary Agent activity also refreshes");
+});
+test("Group Chat timer refreshes a silent active Member Turn once per second and stops when settled", async () => {
+  const source = await readFile(new URL("../mods/chat/main.js", import.meta.url), "utf8");
+  const start = source.indexOf("  groupTick(cx) {");
+  const end = source.indexOf("\n  }", start);
+  assert.ok(start >= 0 && end > start);
+  const body = source.slice(start + "  groupTick(cx) {".length, end);
+  let now = 6000, notices = 0;
+  const tick = new Function("cx", "focused", "Date", body);
+  const view = { lastSec: 5, peekMode: true, groupGitAt: 6000, sweptAt: 6000,
+    myPane: () => null, syncGroupTitle: () => false, publishGroups: () => false,
+    syncGroupMemberOwners() {}, publishGroupContext() {}, refreshGroupBranch() {}, sweepOrphans() {},
+    debug: { mark() {} }, timelineRuns: () => [{ status: "running" }], groupMode: true };
+  view.clockTick = loadClockTick(source, { now: () => now });
+  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  assert.equal(notices, 1);
+  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  assert.equal(notices, 1);
+  now = 7000;
+  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  assert.equal(notices, 2);
+  view.timelineRuns = () => [{ status: "completed" }];
+  now = 8000;
+  tick.call(view, { notify: () => notices++ }, () => null, { now: () => now });
+  assert.equal(notices, 2);
+});

@@ -608,7 +608,7 @@ export class DelegationController {
       text, images, imageCount: images.length, mode, status: "starting", progress: null, result: null, error: null,
       anchorItemId: typeof anchorItemId === "string" && anchorItemId ? anchorItemId : null,
       terminal: null, dialog: null, waiting: null, sessionClosed: false,
-      external: false, steered: false, streamText: null, model: null, durationMs: null,
+      external: false, steered: false, streamText: null, processItems: [], lastEventAt: null, model: null, durationMs: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -760,7 +760,10 @@ export class DelegationController {
       // The turn lands where the person is reading now (see #externalAnchor).
       anchorItemId: this.#externalAnchor(session),
       terminal: session.host?.address ?? null, dialog: null, waiting: null, sessionClosed: false,
-      external: true, steered: false, streamText: null, blocks: null, model: null, durationMs: null,
+      external: true, steered: false, streamText: null,
+      processItems: Array.isArray(update.processItems) ? update.processItems : [],
+      lastEventAt: Number.isFinite(update.lastEventAt) ? update.lastEventAt : null,
+      blocks: null, model: null, durationMs: null,
       stopRequested: false, stopPromise: null,
     };
     this.runs.push(run);
@@ -872,6 +875,19 @@ export class DelegationController {
         run.streamText = text;
         changed = true;
       }
+    }
+    // The provider item snapshot is a warm-session UI detail. It remains
+    // turn-scoped in memory and never participates in the durable result.
+    // `lastEventAt` is a display timestamp; callback order, not wall-clock time,
+    // determines which full process snapshot is latest.
+    const eventAt = Number.isFinite(update.lastEventAt) ? update.lastEventAt : null;
+    if (Array.isArray(update.processItems)) {
+      run.processItems = update.processItems;
+      changed = true;
+    }
+    if (eventAt !== null && run.lastEventAt !== eventAt) {
+      run.lastEventAt = eventAt;
+      changed = true;
     }
     // Rich warm blocks (syntax-highlighted code, Mermaid) for a finished reply,
     // kept in memory only: a cold restore reads Markdown instead.
@@ -1211,6 +1227,8 @@ export class DelegationController {
         // The live streaming body is never written to the sidecar: a restored
         // turn reads its settled reply instead.
         streamText: null,
+        processItems: [],
+        lastEventAt: null,
         steered: saved.steered === true,
         imageCount: Number.isInteger(saved.imageCount) ? saved.imageCount : 0,
         external: saved.external === true,

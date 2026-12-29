@@ -755,6 +755,16 @@ export default class HerdrChat extends View {
     else this.composer.focus();
   }
 
+  // Both Chat modes need a clock while a recipient works, even if no provider
+  // events arrive. Only notify on second boundaries and while it is useful.
+  clockTick() {
+    const sec = Math.floor(Date.now() / 1000);
+    if (sec === this.lastSec) return false;
+    this.lastSec = sec;
+    return (!this.groupMode && (this.store.working() || this.store.state.dialog))
+      || this.timelineRuns().some((run) => run.status === "starting" || run.status === "running");
+  }
+
   tick(cx) {
     if (this.groupMode) return this.groupTick(cx);
     if (this.autonomous?.isEnabled() && !this.autonomous.looping) this.runAutonomousWatch(cx);
@@ -824,9 +834,7 @@ export default class HerdrChat extends View {
     if (this.conn.status === "connected" && this.store.loaded) this.syncTheme(cx);
     if (this.svgWanted?.size) this.loadSizes(cx);
     if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
-    // Elapsed seconds (thinking, the activity line) while Pi works: data, once a second.
-    const sec = Math.floor(Date.now() / 1000);
-    if ((this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
+    if (this.clockTick()) changed = true;
     if (this.copiedAt.size) for (const [k, at] of this.copiedAt) if (Date.now() - at > 1500) {
       this.copiedAt.delete(k);
       changed = true;
@@ -1613,6 +1621,7 @@ export default class HerdrChat extends View {
   // its published state, its members' context bars and the flash line.
   groupTick(cx) {
     let changed = false;
+    if (this.clockTick()) changed = true;
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     // Only the view knows which tab the person is looking at, so focus is what
     // clears a finished reply's `done` (spec #34 2D-2).
@@ -4022,7 +4031,8 @@ export default class HerdrChat extends View {
 
   toggle(id, cx) {
     if (id.startsWith("g-")) {
-      const r = buildRows(this.timelineItems(), this.store.state, this.timelineRuns()).find((x) => x.id === id);
+      const rows = this.chatRows();
+      const r = rows.find((x) => x.id === id) ?? rows.find((x) => x.processGroup?.id === id)?.processGroup;
       const now = this.groups.get(id) ?? (r ? defaultOpen(r) : false);
       this.groups.set(id, !now);
       this.animateGroup(id, now ? "close" : "open", cx);
@@ -5457,8 +5467,8 @@ export default class HerdrChat extends View {
   syncAgentScrolls(rows = this.chatRows()) {
     const groups = new Map();
     const groupIds = new Set();
-    for (const row of rows) {
-      if (row.kind !== "group") continue;
+    const processGroups = rows.map((row) => row.processGroup).filter(Boolean);
+    for (const row of [...rows.filter((row) => row.kind === "group"), ...processGroups]) {
       groupIds.add(row.id);
       const active = row.items.some((it) => it.kind === "thinking" ? it.streaming
         : it.kind === "assistant" ? Boolean(it.streaming)
@@ -5469,7 +5479,8 @@ export default class HerdrChat extends View {
     for (const id of this.groupPages.keys()) if (!groupIds.has(id)) this.groupPages.delete(id);
     const steps = new Map();
     const bodies = new Map();
-    for (const it of this.store.items) {
+    const processItems = processGroups.flatMap((group) => [...group.items, ...[...group.children.values()].flat()]);
+    for (const it of [...this.store.items, ...processItems]) {
       if (it.kind !== "tool") continue;
       if (it.detail?.type === "agent") {
         if (this.expanded.has(`kids:${it.id}`)) {

@@ -6,6 +6,7 @@ import test from "node:test";
 import { memberTarget } from "../mods/chat/group-controller.js";
 import { GroupStore } from "../mods/chat/groups.js";
 import { GroupController } from "../mods/chat/group-controller.js";
+import { encodeGroupContext } from "../mods/chat/group-context.js";
 import { buildRows } from "../mods/chat/rows.js";
 
 // The snapshot store's file access, in memory: the same CAS contract as main.js.
@@ -389,6 +390,56 @@ test("a Member Turn streams its answer and pulse without writing either to the s
   await until(() => controller.runs()[0].status === "completed", "the turn settles");
   assert.equal(controller.runs()[0].streamText, null, "a settled reply replaces its stream");
   assert.equal(controller.runs()[0].progress, null);
+});
+
+test("a Member Turn keeps live process details out of the Group snapshot and shared context", async () => {
+  const gate = deferred();
+  const { controller, adapter, store } = await makeGroup({ seed: ["codex", "claude"], sendGate: gate });
+  const [codex, claude] = controller.active();
+  const dispatch = controller.dispatch({ target: memberTarget(codex), text: "inspect" });
+  await until(() => adapter.started.length === 1, "the codex host starts");
+  const host = adapter.started[0];
+  const items = [
+    { id: "thought-1", kind: "thinking", text: "private reasoning marker", streaming: true },
+    { id: "tool-1", kind: "tool", name: "read_file", status: "running", output: "private tool output marker" },
+  ];
+  host.updates({ progress: "Waiting for previous turn…", processItems: items, lastEventAt: 5100 }, controller.state().turns[0].id);
+
+  const starting = controller.runs()[0];
+  assert.equal(starting.status, "starting", "waiting progress does not mark the new Member Turn running");
+  assert.equal(starting.progress, "Waiting for previous turn…");
+  assert.deepEqual(starting.processItems, items);
+  assert.equal(starting.lastEventAt, 5100);
+  const repeated = items.map((item) => item.kind === "tool" ? { ...item, output: "another chunk" } : item);
+  host.updates({ processItems: repeated, lastEventAt: 5150 }, controller.state().turns[0].id);
+  assert.deepEqual(controller.runs()[0].processItems, repeated, "same-name activity still publishes its latest snapshot");
+  assert.equal(controller.runs()[0].lastEventAt, 5150);
+  const clockBack = [{ id: "tool-1", kind: "tool", name: "read_file", status: "running", output: "clock moved back" }];
+  host.updates({ processItems: clockBack, lastEventAt: 5000 }, controller.state().turns[0].id);
+  assert.deepEqual(controller.runs()[0].processItems, clockBack, "a wall-clock rollback cannot block the latest host snapshot");
+  host.updates({ processItems: [{ ...clockBack[0], output: "same millisecond" }], lastEventAt: 5000 }, controller.state().turns[0].id);
+  assert.equal(controller.runs()[0].processItems[0].output, "same millisecond", "same-time events still publish snapshots");
+  host.updates({ processItems: [], lastEventAt: 5160 }, controller.state().turns[0].id);
+  assert.deepEqual(controller.runs()[0].processItems, [], "an empty full snapshot removes prior live activity");
+  host.updates({ processItems: repeated, lastEventAt: 5170 }, controller.state().turns[0].id);
+
+  gate.resolve({ disposition: "started" });
+  const turn = await dispatch;
+  host.updates({ status: "completed", result: "public final answer", processItems: repeated, lastEventAt: 5200 }, turn.id);
+  await until(() => controller.runs()[0].status === "completed", "the Member Turn settles");
+  const run = controller.runs()[0];
+  assert.deepEqual(run.processItems, repeated, "terminal warm state retains the last process snapshot");
+  assert.equal(run.lastEventAt, 5200);
+  host.updates({ processItems: [{ id: "late", kind: "tool", name: "old turn" }], lastEventAt: 5300 }, turn.id);
+  assert.deepEqual(controller.runs()[0].processItems, repeated, "a late frame cannot change a terminal Member Turn");
+
+  const saved = JSON.parse(store.latest);
+  assert.equal(saved.turns[0].processItems, undefined, "the Group snapshot has no live process items");
+  assert.equal(saved.turns[0].lastEventAt, undefined, "the Group snapshot has no live event time");
+  assert.doesNotMatch(store.latest, /private reasoning marker|private tool output marker/);
+  const context = encodeGroupContext({ snapshot: controller.state(), member: claude });
+  assert.match(context.text, /public final answer/);
+  assert.doesNotMatch(context.text, /private reasoning marker|private tool output marker/);
 });
 
 test("Enter on a working member steers it: the superseded turn settles stopped and merged", async () => {

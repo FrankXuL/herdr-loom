@@ -96,13 +96,15 @@ export function promotedTabProps(member, cwd = null) {
 
 // What a host update settles on the Member Turn it belongs to, or null when the
 // update is about the session (its native file, the dialog it blocks on).
-// `streamText` and `progress` ride along as the live half of a turn: they change
-// on every host frame, so they never reach the snapshot (see `#keepLive`).
+// `streamText`, `progress`, process items and event time are the live half of a
+// turn: they never reach the Group snapshot (see `#keepLive`).
 export function memberTurnPatch(update = {}) {
   const status = update.status;
   const live = {};
   if (Object.hasOwn(update, "progress")) live.progress = update.progress ?? null;
   if (Object.hasOwn(update, "streamText")) live.streamText = typeof update.streamText === "string" ? update.streamText : null;
+  if (Array.isArray(update.processItems)) live.processItems = update.processItems;
+  if (Number.isFinite(update.lastEventAt)) live.lastEventAt = update.lastEventAt;
   if (Object.hasOwn(update, "blocks")) live.blocks = Array.isArray(update.blocks) && update.blocks.length ? update.blocks : null;
   if (!TERMINAL.has(status) && status !== "running") return Object.keys(live).length ? live : null;
   if (status === "running") return { status, ...live };
@@ -118,9 +120,9 @@ export function memberTurnPatch(update = {}) {
   };
 }
 
-// The durable part of a patch: everything the snapshot keeps. The live half
-// (streamText / progress) stays in the controller for the turn being read.
-const durablePatch = ({ streamText, progress, ...rest }) => rest;
+// The durable part of a patch: everything the snapshot keeps. Live process
+// details, stream text and progress stay in the controller for this turn.
+const durablePatch = ({ streamText, progress, processItems, lastEventAt, ...rest }) => rest;
 
 // Strict addressing: a Group Chat message goes nowhere without a leading pill.
 // With text or images and no pill the draft stays and the `@` menu opens
@@ -551,15 +553,19 @@ export class GroupController {
     this.onChange();
   }
 
-  // A turn's live half: the answer still streaming and the one-line progress
-  // pulse. They change on every host frame, so they are held here, never in the
-  // snapshot (a restart reads the settled reply instead). Returns only the
-  // durable fields of `patch`, so a frame that carries nothing else settles
-  // nothing on disk.
+  // A turn's live half: the streaming answer, progress, provider process items
+  // and latest event time. They stay here, never in the Group snapshot. Returns
+  // only durable patch fields, so a live-only frame never writes to disk.
   #keepLive(runId, patch) {
+    const turn = (this.state()?.turns ?? []).find((candidate) => candidate.id === runId);
+    if (turn && TERMINAL.has(turn.status)) return durablePatch(patch);
     const live = this.turnLive.get(runId) ?? {};
     if ("streamText" in patch) live.streamText = patch.streamText;
     if ("progress" in patch) live.progress = patch.progress;
+    // This is a wall-clock display time, not an ordering key for host callbacks.
+    const eventAt = Number.isFinite(patch.lastEventAt) ? patch.lastEventAt : null;
+    if ("processItems" in patch) live.processItems = patch.processItems;
+    if (eventAt !== null) live.lastEventAt = eventAt;
     if ("blocks" in patch) live.blocks = patch.blocks;
     this.turnLive.set(runId, live);
     return durablePatch(patch);
@@ -641,8 +647,13 @@ export class GroupController {
       // half-streamed text of a finished turn. A completed turn keeps its rich
       // blocks while its host is warm, so the reply renders as it arrived.
       if (TERMINAL.has(patch?.status)) {
-        const blocks = this.turnLive.get(turnId)?.blocks;
-        if (patch.status === "completed" && Array.isArray(blocks) && blocks.length) this.turnLive.set(turnId, { blocks });
+        const previousLive = this.turnLive.get(turnId) ?? {};
+        const retainedLive = {
+          ...(patch.status === "completed" && Array.isArray(previousLive.blocks) && previousLive.blocks.length ? { blocks: previousLive.blocks } : {}),
+          ...(Array.isArray(previousLive.processItems) ? { processItems: previousLive.processItems } : {}),
+          ...(Number.isFinite(previousLive.lastEventAt) ? { lastEventAt: previousLive.lastEventAt } : {}),
+        };
+        if (Object.keys(retainedLive).length) this.turnLive.set(turnId, retainedLive);
         else this.turnLive.delete(turnId);
         this.turnModes.delete(turnId);
       }
@@ -952,6 +963,8 @@ export class GroupController {
         waiting,
         streamText: this.turnLive.get(turn.id)?.streamText ?? null,
         progress: this.turnLive.get(turn.id)?.progress ?? null,
+        processItems: this.turnLive.get(turn.id)?.processItems ?? [],
+        lastEventAt: this.turnLive.get(turn.id)?.lastEventAt ?? null,
         blocks: this.turnLive.get(turn.id)?.blocks ?? null,
       };
     });

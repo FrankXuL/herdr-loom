@@ -126,6 +126,65 @@ test("progress and final results update a Delegation Run, and terminal states ig
   assert.deepEqual(changes, [["starting"], ["running"], ["running"], ["completed"]]);
 });
 
+test("live provider process items and event time stay in memory on their Delegation Run", async () => {
+  let update;
+  let accept;
+  let sends = 0;
+  const snapshots = [];
+  const controller = new DelegationController({
+    installedProviders: async () => ["codex"],
+    persist: { save: (snapshot) => snapshots.push(snapshot) },
+    startHost: async ({ onUpdate }) => {
+      update = onUpdate;
+      return {
+        send: () => ++sends === 1 ? new Promise((resolve) => { accept = resolve; }) : Promise.resolve({ disposition: "started" }),
+        stop: async () => {}, close() {},
+      };
+    },
+  });
+
+  const dispatch = controller.dispatch({ provider: "codex", text: "Inspect", images: [] });
+  const run = controller.runs[0];
+  const first = [{ id: "tool-1", kind: "tool", name: "read_file", status: "running", args: { path: "src/a.js" } }];
+  const savesBeforeProcess = snapshots.length;
+  update({ progress: "Waiting for previous turn…", processItems: first, lastEventAt: 5000 }, run.id);
+
+  assert.equal(run.status, "starting", "a waiting progress pulse does not accept the new turn");
+  assert.equal(run.progress, "Waiting for previous turn…");
+  assert.deepEqual(run.processItems, first);
+  assert.equal(run.lastEventAt, 5000);
+  const repeatedTool = [{ ...first[0], output: "read 1 KB" }];
+  update({ processItems: repeatedTool, lastEventAt: 5100 }, run.id);
+  assert.deepEqual(run.processItems, repeatedTool, "a full same-name activity snapshot replaces the previous one");
+  assert.equal(run.lastEventAt, 5100, "a repeated tool name still advances real event time");
+  const clockBack = [{ id: "tool-1", kind: "tool", name: "read_file", status: "running", output: "clock moved back" }];
+  update({ processItems: clockBack, lastEventAt: 5050 }, run.id);
+  assert.deepEqual(run.processItems, clockBack, "a wall-clock rollback cannot block the latest host snapshot");
+  assert.equal(run.lastEventAt, 5050);
+  const sameTimestamp = [{ ...clockBack[0], output: "another update at the same millisecond" }];
+  update({ processItems: sameTimestamp, lastEventAt: 5050 }, run.id);
+  assert.deepEqual(run.processItems, sameTimestamp, "same-millisecond events still replace the snapshot");
+  update({ processItems: [], lastEventAt: 5150 }, run.id);
+  assert.deepEqual(run.processItems, [], "an empty full snapshot removes prior live activity");
+  update({ processItems: repeatedTool, lastEventAt: 5200 }, run.id);
+  assert.deepEqual(run.processItems, repeatedTool);
+  assert.equal(snapshots.length, savesBeforeProcess, "process-only updates do not persist per host frame");
+
+  await new Promise((resolve) => setImmediate(resolve));
+  accept({ disposition: "started" });
+  await dispatch;
+  update({ status: "completed", result: "Done" }, run.id);
+  assert.equal(run.status, "completed");
+  assert.deepEqual(run.processItems, repeatedTool, "terminal state retains the last live process snapshot while warm");
+  assert.equal(snapshots.at(-1).runs[0].processItems, undefined, "live process detail is not written into the sidecar");
+  assert.equal(snapshots.at(-1).runs[0].lastEventAt, undefined, "event timing is not written into the sidecar");
+  const next = await controller.dispatch({ sessionId: run.sessionId, text: "Next", images: [] });
+  assert.deepEqual(next.processItems, [], "a follow-up starts with an independent process snapshot");
+  assert.equal(next.lastEventAt, null);
+  update({ processItems: [{ id: "late", kind: "tool", name: "late old run" }], lastEventAt: 5300 }, run.id);
+  assert.deepEqual(next.processItems, [], "a terminal run's late process frame cannot bleed into the follow-up");
+});
+
 test("an error update without an explicit status fails the Delegation Run", async () => {
   let update;
   const controller = new DelegationController({
@@ -1022,7 +1081,8 @@ test("a Peek-started turn is recorded as a new Delegation Run of the same sessio
   // A turn can announce `working` before its user item lands: start empty, then
   // adopt the prompt text without a second render for the start itself.
   const before = changes.length;
-  update({ externalTurn: "start", runId: "x-1", text: "", progress: "Working" }, null);
+  const peekItems = [{ id: "peek-tool", kind: "tool", name: "read_file", status: "running" }];
+  update({ externalTurn: "start", runId: "x-1", text: "", progress: "Working", processItems: peekItems, lastEventAt: 9000 }, null);
   assert.equal(changes.length, before + 1, "the external start notifies exactly once");
   assert.equal(controller.runs.length, 2, "the Peek turn becomes its own Delegation Run");
   const turn = controller.runs[1];
@@ -1030,6 +1090,8 @@ test("a Peek-started turn is recorded as a new Delegation Run of the same sessio
   assert.equal(turn.status, "running");
   assert.equal(turn.anchorItemId, "item-7", "the new run keeps the session card's first anchor");
   assert.equal(turn.text, "");
+  assert.deepEqual(turn.processItems, peekItems, "the first Peek frame can carry live provider items");
+  assert.equal(turn.lastEventAt, 9000);
   assert.equal(first.status, "completed", "the previous turn's history card stays completed");
 
   update({ text: "Continue in Peek" }, "x-1");
@@ -1042,6 +1104,8 @@ test("a Peek-started turn is recorded as a new Delegation Run of the same sessio
   update({ status: "completed", result: "Second answer" }, "x-1");
   assert.equal(turn.status, "completed");
   assert.equal(turn.result, "Second answer");
+  update({ processItems: [{ id: "late", kind: "tool", name: "old" }], lastEventAt: 9100 }, "x-1");
+  assert.deepEqual(turn.processItems, peekItems, "a late frame cannot change a terminal Peek run");
   assert.deepEqual(sent.map(({ text }) => text), ["Do the first task"],
     "a Peek turn must not be sent through this controller's own dispatch path");
 

@@ -53,16 +53,28 @@ function validChatId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_.-]+$/.test(id);
 }
 
-function progressOf(store) {
-  const liveTool = [...store.items].reverse().find((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending"));
+function processItem(item) {
+  return item?.kind === "tool" || item?.kind === "thinking" || item?.kind === "assistant";
+}
+
+function sameProcessItems(left = [], right = []) {
+  return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function sameProcessItem(left, right) {
+  return left === right || Boolean(left && right && JSON.stringify(left) === JSON.stringify(right));
+}
+
+function progressOf(store, items = store.items) {
+  const liveTool = [...items].reverse().find((item) => item.kind === "tool" && (item.status === "running" || item.status === "pending"));
   if (liveTool) return liveTool.title || liveTool.name || "Running a tool";
   if (store.state.dialog) return "Waiting for approval";
   // The one-line pulse, kept orthogonal to the streamed Markdown body below it.
   const phase = store.state.phase;
   // A provider that streams its reasoning as an item says it is thinking even
   // before any phase reaches the snapshot.
-  if ([...store.items].reverse().find((item) => item.kind === "thinking" && item.streaming)) return "Thinking…";
-  if (phase === "thinking" || store.state.thinking) return "Thinking…";
+  if ([...items].reverse().find((item) => item.kind === "thinking" && item.streaming)) return "Thinking…";
+  if (phase === "thinking") return "Thinking…";
   if (phase === "compacting") return "Compacting…";
   return "Working…";
 }
@@ -239,12 +251,16 @@ export class DelegatedHost {
     const freshIds = new Set(fresh.map((item) => item.id));
     this.externalSeq = (this.externalSeq ?? 0) + 1;
     const runId = `x-${Date.now().toString(36)}-${this.externalSeq}`;
+    const processItems = fresh.filter(processItem);
     this.external = {
       runId,
       // A settled assistant from an earlier turn must not mark this one done;
       // a streaming placeholder emitted beside the user message still may.
       baseIds: new Set(this.store.items.filter((item) => !freshIds.has(item.id)
         && !(item.kind === "assistant" && item.streaming)).map((item) => item.id)),
+      processItems,
+      processItemById: new Map(processItems.map((item) => [item.id, item])),
+      lastPhase: this.store.state.phase,
       text: String(user?.text ?? ""),
       accepted: true,
       sawWorking: false,
@@ -257,13 +273,16 @@ export class DelegatedHost {
       lastAssistantText: null,
       completionPending: false,
       startedAt: Date.now(),
+      lastEventAt: Date.now(),
     };
-    this.onUpdate?.({ externalTurn: "start", runId, text: this.external.text, progress: progressOf(this.store) }, null);
+    this.onUpdate?.({ externalTurn: "start", runId, text: this.external.text,
+      progress: progressOf(this.store, processItems), processItems, lastEventAt: this.external.lastEventAt }, null);
   }
 
-  #trackExternal(busy, upserts = []) {
+  #trackExternal(busy, upserts = [], removes = [], snapshot = false) {
     const turn = this.external;
     if (!turn) return;
+    this.updateProcessItems(turn, upserts, removes, { snapshot });
     this.#trackAnswerItems(turn, upserts);
     const notice = trackTurnErrorNotice(turn.errorNotice, upserts, turn.baseIds);
     turn.errorNotice = notice.errorNotice;
@@ -294,7 +313,7 @@ export class DelegatedHost {
     } else if (turn.answerItems.some((item) => !item.streaming)) {
       turn.finalText = null;
     }
-    const progress = progressOf(this.store);
+    const progress = progressOf(this.store, turn.processItems);
     if (progress !== turn.lastProgress && (busy || this.store.state.dialog)) {
       turn.lastProgress = progress;
       this.onUpdate?.({ progress }, turn.runId);
@@ -400,6 +419,51 @@ export class DelegatedHost {
     if (key === this.dialogKey) return;
     this.dialogKey = key;
     this.onUpdate?.({ dialog }, null);
+  }
+
+  updateProcessItems(target, upserts = [], removes = [], { snapshot = false } = {}) {
+    const byId = target.processItemById ??= new Map();
+    let itemsChanged = false;
+    if (snapshot) {
+      const nextById = new Map();
+      for (const item of this.store.items) {
+        if (!processItem(item) || target.baseIds?.has(item.id)) continue;
+        const prior = byId.get(item.id);
+        nextById.set(item.id, sameProcessItem(prior, item) ? prior : item);
+      }
+      itemsChanged = !sameProcessItems(target.processItems ?? [], [...nextById.values()]);
+      byId.clear();
+      for (const [id, item] of nextById) byId.set(id, item);
+    } else {
+      for (const item of upserts) {
+        if (target.baseIds?.has(item.id)) continue;
+        const prior = byId.get(item.id);
+        if (processItem(item)) {
+          if (!sameProcessItem(prior, item)) {
+            byId.set(item.id, item);
+            itemsChanged = true;
+          }
+        } else if (byId.delete(item.id)) itemsChanged = true;
+      }
+      for (const id of removes) if (byId.delete(id)) itemsChanged = true;
+    }
+
+    if (itemsChanged) target.processItems = [...byId.values()];
+    const phase = this.store.state.phase;
+    const phaseChanged = target.lastPhase !== phase;
+    if (phaseChanged) target.lastPhase = phase;
+    if (!itemsChanged && !phaseChanged) return false;
+
+    target.lastEventAt = Date.now();
+    // A pending run has not been accepted by its provider yet. Keep its first
+    // activity in memory so publishRunning can deliver one complete snapshot.
+    if (target.accepted) {
+      this.#emit(target, {
+        ...(itemsChanged ? { processItems: target.processItems } : {}),
+        lastEventAt: target.lastEventAt,
+      });
+    }
+    return true;
   }
 
   record(rec) {
@@ -524,7 +588,10 @@ export class DelegatedHost {
         }
       }
     }
-    if (eventOwner) this.#trackAnswerItems(eventOwner, turnUpserts);
+    if (eventOwner) {
+      this.#trackAnswerItems(eventOwner, turnUpserts);
+      this.updateProcessItems(eventOwner, turnUpserts, removes, { snapshot: rec.t === "snapshot" });
+    }
 
     this.lastBusy = busy;
     this.maybeFinish();
@@ -532,12 +599,15 @@ export class DelegatedHost {
     // have been working before this client arrived, and its old user/assistant
     // items must never read as a `from Peek` backflow.
     if (!firstItems) this.#startExternal(fresh, becameBusy);
-    this.#trackExternal(busy, upserts);
+    this.#trackExternal(busy, upserts, removes, rec.t === "snapshot");
     for (const run of this.runs) {
       if (run.completionPending && run.accepted) this.queueFinish(run);
       if (run.accepted && !run.terminal) this.updateProgress(run);
     }
-    this.#emitStream();
+    const finalBodyArrived = upserts.some((item) => !item.parent && item.kind === "assistant"
+      && !item.streaming && !this.#isAnswerProgress(item) && !item.error
+      && !["error", "aborted"].includes(item.stopReason));
+    this.#emitStream(finalBodyArrived);
     this.#emitSessionFile();
     this.#emitDialog();
   }
@@ -589,6 +659,7 @@ export class DelegatedHost {
         && phase === "idle" && !waiting) {
         run.steerCandidate = false;
         run.queued = true;
+        this.publishWaiting(run);
         run.acceptance.resolve();
       }
       if (run.steerCandidate && run.steerEcho && !run.steerAck) continue;
@@ -625,6 +696,7 @@ export class DelegatedHost {
     acceptance.promise.catch(() => {});
     const run = {
       runId, baseIds: null, promptIds: new Set(), answerItems: [], lastAssistantText: null,
+      processItems: [], processItemById: new Map(), lastPhase: null, lastEventAt: null,
       text, images, mode, startedAt: Date.now(),
       accepted: false, started: false, queued: false, promptRemoved: false, sawWorking: false, completionPending: false,
       disposition: null, providerOutput: false,
@@ -654,6 +726,7 @@ export class DelegatedHost {
         run.steeringBaseStreamingIds = new Set(this.store.items.filter((item) => item.kind === "assistant" && item.streaming).map((item) => item.id));
       }
       run.baseIds = new Set(this.store.items.map((item) => item.id));
+      run.lastPhase = this.store.state.phase;
       const data = await this.connection.req("send", { text, images: copies, mode }, { timeout: DELEGATION_SEND_MS });
       run.disposition = turnEvents.acknowledgement(data?.disposition, mode, { accepted: run.accepted }).disposition;
       if (run.steerCandidate && ["started", "pending"].includes(run.disposition)) run.steerAck = true;
@@ -662,6 +735,7 @@ export class DelegatedHost {
         await this.detachUnused(copies);
         return { disposition: "stopped" };
       }
+      if (run.disposition === "queued" && !run.accepted && !run.started) this.publishWaiting(run);
       if (data.disposition !== "handled" && run.promptRemoved) {
         const error = new Error("The delegated agent returned the prompt without accepting it");
         if (!run.terminal) this.rejectSend(run, error);
@@ -749,8 +823,12 @@ export class DelegatedHost {
         run.lastError = null;
         run.assistantError = null;
         run.answerItems = [];
+        run.processItems = [];
+        run.processItemById.clear();
         run.baseIds = new Set(this.store.items.filter((item) => !run.promptIds.has(item.id)).map((item) => item.id));
+        run.lastPhase = this.store.state.phase;
       }
+      if (!run.terminal && !run.accepted && !run.started) this.publishWaiting(run);
       return;
     }
     run.started = true;
@@ -803,13 +881,25 @@ export class DelegatedHost {
   }
 
   publishRunning(run) {
-    const progress = progressOf(this.store) || "Working";
+    const progress = progressOf(this.store, run.processItems) || "Working";
     run.lastProgress = progress;
-    this.#emit(run, { status: "running", progress });
+    this.#emit(run, {
+      status: "running",
+      progress,
+      ...(run.processItemById.size ? { processItems: run.processItems } : {}),
+      ...(run.lastEventAt == null ? {} : { lastEventAt: run.lastEventAt }),
+    });
   }
 
   updateProgress(run, fallback = null) {
-    const progress = progressOf(this.store) || fallback || "Working";
+    const progress = progressOf(this.store, run.processItems) || fallback || "Working";
+    if (run.lastProgress === progress) return;
+    run.lastProgress = progress;
+    this.#emit(run, { progress });
+  }
+
+  publishWaiting(run) {
+    const progress = "Waiting for previous turn…";
     if (run.lastProgress === progress) return;
     run.lastProgress = progress;
     this.#emit(run, { progress });
@@ -829,10 +919,10 @@ export class DelegatedHost {
 
   // The streaming assistant body of that turn, never an earlier turn's answer.
   #streamBody(target) {
-    const assistant = [...this.store.items].reverse().find((item) => !item.parent && item.kind === "assistant"
-      && item.streaming && !target.baseIds?.has(item.id));
+    const assistant = [...(target.processItems ?? [])].reverse().find((item) => !item.parent && item.kind === "assistant");
+    if (!assistant || assistant.error || ["error", "aborted"].includes(assistant.stopReason)) return null;
     const text = assistant?.text;
-    return typeof text === "string" && text ? text : null;
+    return typeof text === "string" && text.trim() && (assistant.streaming || !this.#isAnswerProgress(assistant)) ? text : null;
   }
 
   // Publish the live answer body as its own update, distinct from `progress`:

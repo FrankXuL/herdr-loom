@@ -536,7 +536,12 @@ test("Connection applies a host patch before its res and reports the live tool a
   ]);
 
   assert.deepEqual(await sending, { disposition: "started" });
-  assert.deepEqual(updates.at(-1), { status: "running", progress: "Read src/main.js" }, "provider output accepts the prompt before the send acknowledgement is observed");
+  assert.deepEqual(updates, [{
+    status: "running",
+    progress: "Read src/main.js",
+    processItems: [{ id: "tool-1", kind: "tool", title: "Read src/main.js", status: "running" }],
+    lastEventAt: 1_800,
+  }], "the first activity and accepted status arrive in one update before the send ACK is observed");
   host.close();
 
   const startedUpdates = [];
@@ -547,8 +552,166 @@ test("Connection applies a host patch before its res and reports the live tool a
   const startedReq = request(startedRuntime.link, "send");
   startedRuntime.link.respond(startedReq.id, { disposition: "started" });
   assert.deepEqual(await startedSend, { disposition: "started" });
-  assert.deepEqual(startedUpdates, [{ status: "running", progress: "Working…" }], "a started acknowledgement reports running exactly once even without a provider patch");
+  assert.deepEqual(startedUpdates, [{ status: "running", progress: "Working…" }],
+    "a started acknowledgement reports running once and waits for a real activity event before setting its clock");
   startedHost.close();
+});
+
+test("a Delegation Run publishes its ordered process items and activity time without using the thinking level", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  const sending = host.send({ runId: "process-run", text: "Inspect and answer" });
+  await until(() => request(runtime.link, "send"), "the process run send");
+  runtime.link.respond(request(runtime.link, "send").id, { disposition: "started" });
+  await sending;
+
+  runtime.clock.value = 1_010;
+  runtime.link.patch(1, { phase: "working", thinking: "high" }, [
+    { id: "process-user", kind: "user", source: "composer", text: "Inspect and answer" },
+    { id: "process-think-a", kind: "thinking", text: "First thought", streaming: true, ts: 1_001 },
+    { id: "process-commentary", kind: "assistant", phase: "commentary", text: "Checking files", streaming: true, ts: 1_002 },
+    { id: "process-tool", kind: "tool", name: "bash", title: "Read files", status: "running", output: "one", ts: 1_003 },
+    { id: "process-child", parent: "process-tool", kind: "assistant", phase: "commentary", text: "Tool detail", streaming: true, ts: 1_004 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "process-run" && update.processItems), "the first process projection");
+  const first = updates.filter(([id, update]) => id === "process-run" && update.processItems).at(-1)?.[1];
+  assert.deepEqual(first?.processItems?.map((item) => item.id), [
+    "process-think-a", "process-commentary", "process-tool", "process-child",
+  ]);
+  assert.equal(first.lastEventAt, 1_010);
+  assert.ok(updates.some(([id, update]) => id === "process-run" && update.progress === "Read files"),
+    "the live tool remains the current action even when thinking is configured");
+  assert.ok(updates.some(([id, update]) => id === "process-run" && update.streamText === "Checking files"),
+    "live commentary remains visible as the current reply body");
+
+  runtime.clock.value = 1_020;
+  runtime.link.patch(2, { phase: "working", thinking: "high" }, [
+    { id: "process-think-a", kind: "thinking", text: "First thought finished", streaming: false, durationMs: 10, ts: 1_001 },
+    { id: "process-think-b", kind: "thinking", text: "Second thought", streaming: true, ts: 1_011 },
+    { id: "process-tool", kind: "tool", name: "bash", title: "Read files", status: "running", output: "one\ntwo", ts: 1_003 },
+    { id: "process-commentary", kind: "assistant", phase: "commentary", text: "Still checking", streaming: false, ts: 1_002 },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "process-run" && update.lastEventAt === 1_020), "second-thought activity");
+  const second = updates.filter(([id, update]) => id === "process-run" && update.processItems).at(-1)?.[1];
+  assert.deepEqual(second.processItems.map((item) => item.id), [
+    "process-think-a", "process-commentary", "process-tool", "process-child", "process-think-b",
+  ], "same-id item updates replace in place and a new thinking item appends in provider order");
+  assert.equal(second.processItems.find((item) => item.id === "process-tool").output, "one\ntwo");
+  assert.equal(second.lastEventAt, 1_020, "new thinking and substantive same-title tool output count as activity");
+  assert.ok(updates.some(([id, update]) => id === "process-run" && update.progress === "Read files"),
+    "thinking level does not override an active tool");
+
+  const count = updates.filter(([id, update]) => id === "process-run" && update.processItems).length;
+  runtime.clock.value = 1_025;
+  runtime.link.patch(3, { phase: "compacting", thinking: "high" }, []);
+  await until(() => updates.some(([id, update]) => id === "process-run" && update.lastEventAt === 1_025), "the phase activity update");
+  const phaseUpdate = updates.filter(([id, update]) => id === "process-run" && update.lastEventAt).at(-1)?.[1];
+  assert.equal(phaseUpdate.lastEventAt, 1_025, "a phase transition refreshes activity without republishing unchanged items");
+  assert.equal(updates.filter(([id, update]) => id === "process-run" && update.processItems).length, count);
+
+  runtime.clock.value = 1_030;
+  runtime.link.patch(4, { phase: "compacting", thinking: "high" }, [
+    { id: "process-tool", kind: "tool", name: "bash", title: "Read files", status: "running", output: "one\ntwo", ts: 1_003 },
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(updates.filter(([id, update]) => id === "process-run" && update.processItems).length, count,
+    "an identical repeated item does not publish a duplicate process snapshot");
+  assert.equal(updates.filter(([id, update]) => id === "process-run" && update.lastEventAt).at(-1)[1].lastEventAt, 1_025,
+    "an identical repeated item does not refresh activity time");
+
+  runtime.clock.value = 1_035;
+  runtime.link.patch(5, { phase: "idle", thinking: "high" }, [
+    { id: "process-tool", kind: "tool", name: "bash", title: "Read files", status: "completed", output: "one\ntwo", ts: 1_003 },
+    { id: "process-final", kind: "assistant", text: "Done", streaming: false, stopReason: "stop", ts: 1_030 },
+  ], ["process-child"]);
+  await until(() => updates.some(([id, update]) => id === "process-run" && update.status === "completed"), "the process run to complete");
+  assert.equal(updates.filter(([id, update]) => id === "process-run" && update.lastEventAt === 1_030).length, 0,
+    "an identical repeated item does not refresh activity time");
+  const completed = updates.filter(([id, update]) => id === "process-run" && update.status === "completed").at(-1)[1];
+  const finalProcess = updates.filter(([id, update]) => id === "process-run" && update.processItems).at(-1)[1];
+  assert.equal(completed.result, "Done", "process history remains separate from the terminal answer");
+  assert.ok(updates.some(([id, update]) => id === "process-run" && update.streamText === "Done"),
+    "a non-streaming final body is published independently when it arrives");
+  assert.ok(finalProcess.processItems.some((item) => item.id === "process-final"), "the non-streaming final assistant item closes the activity snapshot");
+  assert.equal(finalProcess.processItems.some((item) => item.id === "process-child"), false, "removed child items leave the process snapshot");
+  assert.equal(finalProcess.lastEventAt, 1_035, "tool completion and the idle phase update the activity time");
+  assert.equal(completed.processItems, undefined, "the terminal update does not repeat the full process snapshot");
+  assert.equal(completed.lastEventAt, undefined, "the terminal update does not repeat the activity timestamp");
+  host.close();
+});
+
+test("a Peek turn publishes process items from its external run boundary", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  runtime.clock.value = 2_010;
+  runtime.link.patch(1, { phase: "working", thinking: "high" }, [
+    { id: "peek-user", kind: "user", source: "composer", text: "From Peek", ts: 2_001 },
+    { id: "peek-think", kind: "thinking", text: "Working it out", streaming: true, ts: 2_002 },
+    { id: "peek-progress", kind: "assistant", phase: "commentary", text: "Checking", streaming: true, ts: 2_003 },
+  ]);
+  await until(() => updates.some(([, update]) => update.externalTurn === "start"), "the Peek turn to be announced");
+  const started = updates.find(([, update]) => update.externalTurn === "start")?.[1];
+  assert.ok(started?.runId, "the external turn is announced first");
+  assert.deepEqual(started.processItems?.map((item) => item.id), ["peek-think", "peek-progress"]);
+  assert.equal(started.lastEventAt, 2_010);
+  host.close();
+});
+
+test("a queued rerun waits for the stopped turn to settle before publishing its own process", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  const firstSend = host.send({ runId: "stop-run-1", text: "first" });
+  await until(() => request(runtime.link, "send", 0), "the first run send");
+  runtime.link.respond(request(runtime.link, "send", 0).id, { disposition: "started" });
+  await firstSend;
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "stop-user-1", kind: "user", source: "composer", text: "first" },
+    { id: "stop-tool-1", kind: "tool", title: "Old run tool", status: "running", output: "partial" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "stop-run-1" && update.progress === "Old run tool"), "the first run's tool activity");
+
+  const stopping = host.stop();
+  await until(() => request(runtime.link, "abort"), "the Stop abort request");
+  runtime.link.respond(request(runtime.link, "abort").id, { restored: [] });
+  await stopping;
+  const secondSend = host.send({ runId: "stop-run-2", text: "second" });
+  await until(() => request(runtime.link, "send", 1), "the quick rerun send");
+  runtime.link.respond(request(runtime.link, "send", 1).id, { disposition: "queued" });
+  assert.deepEqual(await secondSend, { disposition: "queued" });
+  const waiting = updates.filter(([id]) => id === "stop-run-2").map(([, update]) => update);
+  assert.equal(waiting.at(-1)?.progress, "Waiting for previous turn…");
+  assert.equal(waiting.some((update) => update.processItems?.length || update.status === "running"), false);
+
+  runtime.link.patch(2, { phase: "idle" }, [
+    { id: "stop-tool-1", kind: "tool", title: "Old run tool", status: "error", output: "Aborted." },
+    { id: "stop-assistant-1", kind: "assistant", text: "", streaming: false, stopReason: "aborted" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "stop-run-1" && update.status === "stopped"), "the first run terminal frame");
+  assert.equal(updates.some(([id, update]) => id === "stop-run-2" && update.status === "running"), false,
+    "the previous run's closeOpen frame cannot start the queued run");
+
+  runtime.clock.value = 3_010;
+  runtime.link.patch(3, { phase: "working" }, [
+    { id: "stop-user-2", kind: "user", source: "queued", text: "second" },
+    { id: "stop-think-2", kind: "thinking", text: "New run is thinking", streaming: true },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "stop-run-2" && update.status === "running"), "the queued run's own prompt echo and activity");
+  const started = updates.filter(([id, update]) => id === "stop-run-2" && update.status === "running").at(-1)[1];
+  assert.deepEqual(started.processItems.map((item) => item.id), ["stop-think-2"]);
+  assert.equal(started.progress, "Thinking…");
+  assert.equal(started.lastEventAt, 3_010);
+
+  runtime.clock.value = 3_020;
+  runtime.link.patch(4, { phase: "idle" }, [
+    { id: "stop-think-2", kind: "thinking", text: "New run is thinking", streaming: false, durationMs: 9 },
+    { id: "stop-answer-2", kind: "assistant", text: "second answer", streaming: false, stopReason: "stop" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "stop-run-2" && update.status === "completed"), "the rerun to complete");
+  assert.equal(updates.filter(([id, update]) => id === "stop-run-2" && update.status === "completed").at(-1)[1].result, "second answer");
+  host.close();
 });
 
 test("a pending prompt is rejected when its optimistic user row is removed", async () => {
@@ -619,8 +782,9 @@ test("provider output cannot accept a prompt after that prompt was withdrawn", a
 });
 
 test("a late ACK after Stop returns stopped instead of throwing an empty rejection", async () => {
+  const updates = [];
   const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
-  const { host } = await startDelegatedHost(runtime);
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
   const sending = host.send({ text: "Stop before ACK" });
   await until(() => request(runtime.link, "send"), "the send request");
   const sendReq = request(runtime.link, "send");
@@ -632,11 +796,35 @@ test("a late ACK after Stop returns stopped instead of throwing an empty rejecti
   assert.deepEqual(await stopping, { aborted: true });
   runtime.link.push([
     { t: "patch", seq: 2, state: { phase: "idle" }, remove: [user.id] },
-    { t: "res", id: sendReq.id, ok: true, data: { disposition: "pending" } },
+    { t: "res", id: sendReq.id, ok: true, data: { disposition: "queued" } },
   ]);
   assert.deepEqual(await settleWithin(sending, "a send acknowledged after Stop"), {
     state: "fulfilled", value: { disposition: "stopped" },
   });
+  assert.equal(updates.some(([, update]) => update.progress === "Waiting for previous turn…"), false,
+    "a late queued ACK must not put a stopped Run back into Waiting");
+  host.close();
+});
+
+test("a delayed queued ACK does not move an already started run back to Waiting", async () => {
+  const updates = [];
+  const runtime = loadRuntime({ config: config({ codex: "codex" }), agents: [{ key: "codex", installed: true }] });
+  const { host } = await startDelegatedHost(runtime, { onUpdate: (update, runId) => updates.push([runId, update]) });
+  const sending = host.send({ runId: "delayed-queued-ack", text: "Already working" });
+  await until(() => request(runtime.link, "send"), "the send request");
+  runtime.link.patch(1, { phase: "working" }, [
+    { id: "delayed-user", kind: "user", source: "composer", text: "Already working" },
+    { id: "delayed-tool", kind: "tool", title: "Current action", status: "running" },
+  ]);
+  await until(() => updates.some(([id, update]) => id === "delayed-queued-ack" && update.status === "running"),
+    "provider activity to accept the run before its delayed ACK");
+  runtime.link.respond(request(runtime.link, "send").id, { disposition: "queued" });
+  assert.deepEqual(await sending, { disposition: "queued" });
+  const runUpdates = updates.filter(([id]) => id === "delayed-queued-ack").map(([, update]) => update);
+  assert.equal(runUpdates.some((update) => update.progress === "Waiting for previous turn…"), false);
+  assert.equal(runUpdates.some((update) => update.status === "running"), true);
+  assert.equal(runUpdates.at(-1).status, "running", "a stale ACK must not replace live progress or its process snapshot");
+  assert.deepEqual(runUpdates.at(-1).processItems.map((item) => item.id), ["delayed-tool"]);
   host.close();
 });
 
@@ -1357,7 +1545,12 @@ test("images are attached through Connection before their returned paths are sen
     { t: "res", id: sendReq.id, ok: true, data: { disposition: "started" } },
   ]);
   assert.deepEqual(await sending, { disposition: "started" });
-  assert.deepEqual(updates, [{ status: "running", progress: "Inspect attached image" }], "only fresh post-send output becomes progress, with no duplicate running update");
+  assert.deepEqual(updates, [{
+    status: "running",
+    progress: "Inspect attached image",
+    processItems: [{ id: "tool-after-send", kind: "tool", title: "Inspect attached image", status: "running" }],
+    lastEventAt: 1_800,
+  }], "only fresh post-send activity is included once when the prompt is accepted");
   host.close();
 });
 
@@ -1506,6 +1699,13 @@ test("a queued follow-up ignores the previous run's output until its own turn st
   await until(() => request(runtime.link, "send", 1), "the queued follow-up send");
   runtime.link.respond(request(runtime.link, "send", 1).id, { disposition: "queued" });
   assert.deepEqual(await sending2, { disposition: "queued" });
+  const waitingUpdates = updates.filter(([id]) => id === "run-2").map(([, update]) => update);
+  assert.equal(waitingUpdates.at(-1)?.progress, "Waiting for previous turn…",
+    "a queued run shows why it is still starting before its own turn begins");
+  assert.equal(waitingUpdates.some((update) => update.status === "running"), false,
+    "the waiting pulse does not claim the queued prompt was accepted");
+  assert.equal(waitingUpdates.some((update) => update.processItems?.length), false,
+    "the queued run cannot inherit the preceding run's process items");
 
   runtime.link.patch(2, { phase: "working" }, [
     { id: "a1", kind: "assistant", text: "first answer", streaming: false, ts: 3 },
@@ -2162,6 +2362,8 @@ test("progressOf says Thinking… while a thinking item streams", () => {
     "a settled thinking item is not a pulse");
   assert.equal(runtime.progressOf({ state: { phase: "working" }, items: [{ id: "tool", kind: "tool", status: "running", title: "Read" }] }),
     "Read", "a live tool still outranks thinking");
+  assert.equal(runtime.progressOf({ state: { phase: "working", thinking: "high" }, items: [] }), "Working…",
+    "the selected thinking level is configuration, not evidence that this run is thinking now");
 });
 
 test("an older registry entry without a terminal is accepted only when it is fresh", async () => {

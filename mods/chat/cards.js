@@ -917,6 +917,7 @@ function tag(text, color, t) {
 function statePill(run, blocked, active, t) {
   if (blocked) return tag("Needs you", t.blocked, t);
   if (run.status === "failed") return tag("Failed", t.ansi1, t);
+  if (run.status === "starting") return tag(progressText(run.progress) ? "Waiting" : "Starting", t.dim, t);
   if (active) return tag("Working", t.working, t);
   if (run.steered) return tag("Steered", t.dim, t);
   if (run.status === "stopped") return tag("Stopped", t.dim, t);
@@ -1099,12 +1100,15 @@ export function delegationReply(r, c) {
     .when(Boolean(controls), (e) => e.child(controls))
     .child(div().flex_1().min_w(0));
   // One line while the turn works: what it is doing now, and for how long.
-  const pulse = progressText(run.progress);
+  const pulse = dialog ? "Review needed" : waiting ? "Waiting for your response" : progressText(run.progress);
   const elapsed = Number.isFinite(run.ts) ? duration(Math.max(0, c.now - run.ts)) : "";
-  const pulseLine = active ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).items_center().text_size(11.5).text_color(t.dim)
+  const eventAge = Number.isFinite(run.lastEventAt) ? duration(Math.max(0, c.now - run.lastEventAt)) : null;
+  const pulseLine = active ? h_flex().id(`delegation-pulse-${run.id}`).gap(6).flex_wrap().items_center().text_size(11.5).text_color(t.dim)
     .child(spinner(10, blocked ? t.blocked : t.working))
-    .child(div().min_w(0).truncate().child(pulse || "Working…"))
-    .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(elapsed))) : null;
+    .child(div().min_w(0).truncate().child(pulse || (run.status === "starting" ? "Starting…" : "Working…")))
+    .when(Boolean(elapsed), (e) => e.child(div().flex_none().text_color(t.dim).child(`Elapsed ${elapsed}`)))
+    .when(Boolean(eventAge || (!blocked && run.status !== "starting")), (e) => e.child(div().flex_none().text_color(t.dim)
+      .child(eventAge ? `Updated ${eventAge} ago` : "Waiting for first update"))) : null;
   // A finished turn that kept its rich blocks (a warm host's last frame) renders
   // them; a plain saved reply stays Markdown, exactly as it was persisted.
   const rich = !active && Array.isArray(run.blocks) && run.blocks.length > 0;
@@ -1112,11 +1116,14 @@ export function delegationReply(r, c) {
   const folded = foldable && c.expanded.has(`reply-folded:${run.id}`);
   // A wide turn takes the whole content column: an approval, a folded reply, a
   // code block, multi-line prose or a live stream; a short line stays snug.
-  const wide = Boolean(blocked || folded
+  const wide = Boolean(blocked || folded || r.processGroup
     || (rich && run.blocks.some((b) => b.type === "code" || b.type === "mermaid")))
     || body.text.includes("\n") || body.text.length > 120 || body.live;
   const maxW = contentW(c);
   const bubbleCtx = { ...c, colW: Math.max(200, maxW - 28) };
+  // The process group has its own host's item namespace and child map. Approval
+  // controls remain in this Run's inline approval, not in the process group.
+  const process = r.processGroup ? group(r.processGroup, { ...bubbleCtx, children: r.processGroup.children, hover: null }) : null;
   const bodyEl = body.text.trim()
     ? div().id(`delegation-body-${run.id}`).text_size(14).line_height(`${SPACE.lineH}px`).text_color(t.foreground)
       .child(rich ? blocks(run, bubbleCtx) : markdown(`md-reply-${run.id}`, body.text, bubbleCtx))
@@ -1164,12 +1171,13 @@ export function delegationReply(r, c) {
       .cursor_pointer().border_1().border_color(alpha(t.blocked, 0.45)).bg(t.background ?? t.surface).text_color(t.foreground)
       .hover((s) => s.opacity(0.88)).tooltip("Answer this question in the Peek dialog").child("Answer in Peek")
       .on_click((_e, cx) => { cx.stop_propagation(); c.peekDelegation?.(run.sessionId, cx); })) : null;
-  const hasBubbleContent = Boolean(pulseLine || bodyBox || errorLine || approval || waitingStrip || foldRow);
+  const hasBubbleContent = Boolean(pulseLine || bodyBox || process || errorLine || approval || waitingStrip || foldRow);
   const bubble = hasBubbleContent
     ? h_flex().w_full().justify_start().child(
       styleAgentBubble(v_flex().id(`delegation-bubble-${run.id}`).min_w(0).max_w(maxW).gap(6), t, { blocked, failed })
         .when(wide, (e) => e.w_full())
         .when(Boolean(pulseLine), (e) => e.child(pulseLine))
+        .when(Boolean(process), (e) => e.child(process))
         .when(Boolean(bodyBox), (e) => e.child(bodyBox))
         .when(Boolean(errorLine), (e) => e.child(errorLine))
         .when(Boolean(approval), (e) => e.child(approval))

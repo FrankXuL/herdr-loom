@@ -93,7 +93,12 @@ test("a Delegation Run round-trips through the sidecar: descriptors, anchors, re
   const persistA = sidecar("c-roundtrip", dir);
   const chatA = controllerWith(first, { persist: persistA });
   await chatA.setPrimarySession(primary);
-  const delegated = await completed(chatA, first, { provider: "codex", text: "Summarize the diff", anchorItemId: "it-7" }, "Line one\nLine two");
+  const delegated = await run(chatA, first, { provider: "codex", text: "Summarize the diff", anchorItemId: "it-7" });
+  first.channel(delegated.sessionId)({
+    processItems: [{ id: "tool-1", kind: "tool", name: "read_file", status: "running", output: "private detail marker" }],
+    lastEventAt: 9000,
+  }, delegated.id);
+  first.channel(delegated.sessionId)({ status: "completed", result: "Line one\nLine two" }, delegated.id);
   const nativeFile = `/native/delegated-${delegated.sessionId}.jsonl`;
   first.channel(delegated.sessionId)({ sessionFile: nativeFile }, null);
   await persistA.flush();
@@ -112,6 +117,9 @@ test("a Delegation Run round-trips through the sidecar: descriptors, anchors, re
   assert.deepEqual(manifest.runs.map(({ anchorItemId, status, result }) => ({ anchorItemId, status, result })), [
     { anchorItemId: "it-7", status: "completed", result: "Line one\nLine two" },
   ]);
+  assert.doesNotMatch(JSON.stringify(manifest), /private detail marker/);
+  assert.equal(manifest.runs[0].processItems, undefined, "the sidecar omits the live process snapshot");
+  assert.equal(manifest.runs[0].lastEventAt, undefined, "the sidecar omits live event timing");
 
   // The parent Chat actually closes and finishes writing before the next view
   // opens: the session hibernates (host stopped) but is not ended by the person.
@@ -131,6 +139,8 @@ test("a Delegation Run round-trips through the sidecar: descriptors, anchors, re
   assert.equal(restored.status, "completed");
   assert.equal(restored.anchorItemId, "it-7");
   assert.equal(restored.result, "Line one\nLine two");
+  assert.deepEqual(restored.processItems, [], "cold restoration starts with no live process details");
+  assert.equal(restored.lastEventAt, null, "cold restoration has no live event time");
   assert.equal(restored.sessionClosed, false, "a parent Chat close never marks the session's runs closed");
   assert.ok(chatB.openSessions().some(({ id }) => id === restored.sessionId),
     "a hibernated session is still an @ target after the reopen");

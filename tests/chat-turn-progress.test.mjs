@@ -195,6 +195,63 @@ test("an explicit final phase keeps its full answer ahead of a trailing thinking
   assert.equal(executionRows(rows)[0].executionState, "Completed");
 });
 
+test("a stop-completed reply stays completed when thinking follows without a supplement", () => {
+  const rows = buildRows([
+    { id: "user", kind: "user", text: "inspect" },
+    tool("read"),
+    assistant("answer", "The answer is complete.", { stopReason: "stop" }),
+    { id: "tail-thinking", kind: "thinking", text: "Private thought.", streaming: false, durationMs: 20 },
+  ], state());
+  assert.equal(executionRows(rows)[0].executionState, "Completed");
+  assert.deepEqual(assistantRows(rows).map((row) => row.item.id), ["answer"]);
+
+  const running = buildRows([
+    { id: "user-running", kind: "user", text: "inspect" },
+    tool("read-running"),
+    assistant("answer-running", "A stop marker arrived before active thinking.", { stopReason: "stop" }),
+    { id: "active-thinking", kind: "thinking", text: "Still thinking.", streaming: true },
+  ], state("working"));
+  assert.equal(executionRows(running)[0].executionState, "In progress");
+});
+
+test("an incomplete answer before trailing thinking is not promoted to a final answer", () => {
+  const rows = buildRows([
+    { id: "user", kind: "user", text: "inspect" },
+    tool("read"),
+    assistant("partial", "Still working on the answer."),
+    { id: "tail-thinking", kind: "thinking", text: "Private thought.", streaming: false, durationMs: 20 },
+  ], state());
+  const [work] = executionRows(rows);
+  assert.equal(work.executionState, "No final reply");
+  assert.equal(work.progressItem.id, "partial");
+  assert.deepEqual(assistantRows(rows), []);
+});
+
+test("working and compacting turns do not complete unmarked text before trailing thinking", () => {
+  for (const phase of ["working", "compacting"]) {
+    const rows = buildRows([
+      { id: "user", kind: "user", text: "inspect" },
+      tool("read"),
+      assistant("partial", "Still working on the answer."),
+      { id: "tail-thinking", kind: "thinking", text: "Private thought.", streaming: false, durationMs: 20 },
+    ], state(phase));
+    const [work] = executionRows(rows);
+    assert.equal(work.executionState, "In progress");
+    assert.deepEqual(assistantRows(rows), []);
+  }
+});
+
+test("a streaming early assistant item stays in process details when a later item completes", () => {
+  const rows = buildRows([
+    { id: "user", kind: "user", text: "inspect" },
+    tool("read"),
+    assistant("draft", "Still streaming draft.", { streaming: true }),
+    assistant("answer", "The completed answer.", { stopReason: "stop" }),
+  ], state());
+  assert.equal(executionRows(rows)[0].executionState, "Completed");
+  assert.deepEqual(assistantRows(rows).map((row) => row.item.id), ["answer"]);
+});
+
 test("a stopped turn keeps the last readable text visible once with its terminal status", () => {
   const rows = buildRows([
     { id: "user", kind: "user", text: "inspect" },

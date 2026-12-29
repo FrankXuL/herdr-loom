@@ -100,6 +100,47 @@ test("completed execution hides process output while the final answer stays sepa
   assert.match(allText(cards.row(final, context())), /The final answer stays whole\./);
 });
 
+test("a completed unmarked answer keeps every prose item across thinking in the rendered timeline", () => {
+  const items = [
+    { id: "user-review", kind: "user", text: "Review this." },
+    { id: "early-progress", kind: "assistant", text: "Sanitized ordinary progress before reading." },
+    tool("read-review", "done"),
+    { id: "report", kind: "assistant", text: "Sanitized review report: findings and recommended changes." },
+    { id: "reasoning", kind: "thinking", text: "Sanitized private reasoning detail.", streaming: false, durationMs: 2400 },
+    { id: "timing-only", kind: "thinking", text: "", streaming: false, durationMs: 700 },
+    { id: "supplement", kind: "assistant", text: "Sanitized follow-up: one additional finding.", stopReason: "stop" },
+  ];
+  const rows = buildRows(items, { phase: "idle", dialog: null });
+  const [group] = rows.filter((row) => row.executionGroup);
+  const answers = rows.filter((row) => row.kind === "item" && row.item.kind === "assistant");
+  assert.equal(group.executionState, "Completed");
+  assert.deepEqual(group.items.map((item) => item.id), ["early-progress", "read-review", "reasoning", "timing-only"]);
+  assert.deepEqual(answers.map((row) => row.item.id), ["report", "supplement"]);
+
+  const render = (overrides = {}) => allText(space(rows).map((row) => cards.row(row, context({
+    children: rows.children,
+    ...overrides,
+  }))));
+  const collapsed = render();
+  assert.match(collapsed, /Sanitized review report: findings and recommended changes\./);
+  assert.match(collapsed, /Sanitized follow-up: one additional finding\./);
+  assert.doesNotMatch(collapsed, /Sanitized private reasoning detail/);
+  assert.doesNotMatch(collapsed, /Sanitized ordinary progress before reading/);
+  assert.ok(collapsed.indexOf("Sanitized review report") < collapsed.indexOf("Sanitized follow-up"));
+
+  const expanded = render({
+    expanded: new Set(["reasoning"]),
+    groupOpen: (id) => id === group.id,
+    groupPage: () => 0,
+  });
+  assert.equal(expanded.split("Sanitized review report: findings and recommended changes.").length - 1, 1);
+  assert.equal(expanded.split("Sanitized follow-up: one additional finding.").length - 1, 1);
+  assert.ok(expanded.indexOf("Sanitized review report") < expanded.indexOf("Sanitized follow-up"));
+  assert.match(expanded, /Sanitized ordinary progress before reading/);
+  assert.match(expanded, /Sanitized private reasoning detail/);
+  assert.match(expanded, /Thought for 1s/);
+});
+
 test("real 43-update projection renders one folded row, keeps the final answer, and pages every event in order", () => {
   const updates = Array.from({ length: 43 }, (_, i) => ({
     id: `progress-${i + 1}`, kind: "assistant", phase: "commentary", text: `Progress marker ${i + 1}`,

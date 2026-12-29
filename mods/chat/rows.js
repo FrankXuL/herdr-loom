@@ -224,6 +224,11 @@ function isProgress(item) {
   return item?.kind === "assistant" && (PROGRESS_PHASES.has(item.phase) || item.stopReason === "toolUse");
 }
 
+function isFinalAnswerItem(item) {
+  return item?.kind === "assistant" && !item.streaming && !item.error && !isProgress(item)
+    && !["error", "aborted", "length"].includes(item.stopReason);
+}
+
 function isProcess(item) {
   return item.kind === "tool" || item.kind === "thinking";
 }
@@ -245,8 +250,9 @@ function executionProjection(items, state) {
   for (const turn of turns) {
     const source = turn.items.filter((item) => !(item.kind === "thinking" && !item.streaming && !item.text?.trim() && item.durationMs == null));
     const active = turn.latest && working;
-    const processAt = source.reduce((last, item, i) => isProcess(item) ? i : last, -1);
-    const hasProcess = processAt >= 0;
+    const lastToolAt = source.reduce((last, item, i) => item.kind === "tool" ? i : last, -1);
+    const lastThinkingAt = source.reduce((last, item, i) => item.kind === "thinking" ? i : last, -1);
+    const hasProcess = lastToolAt >= 0 || lastThinkingAt >= 0;
     const assistantItems = source.filter((item) => item.kind === "assistant" && visible(item));
     const lastAssistant = assistantItems.at(-1) ?? null;
     const stopped = turn.latest && state.phase === "stopped";
@@ -255,29 +261,29 @@ function executionProjection(items, state) {
       && (lastAssistant.error || ["error", "aborted", "length"].includes(lastAssistant.stopReason)));
     const finalPhaseAt = source.findIndex((item) => item.kind === "assistant" && item.phase === "final_answer");
     const markedFinal = finalPhaseAt >= 0;
-    const finalStart = processAt + 1;
-    const afterProcess = source.slice(finalStart).filter((item) => item.kind === "assistant" && visible(item));
-    const tailLast = afterProcess.at(-1) ?? null;
+    // Thinking stays in process detail but does not split a final answer. A
+    // trailing thought alone cannot complete unmarked assistant text.
+    const afterTool = source.slice(lastToolAt + 1).filter((item) => item.kind === "assistant" && visible(item));
+    const tailLast = afterTool.at(-1) ?? null;
     let progressAt = -1;
-    for (let i = 0; i < afterProcess.length; i++) if (isProgress(afterProcess[i])) progressAt = i;
-    const tailExplicitlyProgress = isProgress(tailLast);
+    for (let i = 0; i < afterTool.length; i++) if (isProgress(afterTool[i])) progressAt = i;
+    const hasProgress = progressAt >= 0;
     const messageComplete = tailLast && COMPLETE_REASONS.has(tailLast.stopReason);
     const terminal = !turn.latest || !working;
-    const hasProgress = afterProcess.some(isProgress);
+    const tailAssistantAt = tailLast ? source.lastIndexOf(tailLast) : -1;
+    const tailAfterThinking = tailAssistantAt > lastThinkingAt;
+    const streamingThinkingAfterTail = tailAssistantAt >= 0
+      && source.slice(tailAssistantAt + 1).some((item) => item.kind === "thinking" && item.streaming);
     const explicitTail = markedFinal ? source.slice(finalPhaseAt).filter((item) => item.kind === "assistant" && visible(item)) : [];
     const explicitTailLast = explicitTail.at(-1) ?? null;
     const explicitTailHasProgress = explicitTail.some(isProgress);
-    const explicitFinalReady = explicitTailLast && !explicitTailLast.streaming && !explicitTailLast.error
-      && !explicitTailHasProgress && !["error", "aborted", "length", "toolUse"].includes(explicitTailLast.stopReason);
-    const inferredFinalReady = tailLast && !tailLast.streaming && !tailLast.error
-      && !["error", "aborted", "length", "toolUse"].includes(tailLast.stopReason)
-      && !tailExplicitlyProgress && (messageComplete || (terminal && (hasProcess || hasProgress)));
+    const explicitFinalReady = isFinalAnswerItem(explicitTailLast) && !explicitTailHasProgress;
+    const inferredFinalReady = isFinalAnswerItem(tailLast)
+      && ((messageComplete && (tailAfterThinking || (terminal && !streamingThinkingAfterTail)))
+        || (terminal && (hasProcess || hasProgress) && tailAfterThinking));
     const hasFinalAnswer = Boolean(!failed && !stopped && (markedFinal ? explicitFinalReady : inferredFinalReady));
-    const finalTail = markedFinal ? explicitTail : afterProcess.slice(progressAt + 1);
-    const finalItems = hasFinalAnswer
-      ? finalTail.filter((item) => item.kind === "assistant" && !isProgress(item) && !item.error)
-      : [];
-    const finalSet = new Set(finalItems);
+    const finalTail = markedFinal ? explicitTail : afterTool.slice(progressAt + 1);
+    const finalSet = new Set(hasFinalAnswer ? finalTail.filter(isFinalAnswerItem) : []);
     const groupItems = source.filter((item) => {
       if (finalSet.has(item) || !visible(item)) return false;
       return isProcess(item) || item.kind === "assistant";

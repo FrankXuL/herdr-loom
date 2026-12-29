@@ -233,7 +233,7 @@ test("a finished tool-only turn keeps its last assistant progress visible and sa
   assert.deepEqual(groupCards(work, false, rows.children).map((item) => item.id), ["progress"]);
 });
 
-test("pre-tool thinking and assistant progress retain their source order, and plain-text turns remain separate", () => {
+test("pre-tool thinking keeps its source order, and plain-text turns retain the full answer across thinking", () => {
   const withWork = buildRows([
     { id: "u", kind: "user", ts: 1, text: "inspect" },
     { id: "assistant-first", kind: "assistant", ts: 2, text: "First progress." },
@@ -250,8 +250,9 @@ test("pre-tool thinking and assistant progress retain their source order, and pl
     { id: "thinking-2", kind: "thinking", ts: 4, text: "Reviewing" },
     { id: "assistant-2", kind: "assistant", ts: 5, text: "Second answer part." },
   ], state());
-  assert.deepEqual(plain.map((row) => row.id), ["u", "g-thinking-1", "assistant-2"]);
-  assert.deepEqual(plain.find((row) => row.executionGroup).items.map((item) => item.id), ["thinking-1", "assistant-1", "thinking-2"]);
+  assert.deepEqual(plain.map((row) => row.id), ["u", "g-thinking-1", "assistant-1", "assistant-2"]);
+  assert.equal(plain.find((row) => row.executionGroup).executionState, "Completed");
+  assert.deepEqual(plain.find((row) => row.executionGroup).items.map((item) => item.id), ["thinking-1", "thinking-2"]);
 });
 
 test("an invisible empty assistant update cannot replace the last usable progress segment", () => {

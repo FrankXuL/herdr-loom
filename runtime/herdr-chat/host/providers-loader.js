@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { AcpAdapter } from "./acp-adapter.js";
 import { enhanceAgyAdapter } from "./agy-orchestrator.js";
 import { enhanceCodexAsyncQuestionsAdapter } from "./codex-async-questions.js";
+import { enhanceCodexRewindAdapter } from "./codex-rewind.js";
 import { enhanceCodexAdapter } from "./codex-subagents.js";
 
 const CODEX_ASYNC_QUESTIONS_ENV = "HERDR_CHAT_CODEX_ASYNC_QUESTIONS";
@@ -107,7 +108,8 @@ export async function loadProviderFactories({ appHome, nativeHooks = {} } = {}) 
           adapter.name = provider.label;
           if (provider.id === "codex") {
             const enhanced = enhanceCodexAdapter(adapter);
-            return codexAsyncQuestionsEnabled ? enhanceCodexAsyncQuestionsAdapter(enhanced) : enhanced;
+            const withQuestions = codexAsyncQuestionsEnabled ? enhanceCodexAsyncQuestionsAdapter(enhanced) : enhanced;
+            return enhanceCodexRewindAdapter(withQuestions);
           }
           if (provider.id === "agy") return enhanceAgyAdapter(adapter);
           return adapter;

@@ -120,22 +120,39 @@ async function historyCliArgs(subcommand, args) {
 // structured command fields keep session refs out of shell interpolation.
 async function stateCommand(pane, options) {
   const script = `${appHome().replace(/\/+$/, "")}/mods/wb-session-restore/state-cli.mjs`;
-  const result = await exec(await runtimeNode(), [script, "command", JSON.stringify(pane), JSON.stringify(options)]);
+  const result = await exec(await runtimeNode(), [script, "command", JSON.stringify(pane), JSON.stringify({ ...options, appHome: options.appHome || appHome() })]);
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || "恢复命令生成失败").trim());
   const action = JSON.parse(result.stdout || "null");
   if (action?.kind !== "tab.new" || !action.args) throw new Error("恢复命令生成了无效的操作");
   if (options.spaceId && action.args.space !== options.spaceId) throw new Error("恢复命令没有指向当前空间");
   if (pane.kind === "chat") {
     const props = action.args.props;
+    const providerId = pane.agent ?? pane.provider ?? null;
+    const sourceRef = pane.sessionFile ?? pane.sessionId ?? null;
+    if (action.providerId !== providerId || action.sourceRef !== sourceRef
+      || (sourceRef && (typeof action.resolvedRef !== "string" || !action.resolvedRef))) {
+      throw new Error("Chat 恢复会话引用与请求不匹配");
+    }
+    const expectedSession = action.resolvedRef ?? undefined;
     const chatProps = { mod: action.args.mod === "chat", chat: props?.chat === pane.chat, cwd: props?.cwd === pane.cwd };
     // A Group Chat has no Primary Agent, provider or session file: its restore
     // props are `{ chat, mode: "group", cwd }` and nothing else is required.
     const matched = pane.mode === "group"
       ? chatProps.mod && chatProps.chat && chatProps.cwd && props?.mode === "group"
-      : chatProps.mod && chatProps.chat && chatProps.cwd && props?.provider === pane.provider && props?.session === pane.sessionFile;
+      : chatProps.mod && chatProps.chat && chatProps.cwd && props?.provider === pane.provider && props?.session === expectedSession;
     if (!matched) throw new Error("Chat 恢复参数不完整");
   }
-  if (pane.kind === "agent" && (!Array.isArray(action.args.argv) || !action.args.argv.length)) throw new Error("终端恢复命令缺少启动参数");
+  if (pane.kind === "agent") {
+    const providerId = pane.agent ?? pane.provider ?? null;
+    const sourceRef = pane.sessionFile ?? pane.sessionId ?? null;
+    if (action.providerId !== providerId || action.sourceRef !== sourceRef
+      || (sourceRef && (typeof action.resolvedRef !== "string" || !action.resolvedRef))) {
+      throw new Error("终端恢复会话引用与请求不匹配");
+    }
+    if (!Array.isArray(action.args.argv) || !action.args.argv.length) throw new Error("终端恢复命令缺少启动参数");
+  }
+  const sourceRef = pane.sessionFile ?? pane.sessionId;
+  if (sourceRef && action.resolvedRef !== sourceRef) action.args.name = oneLine(pane.provider ?? pane.agent, 48);
   return action;
 }
 

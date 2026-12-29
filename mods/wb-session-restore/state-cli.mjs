@@ -8,6 +8,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { consumeRecoveryPlan, normalizeSnapshot, providerSessionId, restoreCommand } from "./state.js";
+import { resolveRewindSession } from "../chat/rewind.js";
+import { readRewindAliases } from "../wb-history/history-cli.mjs";
 
 const execFile = promisify(nodeExecFile);
 const STATE_RELATIVE_PATH = path.join("data", "quartz-workspace-state.json");
@@ -374,7 +376,30 @@ export async function main(argv = process.argv.slice(2)) {
     if (await myflickerFileResume(pane, options.providerRegistry, options.appHome)) {
       options.providerRegistry = fileReferenceRegistry(options.providerRegistry);
     }
-    process.stdout.write(`${JSON.stringify(restoreCommand(pane, options))}\n`);
+    const aliases = await readRewindAliases(options.appHome);
+    const provider = pane?.agent ?? pane?.provider;
+    const sourceRef = pane?.sessionFile ?? pane?.sessionId ?? null;
+    const resolvedRef = typeof provider === "string" && typeof sourceRef === "string"
+      ? resolveRewindSession(aliases, provider, sourceRef)
+      : null;
+    const resolvedPane = { ...pane };
+    if (resolvedRef && resolvedRef !== sourceRef) {
+      if (typeof pane.sessionFile === "string" && pane.sessionFile) {
+        resolvedPane.sessionFile = resolvedRef;
+        if (pane.kind === "agent") {
+          resolvedPane.sessionId = providerSessionId(provider, resolvedRef, options.providerRegistry) ?? resolvedRef;
+        }
+      } else {
+        resolvedPane.sessionId = resolvedRef;
+      }
+    }
+    const action = restoreCommand(resolvedPane, options);
+    process.stdout.write(`${JSON.stringify(action ? {
+      ...action,
+      providerId: typeof provider === "string" ? provider : null,
+      sourceRef,
+      resolvedRef,
+    } : action)}\n`);
     return;
   }
   if (operation === "tui-session") {

@@ -14,6 +14,7 @@ import {
   parsePiTurn,
   piActiveEntryIds,
   previewSession as historyPreviewSession,
+  readClaudeVisibleSession,
   readCodexVisibleSession,
   readRewindAliases,
   rewindTargets,
@@ -428,8 +429,19 @@ async function* agySessionFiles(root) {
 async function* sessionFiles(provider, roots, rewindAliases = null, { includePiRootFiles = false } = {}) {
   const driver = provider.history.driver;
   const emitted = new Set();
+  const rewindHistory = rewindAliases?.rewindHistory?.[provider.id];
   for (const root of roots) {
-    if (driver === "claude-jsonl") yield* jsonlFilesInDirectories(root, () => true, (name) => !name.startsWith("agent-"));
+    if (driver === "claude-jsonl") {
+      for await (const descriptor of jsonlFilesInDirectories(root, () => true, (name) => !name.startsWith("agent-"))) {
+        emitted.add(descriptor.sessionRef);
+        yield {
+          ...descriptor,
+          ...(rewindHistory && typeof rewindHistory === "object" && rewindHistory[descriptor.sessionRef]
+            ? { rewindHistory: true }
+            : {}),
+        };
+      }
+    }
     else if (driver === "codex-jsonl") {
       const index = await codexSessionIndex(path.dirname(root));
       for await (const descriptor of findCodexRollouts(root)) {
@@ -447,9 +459,15 @@ async function* sessionFiles(provider, roots, rewindAliases = null, { includePiR
     else if (driver === "agy-jsonl") yield* agySessionFiles(root);
   }
   if (driver === "codex-jsonl") {
-    const history = rewindAliases?.rewindHistory?.[provider.id];
+    const history = rewindHistory;
     if (!history || typeof history !== "object" || Array.isArray(history)) return;
     for (const sessionRef of Object.keys(history)) {
+      if (emitted.has(sessionRef) || resolveRewindSession(rewindAliases, provider.id, sessionRef) !== sessionRef) continue;
+      yield { sessionRef, rewindHistory: true };
+    }
+  } else if (driver === "claude-jsonl") {
+    if (!rewindHistory || typeof rewindHistory !== "object" || Array.isArray(rewindHistory)) return;
+    for (const sessionRef of Object.keys(rewindHistory)) {
       if (emitted.has(sessionRef) || resolveRewindSession(rewindAliases, provider.id, sessionRef) !== sessionRef) continue;
       yield { sessionRef, rewindHistory: true };
     }
@@ -473,7 +491,9 @@ async function sessionStat(descriptor, driver) {
   let stat;
   try { stat = await fs.stat(descriptor.sessionRef); }
   catch (error) {
-    if (error?.code === "ENOENT" && driver === "codex-jsonl" && descriptor.rewindHistory) return { mtimeMs: 0, size: 0 };
+    if (error?.code === "ENOENT" && ["claude-jsonl", "codex-jsonl"].includes(driver) && descriptor.rewindHistory) {
+      return { mtimeMs: 0, size: 0 };
+    }
     throw error;
   }
   if (driver === "codex-jsonl") return { mtimeMs: stat.mtimeMs, size: stat.size };
@@ -620,6 +640,26 @@ async function readAgyHistory(profileRoot, id) {
 
 async function readSession(provider, descriptor, stat, onReadFile = null, rewindAliases = null) {
   const driver = provider.history.driver;
+  if (driver === "claude-jsonl" && descriptor.rewindHistory) {
+    const data = await readClaudeVisibleSession(descriptor.sessionRef, rewindAliases, Number.MAX_SAFE_INTEGER, onReadFile);
+    const firstMessage = data.turns.find((turn) => turn.role === "user")?.text ?? "";
+    const normalized = await normalizedCwd(data.cwd);
+    return {
+      key: `${provider.id}|${descriptor.sessionRef}`,
+      provider: provider.id,
+      sessionId: path.basename(descriptor.sessionRef, ".jsonl"),
+      sessionRef: descriptor.sessionRef,
+      cwd: normalized,
+      title: null,
+      firstMessage: firstMessage.length > MAX_FIRST_MESSAGE ? `${firstMessage.slice(0, MAX_FIRST_MESSAGE - 1).trimEnd()}…` : firstMessage,
+      body: data.turns.map((turn) => turn.text).join("\n"),
+      skip: data.turns.length === 0,
+      hasRolloutContent: data.turns.length > 0,
+      updatedAt: Math.trunc(Math.max(stat.mtimeMs, data.updatedAt ?? 0)),
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+    };
+  }
   if (driver === "codex-jsonl") {
     if (descriptor.rewindHistory) {
       const data = await readCodexVisibleSession(descriptor.sessionRef, rewindAliases, Number.MAX_SAFE_INTEGER, onReadFile);
@@ -848,6 +888,10 @@ async function indexSessionsNow({ appHome = DEFAULT_APP_HOME(), home = os.homedi
             continue;
           }
           const record = await readSession(provider, descriptor, stat, onReadFile, rewindAliases);
+          if (rewindAlias && provider.history.driver === "claude-jsonl") {
+            record.title = null;
+            record.skip = false;
+          }
           if (rewindAlias && provider.history.driver === "codex-jsonl") {
             record.title = null;
             record.rolloutTitle = null;

@@ -258,18 +258,123 @@ export function parseClaudeTurn(row) {
   return null;
 }
 
-async function readClaude(file, retain) {
+async function readClaudeRows(file, onReadFile = null) {
+  const rows = [];
+  for await (const row of jsonl(file, onReadFile)) rows.push(row);
+  return rows;
+}
+
+function claudeSidechain(row) {
+  return row?.isSidechain === true || object(row?.message)?.isSidechain === true;
+}
+
+function claudeParentPath(rows, endId) {
+  const byId = new Map();
+  for (const row of rows) {
+    if (claudeSidechain(row) || typeof row.uuid !== "string" || !row.uuid) continue;
+    if (!byId.has(row.uuid)) byId.set(row.uuid, row);
+  }
+  const reverse = [];
+  const visited = new Set();
+  let id = endId;
+  while (typeof id === "string" && id) {
+    if (visited.has(id)) return null;
+    const row = byId.get(id);
+    if (!row) return null;
+    visited.add(id);
+    reverse.push(row);
+    if (row.parentUuid == null || row.parentUuid === "") break;
+    if (typeof row.parentUuid !== "string") return null;
+    id = row.parentUuid;
+  }
+  return reverse.reverse();
+}
+
+function activeClaudeParentPath(rows) {
+  const terminal = [...rows].reverse().find((row) =>
+    (row.type === "user" || row.type === "assistant")
+    && typeof row.uuid === "string" && row.uuid && !claudeSidechain(row));
+  return terminal ? claudeParentPath(rows, terminal.uuid) ?? [] : [];
+}
+
+function collectClaudeRows(rows, retain, { fallbackCwd = null, readTitle = true } = {}) {
   const collector = makeTurnCollector(retain);
   let title = null;
-  let cwd = null;
-  for await (const row of jsonl(file)) {
+  let cwd = fallbackCwd;
+  let updatedAt = 0;
+  for (const row of rows) {
     if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
-    if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) title = row.customTitle.trim();
-    if (row.type === "session_info" && typeof row.name === "string" && row.name.trim()) title = row.name.trim();
+    if (readTitle && row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) title = row.customTitle.trim();
+    if (readTitle && row.type === "session_info" && typeof row.name === "string" && row.name.trim()) title = row.name.trim();
+    const rowUpdatedAt = timestamp(row.updated_at ?? row.created_at ?? row.timestamp);
+    if (rowUpdatedAt != null) updatedAt = Math.max(updatedAt, rowUpdatedAt);
     const turn = parseClaudeTurn(row);
     if (turn) collector.add(turn.role, turn.text, turn.key);
   }
-  return { ...collector, title, cwd };
+  return { ...collector, title, cwd, updatedAt };
+}
+
+async function readClaude(file, retain, onReadFile = null) {
+  return collectClaudeRows(await readClaudeRows(file, onReadFile), retain);
+}
+
+function claudeCutPrefix(rows, beforeTurnId) {
+  const effectivePath = activeClaudeParentPath(rows);
+  const cut = effectivePath.findIndex((row) => row.uuid === beforeTurnId && row.type === "user");
+  if (cut < 0) return null;
+  return { effectivePath, prefix: effectivePath.slice(0, cut), removed: effectivePath.slice(cut) };
+}
+
+function sameClaudePrefix(expected, actual) {
+  return expected.every((row, index) => {
+    const current = actual[index];
+    if (!current || current.uuid !== row.uuid || current.type !== row.type) return false;
+    const expectedTurn = parseClaudeTurn(row);
+    const currentTurn = parseClaudeTurn(current);
+    return expectedTurn?.role === currentTurn?.role && expectedTurn?.text === currentTurn?.text;
+  });
+}
+
+/** Read a Claude replacement through its effective JSONL parentUuid path. */
+export async function readClaudeVisibleSession(ref, aliases = null, retain = 0, onReadFile = null) {
+  const metadata = object(aliases?.rewindHistory?.claude?.[ref]);
+  if (!metadata) return readClaude(ref, retain, onReadFile);
+
+  const sourcePath = typeof metadata.forkSourcePath === "string" && metadata.forkSourcePath
+    ? metadata.forkSourcePath
+    : typeof metadata.sourcePath === "string" && metadata.sourcePath ? metadata.sourcePath : null;
+  const beforeTurnId = typeof metadata.beforeTurnId === "string" ? metadata.beforeTurnId : null;
+  let sourceRows = [];
+  let cut = null;
+  if (sourcePath && beforeTurnId) {
+    sourceRows = await readClaudeRows(sourcePath, onReadFile);
+    cut = claudeCutPrefix(sourceRows, beforeTurnId);
+  }
+
+  let targetExists = false;
+  try { targetExists = (await fs.stat(ref)).isFile(); }
+  catch (error) { if (error?.code !== "ENOENT") throw error; }
+  if (targetExists) {
+    const targetRows = await readClaudeRows(ref, onReadFile);
+    const targetPath = activeClaudeParentPath(targetRows);
+    if (metadata.pending !== true) {
+      return collectClaudeRows(targetPath, retain, { fallbackCwd: targetRows.find((row) => typeof row.cwd === "string")?.cwd ?? null, readTitle: false });
+    }
+    if (cut) {
+      const sourceIds = new Set(cut.effectivePath.map((row) => row.uuid));
+      const removedIds = new Set(cut.removed.map((row) => row.uuid));
+      const targetIds = new Set(targetPath.map((row) => row.uuid));
+      const hasNewUser = targetPath.slice(cut.prefix.length).some((row) =>
+        row.type === "user" && !sourceIds.has(row.uuid) && parseClaudeTurn(row)?.role === "user");
+      const removedTurnSurvived = [...removedIds].some((id) => targetIds.has(id));
+      if (sameClaudePrefix(cut.prefix, targetPath) && hasNewUser && !removedTurnSurvived) {
+        return collectClaudeRows(targetPath, retain, { fallbackCwd: targetRows.find((row) => typeof row.cwd === "string")?.cwd ?? null, readTitle: false });
+      }
+    }
+  }
+
+  const fallbackCwd = sourceRows.find((row) => typeof row.cwd === "string")?.cwd ?? null;
+  return collectClaudeRows(cut?.prefix ?? [], retain, { fallbackCwd, readTitle: false });
 }
 
 function codexCompletedAssistantMessage(row) {
@@ -661,17 +766,20 @@ function parseAgyList(stdout) {
   return rows;
 }
 
-async function listClaude(cwd, projectsRoot, provider = "claude") {
+async function listClaude(cwd, projectsRoot, provider = "claude", aliases = null) {
   const projectDir = path.join(projectsRoot, encodeClaudeProject(cwd));
   let entries;
   try { entries = await fs.readdir(projectDir, { withFileTypes: true }); } catch { return []; }
   const sessions = [];
+  const emitted = new Set();
+  const targets = rewindTargets(aliases, provider);
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".jsonl") || entry.name.startsWith("agent-")) continue;
     const sessionRef = path.join(projectDir, entry.name);
-    const data = await readClaude(sessionRef, 0);
+    if (resolveRewindSession(aliases, provider, sessionRef) !== sessionRef) continue;
+    const data = await readClaudeVisibleSession(sessionRef, aliases, 0);
     if (!data.cwd || !await sameCwd(data.cwd, cwd)) continue;
-    const updatedAt = await statUpdatedAt(sessionRef);
+    const updatedAt = Math.max(await statUpdatedAt(sessionRef), data.updatedAt ?? 0);
     const id = entry.name.slice(0, -".jsonl".length);
     sessions.push({
       id,
@@ -682,6 +790,29 @@ async function listClaude(cwd, projectsRoot, provider = "claude") {
       updatedAt,
       messageCount: data.messageCount,
       sessionRef,
+      ...(targets.has(sessionRef) ? { rewindAlias: true } : {}),
+    });
+    emitted.add(sessionRef);
+  }
+  const history = object(aliases?.rewindHistory?.[provider]);
+  for (const sessionRef of Object.keys(history ?? {})) {
+    if (emitted.has(sessionRef) || !targets.has(sessionRef) || resolveRewindSession(aliases, provider, sessionRef) !== sessionRef) continue;
+    const data = await readClaudeVisibleSession(sessionRef, aliases, 0);
+    if (!data.cwd || !await sameCwd(data.cwd, cwd)) continue;
+    const metadata = history[sessionRef];
+    const sourcePath = typeof metadata?.forkSourcePath === "string" && metadata.forkSourcePath
+      ? metadata.forkSourcePath
+      : metadata?.sourcePath;
+    sessions.push({
+      id: path.basename(sessionRef, ".jsonl"),
+      provider,
+      cwd,
+      title: null,
+      firstMessage: trimText(data.firstMessage, MAX_FIRST_MESSAGE),
+      updatedAt: Math.max(await statUpdatedAt(sessionRef), await statUpdatedAt(sourcePath)),
+      messageCount: data.messageCount,
+      sessionRef,
+      rewindAlias: true,
     });
   }
   return sessions;
@@ -1271,7 +1402,7 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
       const roots = historyRoots(record, { home, env, paths: context.paths });
       const root = roots[0];
       const driver = record.history.driver;
-      if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id);
+      if (driver === "claude-jsonl") return listClaude(normalizedCwd, root, record.id, aliases);
       if (driver === "codex-jsonl") return listCodex(normalizedCwd, root, record.id, aliases);
       if (driver === "agy-jsonl") {
         const command = typeof record.commandEnv === "string" && env[record.commandEnv] ? env[record.commandEnv] : record.command;
@@ -1419,7 +1550,7 @@ export async function previewSession({ provider, ref, turns = 8, home = os.homed
   let visible = [];
   if (transcript) {
     let data = null;
-    if (driver === "claude-jsonl") data = await readClaude(transcript, count);
+    if (driver === "claude-jsonl") data = await readClaudeVisibleSession(transcript, aliases, count);
     else if (driver === "codex-jsonl") data = await readCodexVisibleSession(transcript, aliases, count);
     else if (driver === "agy-jsonl") data = await readAgy(transcript, count);
     else if (driver === "pi-jsonl") data = await readPi(transcript, count);

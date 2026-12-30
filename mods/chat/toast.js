@@ -113,6 +113,14 @@ export class Toasts {
     return true;
   }
 
+  dismissKey(key) {
+    if (key == null) return false;
+    const index = this.items.findIndex((item) => item.key === key);
+    if (index < 0) return false;
+    this.items.splice(index, 1);
+    return true;
+  }
+
   clear() {
     const changed = this.items.length > 0;
     this.items = [];

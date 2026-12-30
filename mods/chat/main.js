@@ -1271,7 +1271,7 @@ export default class HerdrChat extends View {
     if (rec.t === "welcome") {
       cx.spawn(async (cx) => {
         const note = await this.updater.onWelcome(rec, this.healing?.oldPid);
-        if (note) this.flash(note, cx);
+        if (note) this.flash(note, cx, { level: "info", key: "restart" });
         this.debug.mark();
         cx.notify();
       });
@@ -1416,7 +1416,7 @@ export default class HerdrChat extends View {
         then?.(d, cx);
       } catch (e) {
         onFailure?.(e, cx);
-        this.flash(`${op}: ${message(e)}`, cx);
+        this.flash(`${op}: ${message(e)}`, cx, { level: "error" });
       }
       cx.notify();
     });
@@ -1449,7 +1449,7 @@ export default class HerdrChat extends View {
         const result = await this.req("send", { text: attempt.text, mode: "auto" }, cx, { timeout: 90_000 });
         this.asyncQuestions?.sent(attempt, result);
       } catch (e) {
-        if (this.asyncQuestions?.failed(attempt)) this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
+        if (this.asyncQuestions?.failed(attempt)) this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -1460,14 +1460,14 @@ export default class HerdrChat extends View {
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
   send(cx, mode = "auto", options = {}) {
     if (this.editingSendQueue && !this.queueEditTargetMatches(this.composer.delegationTarget())) {
-      this.flash("Cancel this edit before changing its recipient", cx);
+      this.flash("Cancel this edit before changing its recipient", cx, { level: "warning" });
       return false;
     }
     const rewindCommand = /^\/rewind(?:\s+([\s\S]*))?$/i.exec(this.composer.value.trim());
     if (rewindCommand) {
       if (this.rewindBlocked) return this.retryBlockedRewind(cx);
       if (rewindCommand[1]?.trim() || this.composer.chips.length || this.composer.quotes.length) {
-        this.flash("Use /rewind on its own, without attachments or Quote Chips", cx);
+        this.flash("Use /rewind on its own, without attachments or Quote Chips", cx, { level: "warning" });
         return false;
       }
       return this.openRewindPicker(cx, this.composer.draft());
@@ -1509,7 +1509,7 @@ export default class HerdrChat extends View {
       this.composer.clear();
       this.updater.want();
       const quietNow = quiet(this.store.state, this.conn.hostTerminal()?.address);
-      return this.flash(quietNow ? `Restarting on ${this.updater.label()}` : `Restarts on ${this.updater.label()} when ${this.providerName()} is done`, cx);
+      return this.flash(quietNow ? `Restarting on ${this.updater.label()}` : `Restarts on ${this.updater.label()} when ${this.providerName()} is done`, cx, { level: "info", key: "restart" });
     }
     const cmd = m && !images.length ? this.commandList().find((c) => c.name === m[1]) : null;
     if (cmd?.handler === "client") {
@@ -1571,7 +1571,7 @@ export default class HerdrChat extends View {
       } catch (e) {
         this.toComposer(draft.text, draft.images, draft.quotes);
         this.editingQueued ??= editing;
-        this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx);
+        this.flash(`send: ${message(e)}${e instanceof NotTaken ? "" : " (it may have been sent)"}`, cx, { level: "error" });
       }
       cx.notify();
     });
@@ -1612,7 +1612,7 @@ export default class HerdrChat extends View {
         }
         if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
         else this.composer.restoreDraft(draft);
-        this.flash(`${draft.kind === "session" ? "Session" : "New task"} · ${draft.label ?? draft.provider}: ${message(e)}`, cx);
+        this.flash(`${draft.kind === "session" ? "Session" : "New task"} · ${draft.label ?? draft.provider}: ${message(e)}`, cx, { level: "error" });
       } finally {
         this.composer.releaseDraft(pendingDraft);
       }
@@ -1768,7 +1768,7 @@ export default class HerdrChat extends View {
         // blocked member never swallows another member's prompt.
         if (this.composer.hasDraft()) this.composer.addRecovery(draft, "failed");
         else this.composer.restoreDraft(draft);
-        this.flash(`@${target.label ?? target.provider}: ${message(error)}`, cx);
+        this.flash(`@${target.label ?? target.provider}: ${message(error)}`, cx, { level: "error" });
       } finally {
         this.composer.releaseDraft(pendingDraft);
       }
@@ -1819,12 +1819,12 @@ export default class HerdrChat extends View {
       cx.write_to_clipboard(what);
       this.copied = what.length;
       this.lastCopy = { id: "branch", len: what.length, text: what };
-      return this.flash(`Copied ${what}`, cx);
+      return this.flash(`Copied ${what}`, cx, { level: "success", key: "copy" });
     }
     if (name.startsWith("member:pill:")) {
       const id = name.slice("member:pill:".length);
       const target = this.group?.pill(id);
-      if (!target) return this.flash("That Group Member can't take this prompt", cx);
+      if (!target) return this.flash("That Group Member can't take this prompt", cx, { level: "warning" });
       return this.insertMemberPill(target, cx);
     }
     if (name.startsWith("member:add:")) {
@@ -1849,13 +1849,13 @@ export default class HerdrChat extends View {
       if (!member) return;
       if (member.promoted) {
         // Its own tab already owns the conversation: focus (or open) that tab.
-        await this.openMemberTab(member);
+        await this.openMemberTab(member, cx);
         this.debug.mark();
         return cx.notify();
       }
       if (member.status !== "open") {
         // Closed: never silently reopen from Peek; Reopen is the deliberate way back.
-        this.flash(`@${member.label} is closed · use Reopen to bring it back`, cx);
+        this.flash(`@${member.label} is closed · use Reopen to bring it back`, cx, { level: "warning" });
         this.debug.mark();
         return cx.notify();
       }
@@ -1872,7 +1872,7 @@ export default class HerdrChat extends View {
           queueGroupId: this.groupId, queueOwnerChatId: this.chat,
         } });
       } catch (error) {
-        this.flash(`@${member.label}: ${message(error)}`, cx);
+        this.flash(`@${member.label}: ${message(error)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -1888,14 +1888,14 @@ export default class HerdrChat extends View {
       try {
         const target = this.group.promoteMember(id);
         if (!target) {
-          this.flash(`@${member.label} is closed · Reopen it before opening a tab`, cx);
+          this.flash(`@${member.label} is closed · Reopen it before opening a tab`, cx, { level: "warning" });
           this.debug.mark();
           return cx.notify();
         }
         if (target.error) {
           this.flash(target.error === "unresumable"
             ? `@${member.label} has no saved conversation to open yet`
-            : `@${member.label} is closed · Reopen it before opening a tab`, cx);
+            : `@${member.label} is closed · Reopen it before opening a tab`, cx, { level: "warning" });
           this.debug.mark();
           return cx.notify();
         }
@@ -1903,7 +1903,7 @@ export default class HerdrChat extends View {
         // tab's to publish, and its host left the group's roster.
         unregisterGroupMember(id);
         this.memberContext?.release(id);
-        await this.openMemberTab(target);
+        await this.openMemberTab(target, cx);
         this.debug.mark();
         return cx.notify();
       } finally {
@@ -1917,7 +1917,7 @@ export default class HerdrChat extends View {
   // ↗ Tab / Open tab: a promoted member's own standard Primary Chat (spec #34
   // 2C). The tab already open focuses; otherwise it opens on the member's native
   // session, or says so when there is nothing to resume.
-  async openMemberTab(member) {
+  async openMemberTab(member, cx = null) {
     const tab = promotedTabProps(member, this.cwd ?? null);
     if (!tab) return null;
     let open = null;
@@ -1925,7 +1925,7 @@ export default class HerdrChat extends View {
       open = modPanes(await readDoc(), MOD).find((x) => x.props?.chat === member.id && panes().some((p) => p.pane === x.pane)) ?? null;
     } catch {}
     if (!open && !member.warm && !tab.session) {
-      this.flash(`${member.label} has no saved session to open`);
+      this.flash(`${member.label} has no saved session to open`, cx, { level: "warning" });
       return null;
     }
     return openChatTab({
@@ -1946,7 +1946,7 @@ export default class HerdrChat extends View {
       try {
         await this.group.answer(id, { choice });
       } catch (e) {
-        this.flash(`Answer approval: ${message(e)}`, cx);
+        this.flash(`Answer approval: ${message(e)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -1958,7 +1958,7 @@ export default class HerdrChat extends View {
       try {
         await this.group?.stopMember(id);
       } catch (error) {
-        this.flash(`Stop Group Member: ${message(error)}`, cx);
+        this.flash(`Stop Group Member: ${message(error)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -1977,7 +1977,7 @@ export default class HerdrChat extends View {
     if (member && !member.sessionFile) {
       // Nothing on disk to come back to: Reopen is not offered in the UI, and a
       // direct call says why instead of waking an empty host.
-      this.flash(`@${member.label} has no saved conversation to reopen`, cx);
+      this.flash(`@${member.label} has no saved conversation to reopen`, cx, { level: "warning" });
       this.debug.mark();
       return cx.notify();
     }
@@ -2090,7 +2090,7 @@ export default class HerdrChat extends View {
 
   clientCommand(name, rest, cx) {
     if (name === "rewind") {
-      if (rest.trim()) return this.flash("Use /rewind on its own, without attachments", cx);
+      if (rest.trim()) return this.flash("Use /rewind on its own, without attachments", cx, { level: "warning" });
       return this.openRewindPicker(cx);
     }
     if (!["copy", "transcript", "resume", "fork"].includes(name)
@@ -2113,7 +2113,7 @@ export default class HerdrChat extends View {
     if (name === "fast") {
       const tiers = this.serviceTiers();
       const accelerated = tiers.filter((tier) => tier.id !== "default");
-      if (!accelerated.length) return this.flash("No accelerated service tier is available", cx);
+      if (!accelerated.length) return this.flash("No accelerated service tier is available", cx, { level: "warning" });
       const value = rest.trim();
       if (!value) return this.activateServiceTier(cx);
       if (value.toLowerCase() === "on") {
@@ -2123,12 +2123,12 @@ export default class HerdrChat extends View {
       if (value.toLowerCase() === "off" || value.toLowerCase() === "default") return this.fire("set_service_tier", { tier: "default" }, cx);
       const selected = tiers.find((tier) => tier.id.toLowerCase() === value.toLowerCase() || tier.label?.toLowerCase() === value.toLowerCase());
       if (selected) return this.fire("set_service_tier", { tier: selected.id }, cx);
-      return this.flash(`Unsupported service tier "${value}"`, cx);
+      return this.flash(`Unsupported service tier "${value}"`, cx, { level: "warning" });
     }
     if (name === "auto-delegate") {
       if (!this.autonomous) return;
       const value = rest.trim().toLowerCase();
-      if (value && value !== "on" && value !== "off") return this.flash("Usage: /auto-delegate [on|off]", cx);
+      if (value && value !== "on" && value !== "off") return this.flash("Usage: /auto-delegate [on|off]", cx, { level: "warning" });
       const on = value === "on" || (!value && !this.autonomous.isEnabled());
       return this.toggleAutoDelegation(on, cx);
     }
@@ -2140,8 +2140,8 @@ export default class HerdrChat extends View {
       if (text) {
         cx.write_to_clipboard(text);
         this.copied = text.length;
-        this.flash("Copied the last answer", cx);
-      } else this.flash("Nothing to copy yet", cx);
+        this.flash("Copied the last answer", cx, { level: "success", key: "copy" });
+      } else this.flash("Nothing to copy yet", cx, { level: "warning" });
       return;
     }
     // The rest of the client built-ins come from the host, per provider (protocol
@@ -2163,7 +2163,7 @@ export default class HerdrChat extends View {
       cx.spawn(async (cx) => {
         const image = await this.group?.clipboardImage();
         if (image?.path) this.composer.addChip(image.path, { size: image.size ?? null });
-        else this.flash("No warm Group Member to paste an image through — drop the file instead", cx);
+        else this.flash("No warm Group Member to paste an image through — drop the file instead", cx, { level: "warning" });
         this.debug.mark();
         cx.notify();
       });
@@ -2173,9 +2173,9 @@ export default class HerdrChat extends View {
       try {
         const d = await this.req("clipboard_image", {}, cx);
         if (d?.path) this.composer.addChip(d.path, { size: d.size ?? null });
-        else this.flash("The clipboard has no image", cx);
+        else this.flash("The clipboard has no image", cx, { level: "warning" });
       } catch (e) {
-        this.flash(message(e), cx);
+        this.flash(message(e), cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -2219,11 +2219,11 @@ export default class HerdrChat extends View {
         const i = this.composer.chips.indexOf(chip);
         if (i >= 0 && !/^Unknown op/.test(message(e))) {
           this.composer.removeChip(i);
-          this.flash(message(e), cx);
+          this.flash(message(e), cx, { level: "error" });
         } else if (this.composer.ownsChip(chip) && !/^Unknown op/.test(message(e))) {
           // A pending image may have moved into a recoverable draft; keep its
           // original source path there so the child can retry the attachment.
-          this.flash(message(e), cx);
+          this.flash(message(e), cx, { level: "error" });
         }
       }
       chip.pending = false;
@@ -2451,7 +2451,7 @@ export default class HerdrChat extends View {
       if (a === "find") this.openChatFind(cx);
       else if (a === "steer") this.send(cx);
       else if (a === "followUp") this.send(cx, "followUp");
-      else this.flash("Group Members are tuned in Peek", cx);
+      else this.flash("Group Members are tuned in Peek", cx, { level: "warning" });
       this.debug.mark();
       return cx.notify();
     }
@@ -2462,16 +2462,16 @@ export default class HerdrChat extends View {
       case "followUp": return this.send(cx, "followUp");
       case "model": return toggle("model", () => this.openModelPicker(cx));
       case "effort":
-        if (!this.hasThinking()) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx);
+        if (!this.hasThinking()) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx, { level: "warning" });
         return toggle("thinking", () => this.openThinkingPicker(cx));
       case "cycleEffort": return this.cycleEffort(cx);
       case "mode": return toggle("permission", () => this.openModePicker(cx));
       case "cycleMode": return this.cycleMode(cx);
       case "stop":
-        if (!this.store.working()) return this.flash("Nothing to stop", cx);
+        if (!this.store.working()) return this.flash("Nothing to stop", cx, { level: "warning" });
         return this.abort(cx);
       case "tui":
-        if (caps?.tui === false) return this.flash(`${this.providerName()} has no terminal UI to continue in`, cx);
+        if (caps?.tui === false) return this.flash(`${this.providerName()} has no terminal UI to continue in`, cx, { level: "warning" });
         return this.startHandoff("session", "tui", cx);
       case "resume": return toggle("sessions", () => this.openSessionsPicker(cx));
       case "latest": this.timeline.toBottom(); break;
@@ -2498,17 +2498,17 @@ export default class HerdrChat extends View {
     if (!modes.length) return this.cycleEffort(cx);
     const i = modes.findIndex((m) => m.id === s.permissionMode);
     const next = modes[(i + 1) % modes.length];
-    this.flash(`Mode: ${next.label}`, cx);
+    this.flash(`Mode: ${next.label}`, cx, { level: "info", key: "mode" });
     this.fire("set_permission_mode", { mode: next.id }, cx);
   }
 
   // The next thinking level (effort) the current model allows, wrapping around.
   cycleEffort(cx) {
-    if (!this.hasThinking()) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx);
+    if (!this.hasThinking()) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx, { level: "warning" });
     const levels = this.thinkingLevels();
-    if (!levels.length) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx);
+    if (!levels.length) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx, { level: "warning" });
     const next = levels[(levels.indexOf(this.store.state.thinking) + 1) % levels.length]; // unknown or unset: the first
-    this.flash(`Thinking: ${next}`, cx);
+    this.flash(`Thinking: ${next}`, cx, { level: "info", key: "thinking" });
     this.fire("set_thinking", { level: next }, cx);
   }
 
@@ -2928,7 +2928,7 @@ export default class HerdrChat extends View {
           }
           if (notTaken && envelopeSnapshot) this.autonomous?.restoreEnvelope(envelopeSnapshot);
           if (notTaken && this.primaryQueueAttempt?.runId === runId) this.primaryQueueAttempt = attempt.previousAttempt ?? null;
-          this.flash(`Queue paused · ${message(error)}${notTaken ? "" : " (delivery needs confirmation)"}`, cx);
+          this.flash(`Queue paused · ${message(error)}${notTaken ? "" : " (delivery needs confirmation)"}`, cx, { level: "error" });
           this.debug.mark();
           cx.notify();
         }
@@ -2956,7 +2956,7 @@ export default class HerdrChat extends View {
         this.sendQueue.accept(recipientId, runId, { disposition: acknowledgement.disposition });
       } catch (error) {
         this.sendQueue.fail(recipientId, runId, { status: "notTaken", reason: message(error) });
-        this.flash(`Queue paused · ${message(error)}`, cx);
+        this.flash(`Queue paused · ${message(error)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -2990,7 +2990,7 @@ export default class HerdrChat extends View {
       if (!ticket) {
         const reason = "Finish or cancel the queued edit before sending";
         if (composerCleared) throw new Error(reason);
-        this.flash(reason, cx);
+        this.flash(reason, cx, { level: "warning" });
         return false;
       }
       if (!composerCleared) this.composer.clear();
@@ -3003,7 +3003,7 @@ export default class HerdrChat extends View {
     const key = editing?.recipientId ?? recipientId;
     const item = editing?.id ? this.sendQueue.edit(key, editing.id, payload) : this.sendQueue.enqueue(key, payload);
     if (!item) {
-      this.flash("That queued message is already being submitted", cx);
+      this.flash("That queued message is already being submitted", cx, { level: "warning" });
       return false;
     }
     this.editingSendQueue = null;
@@ -3048,7 +3048,7 @@ export default class HerdrChat extends View {
       }
     } else if (op === "edit") {
       if (this.editingSendQueue) {
-        this.flash("Save or cancel the current queued edit first", cx);
+        this.flash("Save or cancel the current queued edit first", cx, { level: "warning" });
         return;
       }
       const editing = this.sendQueue.beginEdit(recipientId, item.id);
@@ -3097,7 +3097,7 @@ export default class HerdrChat extends View {
     if (op === "remove") return this.fire("queue_remove", { message: id }, cx);
     if (op === "move") {
       const to = lane === "steer" ? "followUp" : "steer";
-      this.flash(to === "steer" ? "Steering with it now" : "Moved to the follow-ups: it goes after this run", cx);
+      this.flash(to === "steer" ? "Steering with it now" : "Moved to the follow-ups: it goes after this run", cx, { level: "success", key: "queue-move" });
       return this.fire("queue_move", { message: id, to }, cx);
     }
     if (op === "edit") {
@@ -3105,7 +3105,7 @@ export default class HerdrChat extends View {
         this.toComposer(d?.text ?? "", (d?.images ?? []).map((path) => ({ path })));
         this.editingQueued = { lane };
         const k = chordOf("steer") === "enter" || !chordOf("steer") ? "Enter" : keyHint("steer");
-        this.flash(`Editing a queued message · ${k} saves with the normal send rules`, cx);
+        this.flash(`Editing a queued message · ${k} saves with the normal send rules`, cx, { level: "info", key: "queue-edit" });
         this.debug.mark();
       });
     }
@@ -3461,7 +3461,7 @@ export default class HerdrChat extends View {
           } catch (e) {
             pendingModel = null;
             if (this.picker === picker) pickerError = message(e);
-            else this.flash(`set_model: ${message(e)}`, cx);
+            else this.flash(`set_model: ${message(e)}`, cx, { level: "error", key: "model" });
             cx.notify();
           }
         });
@@ -3490,7 +3490,7 @@ export default class HerdrChat extends View {
             }
           } catch (e) {
             if (this.picker === picker) pickerError = message(e);
-            else this.flash(`set_thinking: ${message(e)}`, cx);
+            else this.flash(`set_thinking: ${message(e)}`, cx, { level: "error", key: "thinking" });
             cx.notify();
           }
         });
@@ -3525,7 +3525,7 @@ export default class HerdrChat extends View {
             }
           } catch (e) {
             if (this.picker === picker) pickerError = message(e);
-            else this.flash(`set_service_tier: ${message(e)}`, cx);
+            else this.flash(`set_service_tier: ${message(e)}`, cx, { level: "error", key: "service-tier" });
             cx.notify();
           }
         });
@@ -3573,7 +3573,7 @@ export default class HerdrChat extends View {
           }
           cx.notify();
         } else {
-          this.flash(`models: ${message(e)}`, cx);
+          this.flash(`models: ${message(e)}`, cx, { level: "error" });
         }
       }
     });
@@ -3595,7 +3595,7 @@ export default class HerdrChat extends View {
   activateServiceTier(cx) {
     const tiers = this.serviceTiers();
     const accelerated = tiers.filter((tier) => tier.id !== "default");
-    if (!accelerated.length) return this.flash("No accelerated service tier is available", cx);
+    if (!accelerated.length) return this.flash("No accelerated service tier is available", cx, { level: "warning" });
     if (accelerated.length > 1) return this.openServiceTierPicker(cx);
     const current = this.store.state.serviceTier ?? "default";
     const tier = current === accelerated[0].id ? "default" : accelerated[0].id;
@@ -3635,18 +3635,18 @@ export default class HerdrChat extends View {
   guardControlSwitch(title, cx) {
     if (!this.guardRewindPending(`switch ${title.toLowerCase()}`, cx)) return false;
     if (this.cloningSession) {
-      this.flash("Still cloning this session… wait for it before switching", cx);
+      this.flash("Still cloning this session… wait for it before switching", cx, { level: "warning" });
       return false;
     }
     if (this.switchingControl) {
       const active = this.switchingControl.title
         ?? ({ contextWindow: "context window", orchestrator: "Orchestrator", providerRuntime: "Provider Runtime" }[this.switchingControl.kind]
           ?? this.switchingControl.kind);
-      this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx);
+      this.flash(`Still switching the ${active} to ${this.switchingControl.label}…`, cx, { level: "warning" });
       return false;
     }
     if (this.store.working()) {
-      this.flash(`Switch the ${title.toLowerCase()} after this run: ${this.providerName()} is still working`, cx);
+      this.flash(`Switch the ${title.toLowerCase()} after this run: ${this.providerName()} is still working`, cx, { level: "warning" });
       return false;
     }
     return true;
@@ -3654,25 +3654,25 @@ export default class HerdrChat extends View {
 
   selectContextWindow(value, cx) {
     const cap = this.contextWindowCapability();
-    if (!cap) return this.flash(`${this.providerName()} doesn't expose a context window`, cx);
-    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx);
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose a context window`, cx, { level: "warning" });
+    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx, { level: "warning" });
     if (!value) return this.openContextWindowPicker(cx);
     if (!this.guardControlSwitch("context window", cx)) return;
     const target = this.resolveContextWindow(value);
-    if (!target) return this.flash(`Unknown context window "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx);
-    if (target.value === cap.current) return this.flash(`The context window is already ${target.label}`, cx);
+    if (!target) return this.flash(`Unknown context window "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx, { level: "warning" });
+    if (target.value === cap.current) return this.flash(`The context window is already ${target.label}`, cx, { level: "warning" });
     return this.switchControl("contextWindow", target, cx);
   }
 
   selectProviderRuntime(value, cx) {
     const cap = this.providerRuntimeCapability();
-    if (!cap) return this.flash(`${this.providerName()} doesn't expose a Provider Runtime`, cx);
-    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx);
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose a Provider Runtime`, cx, { level: "warning" });
+    if ((cap.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx, { level: "warning" });
     if (!value) return this.openProviderRuntimePicker(cx);
     if (!this.guardControlSwitch("Provider Runtime", cx)) return;
     const target = this.resolveProviderRuntime(value);
-    if (!target) return this.flash(`Unknown Provider Runtime "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx);
-    if (target.value === cap.current) return this.flash(`The Provider Runtime is already ${target.label}`, cx);
+    if (!target) return this.flash(`Unknown Provider Runtime "${value}": choose ${cap.options.map((option) => option.label).join(", ")}`, cx, { level: "warning" });
+    if (target.value === cap.current) return this.flash(`The Provider Runtime is already ${target.label}`, cx, { level: "warning" });
     return this.switchControl("providerRuntime", target, cx);
   }
 
@@ -3695,7 +3695,7 @@ export default class HerdrChat extends View {
 
   openContextWindowPicker(cx) {
     const cap = this.contextWindowCapability();
-    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx);
+    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable context windows`, cx, { level: "warning" });
     if (!this.guardControlSwitch("context window", cx)) return;
     const items = cap.options.map((option) => ({ value: String(option.value), label: option.label, current: option.value === cap.current }));
     this.openPicker(new Picker("contextWindow", "Context window", items, (it, cx) => {
@@ -3706,7 +3706,7 @@ export default class HerdrChat extends View {
 
   openProviderRuntimePicker(cx) {
     const cap = this.providerRuntimeCapability();
-    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx);
+    if ((cap?.options?.length ?? 0) < 2) return this.flash(`${this.providerName()} doesn't expose selectable Provider Runtimes`, cx, { level: "warning" });
     if (!this.guardControlSwitch("Provider Runtime", cx)) return;
     const items = cap.options.map((option) => ({
       value: option.value,
@@ -3729,18 +3729,19 @@ export default class HerdrChat extends View {
     const title = kind === "orchestrator" ? (isPair ? "Orchestrator" : `Orchestrator ${role}`)
       : kind === "contextWindow" ? "Context window"
       : "Provider Runtime";
+    const key = kind === "orchestrator" ? "orchestrator" : kind === "contextWindow" ? "context-window" : "provider-runtime";
     if (!this.guardControlSwitch(title, cx)) return;
     if (isPair) {
       const cap = this.orchestratorCapability();
       if (cap && String(cap.planner) === String(target.planner) && String(cap.executor) === String(target.executor)) {
-        return this.flash(`${title} is already ${target.label}`, cx);
+        return this.flash(`${title} is already ${target.label}`, cx, { level: "warning" });
       }
     } else {
       const current = kind === "orchestrator"
         ? this.orchestratorCapability()?.[role]
         : this.caps()?.[kind]?.current;
       if (current != null && String(current) === String(target.value)) {
-        return this.flash(`${title} is already ${target.label}`, cx);
+        return this.flash(`${title} is already ${target.label}`, cx, { level: "warning" });
       }
     }
     const commandText = isPair
@@ -3749,7 +3750,7 @@ export default class HerdrChat extends View {
         ? `/orchestrator ${role} ${target.value}`
         : kind === "contextWindow" ? `/context-window ${target.value}` : `/runtime ${target.value}`;
     this.switchingControl = { kind, title, ...(role ? { role } : {}), value: target.value, label: target.label };
-    this.flash(`Switching ${title.toLowerCase()} to ${target.label}…`, cx);
+    this.flash(`Switching ${title.toLowerCase()} to ${target.label}…`, cx, { level: "info", key, loading: true });
     this.debug.mark();
     cx.notify();
     cx.spawn(async (cx) => {
@@ -3773,8 +3774,12 @@ export default class HerdrChat extends View {
         cx.notify();
       }
       onDone?.(!failure, cx, failure?.message ?? null);
-      if (!failure) this.flash(`${title}: ${target.label}`, cx);
-      else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx);
+      if (!failure) this.flash(`${title}: ${target.label}`, cx, { level: "success", key });
+      else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx, { level: "error", key });
+      else if (this.toasts?.dismissKey?.(key)) {
+        this.debug.mark();
+        cx.notify();
+      }
     });
   }
 
@@ -3798,29 +3803,29 @@ export default class HerdrChat extends View {
 
   selectOrchestrator(rest, cx) {
     const cap = this.orchestratorCapability();
-    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx);
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx, { level: "warning" });
     if (!rest) return this.openOrchestratorPicker(cx);
     const pairMatch = /^pair(?:\s+([\s\S]+))?$/i.exec(rest);
     if (pairMatch) {
       const parts = (pairMatch[1] ?? "").split("|").map((part) => part.trim());
       if (parts.length !== 2 || !parts[0] || !parts[1]) {
-        return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx);
+        return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx, { level: "warning" });
       }
       if (!this.guardControlSwitch("Orchestrator", cx)) return;
       const planners = cap.planners ?? [];
       const executors = cap.executors ?? [];
       const plannerTarget = this.resolveOptionValue(planners, parts[0]);
       if (!plannerTarget) {
-        return this.flash(`Unknown Orchestrator planner "${parts[0]}": choose ${planners.map((option) => option.label).join(", ")}`, cx);
+        return this.flash(`Unknown Orchestrator planner "${parts[0]}": choose ${planners.map((option) => option.label).join(", ")}`, cx, { level: "warning" });
       }
       const executorTarget = this.resolveOptionValue(executors, parts[1]);
       if (!executorTarget) {
-        return this.flash(`Unknown Orchestrator executor "${parts[1]}": choose ${executors.map((option) => option.label).join(", ")}`, cx);
+        return this.flash(`Unknown Orchestrator executor "${parts[1]}": choose ${executors.map((option) => option.label).join(", ")}`, cx, { level: "warning" });
       }
       const plannerChanged = String(cap.planner) !== String(plannerTarget.value);
       const executorChanged = String(cap.executor) !== String(executorTarget.value);
       if (!plannerChanged && !executorChanged) {
-        return this.flash(`The Orchestrator pair is already ${plannerTarget.label} → ${executorTarget.label}`, cx);
+        return this.flash(`The Orchestrator pair is already ${plannerTarget.label} → ${executorTarget.label}`, cx, { level: "warning" });
       }
       if (plannerChanged && executorChanged) return this.switchOrchestratorPair(plannerTarget, executorTarget, cx);
       return plannerChanged
@@ -3828,27 +3833,27 @@ export default class HerdrChat extends View {
         : this.switchOrchestrator("executor", executorTarget, cx);
     }
     const roleMatch = /^(planner|executor)(?:\s+([\s\S]+))?$/i.exec(rest);
-    if (!roleMatch) return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx);
+    if (!roleMatch) return this.flash("Usage: /orchestrator [planner|executor] [model] | pair <planner> | <executor>", cx, { level: "warning" });
     const role = roleMatch[1].toLowerCase();
     const value = (roleMatch[2] ?? "").trim();
     if (!value) return this.openOrchestratorPicker(cx, { role });
     if (!this.guardControlSwitch(`Orchestrator ${role}`, cx)) return;
     const options = role === "planner" ? (cap.planners ?? []) : (cap.executors ?? []);
     const target = this.resolveOptionValue(options, value);
-    if (!target) return this.flash(`Unknown Orchestrator ${role} "${value}": choose ${options.map((option) => option.label).join(", ")}`, cx);
+    if (!target) return this.flash(`Unknown Orchestrator ${role} "${value}": choose ${options.map((option) => option.label).join(", ")}`, cx, { level: "warning" });
     if (String(cap[role]) === String(target.value)) {
-      return this.flash(`The Orchestrator ${role} is already ${target.label}`, cx);
+      return this.flash(`The Orchestrator ${role} is already ${target.label}`, cx, { level: "warning" });
     }
     return this.switchOrchestrator(role, target, cx);
   }
 
   openOrchestratorPicker(cx, { role = "planner" } = {}) {
     const cap = this.orchestratorCapability();
-    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx);
+    if (!cap) return this.flash(`${this.providerName()} doesn't expose Orchestrator settings`, cx, { level: "warning" });
     const planners = cap.planners ?? [];
     const executors = cap.executors ?? [];
     if (!planners.length && !executors.length) {
-      return this.flash(`${this.providerName()} exposes no selectable Orchestrator models`, cx);
+      return this.flash(`${this.providerName()} exposes no selectable Orchestrator models`, cx, { level: "warning" });
     }
     if (!this.guardControlSwitch("Orchestrator", cx)) return;
     const roles = ["planner", "executor"];
@@ -3898,13 +3903,13 @@ export default class HerdrChat extends View {
   // the original session keeps everything and stays in /resume. It never goes
   // through the composer as a follow-up, so a failure cannot queue a run.
   cloneSession(rest, cx) {
-    if (rest) return this.flash("Cloning takes the whole session: run /clone-session on its own", cx);
-    if (this.cloningSession) return this.flash("Still cloning this session…", cx);
+    if (rest) return this.flash("Cloning takes the whole session: run /clone-session on its own", cx, { level: "warning" });
+    if (this.cloningSession) return this.flash("Still cloning this session…", cx, { level: "warning" });
     if (!this.guardControlSwitch("session", cx)) return;
     const before = this.store.state.sessionFile ?? null;
     const known = new Set(this.store.items.map((it) => it.id));
     this.cloningSession = true;
-    this.flash("Cloning the whole session…", cx);
+    this.flash("Cloning the whole session…", cx, { level: "info", key: "clone-session", loading: true });
     this.debug.mark();
     cx.notify();
     cx.spawn(async (cx) => {
@@ -3921,8 +3926,12 @@ export default class HerdrChat extends View {
         this.debug.mark();
         cx.notify();
       }
-      if (!failure) this.flash("Cloned the whole session: the original stays in /resume", cx);
-      else if (!failure.visible) this.flash(`Cloning the session failed: ${failure.message}`, cx);
+      if (!failure) this.flash("Cloned the whole session: the original stays in /resume", cx, { level: "success", key: "clone-session" });
+      else if (!failure.visible) this.flash(`Cloning the session failed: ${failure.message}`, cx, { level: "error", key: "clone-session" });
+      else if (this.toasts?.dismissKey?.("clone-session")) {
+        this.debug.mark();
+        cx.notify();
+      }
     });
   }
 
@@ -3942,7 +3951,7 @@ export default class HerdrChat extends View {
   openModePicker(cx) {
     const s = this.store.state;
     const items = (s.capabilities?.permissionModes ?? []).map((m) => ({ value: m.id, label: m.label, detail: m.description ?? "", current: m.id === s.permissionMode }));
-    if (!items.length) return this.flash(`${this.providerName()} has no permission modes`, cx);
+    if (!items.length) return this.flash(`${this.providerName()} has no permission modes`, cx, { level: "warning" });
     this.openPicker(new Picker("permission", "Permission mode", items, (it, cx) => {
       this.closePicker(cx);
       this.fire("set_permission_mode", { mode: it.value }, cx);
@@ -4047,7 +4056,7 @@ export default class HerdrChat extends View {
         } catch (e) {
           if (!live()) return;
           picker.setItems([], {}, cx);
-          this.flash(`sessions: ${message(e)}`, cx);
+          this.flash(`sessions: ${message(e)}`, cx, { level: "error" });
         }
       });
     };
@@ -4070,12 +4079,12 @@ export default class HerdrChat extends View {
   // that message (the agent's own fork; this one stays as it was) and puts the
   // message back in the composer, to edit and send.
   openForkPicker(cx) {
-    if (this.sub) return this.flash("/fork isn't available in a sub-agent's chat: its parent drives this session", cx);
+    if (this.sub) return this.flash("/fork isn't available in a sub-agent's chat: its parent drives this session", cx, { level: "warning" });
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("fork_points", {}, cx);
         const items = (d?.points ?? []).map((p, i) => ({ value: p.id, label: oneLine(p.text) || "(an image)", detail: i === 0 ? "the last message" : null }));
-        if (!items.length) return this.flash("Nothing to fork from yet", cx);
+        if (!items.length) return this.flash("Nothing to fork from yet", cx, { level: "warning" });
         this.openPicker(new Picker("fork", "Fork from a message", items, (it, cx) => {
           if (!this.guardRewindPending("fork this session", cx)) return;
           this.closePicker(cx);
@@ -4085,7 +4094,7 @@ export default class HerdrChat extends View {
           });
         }), cx);
       } catch (e) {
-        this.flash(`fork: ${message(e)}`, cx);
+        this.flash(`fork: ${message(e)}`, cx, { level: "error" });
       }
     });
   }

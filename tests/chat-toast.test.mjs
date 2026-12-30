@@ -343,6 +343,19 @@ test("explicit keys and duplicate level plus text replace entries in place and m
   assert.deepEqual(repeated.items.map((item) => item.id), [first.id, differentLevel.id], "the duplicate moves to the top");
 });
 
+test("dismissKey removes only the matching keyed toast and reports whether it cleared one", () => {
+  const toasts = new Toasts({ now: () => 1000 });
+  const loading = toasts.push({ text: "Switching Provider Runtime…", level: "info", loading: true, key: "provider-runtime" });
+  const error = toasts.push({ text: "Send failed", level: "error" });
+
+  assert.equal(toasts.dismissKey("provider-runtime"), true, "a keyed loading toast can be cleared in place");
+  assert.equal(toasts.items.some((item) => item.id === loading.id), false);
+  assert.equal(toasts.items.some((item) => item.id === error.id), true, "unkeyed errors stay");
+  assert.equal(toasts.dismissKey("provider-runtime"), false, "a missing key reports no change");
+  assert.equal(toasts.dismissKey(null), false, "a null key never matches unkeyed toasts");
+  assert.equal(toasts.items.length, 1, "unkeyed toasts remain untouched");
+});
+
 test("the stack caps at three cards, evicting the oldest auto-dismissing card before older persistent errors", () => {
   const toasts = new Toasts({ now: () => 1000 });
   const first = toasts.push({ text: "first error", level: "error" });

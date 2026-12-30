@@ -60,6 +60,7 @@ import { Picker, groupMentionItems, menuView, mentionItems, slashItems, wheel as
 import { favoriteSetFor, filterModels, groupModelRows, normalizeFavorites, providerScopesOf, resolveRetainedThinking, shouldShowSearch, toggleFavorite } from "./model-picker.js";
 import { DialogCard } from "./dialogs.js";
 import { AsyncQuestions } from "./async-questions.js";
+import { registerChatView, unregisterChatView, closeKeepsHosts } from "./close-coordinator.js";
 import { Debug } from "./debug.js";
 import {
   REWIND_SESSION_ALIASES_FILE,
@@ -513,6 +514,7 @@ export default class HerdrChat extends View {
       cx.timer.after(400, () => this.focusInput());
       return;
     }
+    if (!this.sub) this.viewRegistration = registerChatView(this.chat);
     this.conn = new Connection({
       chat: this.chat,
       cwd: this.cwd ?? home(),
@@ -6164,8 +6166,9 @@ export default class HerdrChat extends View {
     });
   }
 
-  close() {
+  close(cx) {
     if (this.viewer || this.termbar) return;
+    if (this.closingView) return this.closingView;
     if (this.editingSendQueue) {
       this.sendQueue?.cancelEdit(this.editingSendQueue.recipientId, this.editingSendQueue.id);
       this.editingSendQueue = null;
@@ -6187,15 +6190,26 @@ export default class HerdrChat extends View {
     this.unregisterPromotedTab();
     this.contextPublisher?.close();
     owners.delete(this.uid);
+    unregisterChatView(this.viewRegistration);
     this.autonomous?.shutdown?.().catch?.((error) => this.log(`autonomous delegation shutdown: ${error?.message ?? error}`));
-    const delegationClose = this.delegation?.close();
     this.groupScrolls.clear();
     this.agentStepsScrolls.clear();
     this.toolBodyScrolls.clear();
-    // Closing the view disconnects this client. The controller cleans up
-    // unpromoted Delegated Sessions; a Primary Chat host watches its pane close.
+    // Closing the view disconnects this client. A Primary Chat host watches its pane close.
     this.conn?.close();
-    return delegationClose;
+    if (!this.delegation) return;
+    if (!cx) return this.delegation.close();
+    // A mod reload closes this copy while the Chat tab stays open: keep the
+    // non-promoted Delegated Session hosts warm for the new build to reattach
+    // to. The person closing the tab still hibernates them.
+    this.closingView = (async () => {
+      if (await closeKeepsHosts(cx, this.viewRegistration)) {
+        this.log("reload: keeping Delegated Session hosts warm");
+        return this.delegation.detachForReload();
+      }
+      return this.delegation.close();
+    })();
+    return this.closingView;
   }
 
   // ---- a sub-agent's chat ----------------------------------------------------------

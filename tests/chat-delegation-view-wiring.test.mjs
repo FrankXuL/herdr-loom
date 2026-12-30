@@ -125,7 +125,7 @@ test("closing the Primary Chat view returns delegation cleanup after disconnecti
   const cleanup = Promise.resolve();
   const owners = new Map();
   let clientClosed = false;
-  const close = method("  close() {", ["owners"])(owners);
+  const close = method("  close(cx) {", ["owners", "unregisterChatView"], "cx")(owners, () => {}, undefined);
   const view = {
     viewer: false, termbar: false, groupMode: false, uid: "view-1",
     unregisterPromotedTab() {},

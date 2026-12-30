@@ -569,6 +569,12 @@ export class DelegationController {
       });
       if (session.starting === starting) session.starting = null;
       if (this.closed || session.retired || session.status !== "open") {
+        // A host that arrives while the view is detaching for a reload stays
+        // warm for the new build to reattach; a real Close shuts it down.
+        if (this.detachedForReload && !session.retired && session.status === "open") {
+          session.host = host;
+          throw abortError("The Delegated Session is detaching for a reload");
+        }
         await this.#shutdownHost(host);
         throw abortError("The Delegated Session closed before the task was sent");
       }
@@ -1465,6 +1471,33 @@ export class DelegationController {
         return this.persist.close();
       })
       .then(() => undefined);
+    return this.closePromise;
+  }
+
+  // A mod reload replaces the Chat view while its tab stays open: unlike
+  // close(), the hosts of open non-promoted Delegated Sessions stay alive for the
+  // new build to reattach to (and resume an interrupted latest run). Save the
+  // active state first, then disconnect this build's clients without asking the
+  // hosts to shut down.
+  detachForReload() {
+    if (this.closed) return this.closePromise ?? Promise.resolve();
+    this.closed = true;
+    this.detachedForReload = true;
+    for (const session of this.sessionOrder) this.#release(session);
+    for (const session of this.sessionOrder) this.#releasePromoted(session);
+    for (const session of this.sessionOrder) {
+      const host = session.host;
+      session.host = null;
+      session.dialog = null;
+      session.waiting = null;
+      try { host?.close?.(); } catch {}
+    }
+    // Flush what was already saved (the active run stays `running`, never
+    // `stopped`); the new build restores and reattaches it from this manifest.
+    // Do not write a fresh snapshot here: the new view may already be writing.
+    this.closePromise = !this.persist
+      ? Promise.resolve()
+      : this.persist.close().then(() => undefined);
     return this.closePromise;
   }
 }

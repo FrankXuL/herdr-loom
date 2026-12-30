@@ -33,6 +33,18 @@ MyFlicker steering requires ACP initialize metadata `_meta.steering.supported ==
 
 Stop pauses the pending queue. A fresh explicit message can still start while idle, and only **Continue queue** resumes the backlog. Use `mods/chat/turn-events.js` to interpret Host acknowledgements and turn completion for Primary Chat, Peek, Delegation Runs, and Member Turns. Each entry path identifies the events that belong to its turn and applies the decision to UI or persistence. `mods/chat/send-queue.js` owns each recipient's FIFO and recovery.
 
+## Mod reloads and Chat close
+
+`View.close(cx)` runs both when the person closes a Chat tab and when a mod reload
+(install/update) replaces the build while the tab stays open. `mods/chat/close-coordinator.js`
+distinguishes them using the shared build counter (`transport.js`) and the registered Chat
+view for that id, with a short grace (`cx.sleep`, 300 ms) for the replacement build/view to
+appear. On a reload the old view disconnects only its clients and calls
+`DelegationController.detachForReload()`: unpromoted Delegated Session hosts stay warm, the
+sidecar keeps the active run as interrupted-resumable, and the new build reattaches through
+`reattachRun`. A genuine tab close still hibernates them via `DelegationController.close()`.
+Group Chats still hibernate their unpromoted members on close/reload.
+
 ## Offline Chat Checks
 
 - `node scripts/check.mjs --no-native` runs static checks, all Node tests, and Python tests, then returns before looking for Herdr App. It does not impose a global network block.

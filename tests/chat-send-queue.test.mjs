@@ -42,9 +42,9 @@ function extractMethod(name) {
 }
 
 const mainMethods = new Function(
-  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER",
+  "primaryRecipientId", "delegatedRecipientId", "groupRecipientId", "planMemberSend", "planSendAdmission", "composeOutgoingMessage", "NotTaken", "message", "owners", "turnEvents", "rewindDraftScopeKey", "DEFAULT_PROVIDER", "unregisterChatView",
 `return { ${["queueRuntime", "queueRecipientVisible", "pendingQueueRows", "admitSend", "drainRecipient", "submitQueueTicket", "recipientSettled", "observePrimaryQueue", "pendingQueueControl", "cancelSendQueueEdit", "queueEditTargetMatches", "guardRewindPending", "send", "sendDelegation", "sendMember", "abort", "fire", "syncPrimaryQueueScope", "caps", "providerId", "rewindProviderId", "rewindDraftSnapshot", "syncRewindDraftScope", "restoreRewindDraft", "persistRewindDraft", "control", "close"].map(extractMethod).join(",\n")} };`,
-)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex");
+)(primaryRecipientId, delegatedRecipientId, groupRecipientId, planMemberSend, planSendAdmission, composeOutgoingMessage, NotTaken, (error) => String(error?.message ?? error), new Map(), turnEvents, rewindDraftScopeKey, "codex", () => {});
 
 let nextViewId = 0;
 

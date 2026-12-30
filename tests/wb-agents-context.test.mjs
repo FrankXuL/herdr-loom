@@ -278,7 +278,7 @@ test("chat main publishes state and live host identity updates, then cleans up o
   const publish = source.match(/\n  publishContext\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   assert.match(publish, /this\.contextPublisher\?\.publish\(\{ usage: s\.usage, model: s\.model, terminalAddress: this\.contextHostAddress/);
 
-  const close = source.match(/\n  close\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
+  const close = source.match(/\n  close\([^)]*\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   assert.match(close, /this\.contextPublisher\?\.close\(\)/);
 });
 

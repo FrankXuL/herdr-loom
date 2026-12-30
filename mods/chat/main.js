@@ -51,6 +51,7 @@ import { GROUP_PAGE_SIZE, lineOf, planProgress, row, samePlan } from "./cards.js
 import { buildRows, cardLive, defaultOpen, groupCards, visibleItem } from "./rows.js";
 import { space } from "./space.js";
 import { branchChip, emptyState, footerControls, groupEmptyStateText, groupFooter, planStrip, queueChips, queueLabels, widgetTray } from "./chrome.js";
+import { Toasts, toastStack } from "./toast.js";
 import { openFile as openInExternalEditor } from "./files.js";
 import { isLoomLayout, openChatMarkdownLink, quartzOpenRequest } from "./file-links.js";
 import { Composer } from "./composer.js";
@@ -403,7 +404,7 @@ export default class HerdrChat extends View {
     this.picker = null;
     this.handoff = null;
     this.transcript = false;
-    this.flashText = null;
+    this.toasts = new Toasts();
     this.ops = [];
     this.logLines = [];
     this.loadingOlder = false;
@@ -605,9 +606,10 @@ export default class HerdrChat extends View {
     this.debug?.mark();
   }
 
-  flash(text, cx) {
-    this.flashText = text ? { text, at: Date.now() } : null;
-    this.debug.mark();
+  flash(text, cx, opts = {}) {
+    if (!text) this.toasts?.clear();
+    else this.toasts?.push({ ...opts, text: String(text) });
+    this.debug?.mark();
     cx?.notify();
   }
 
@@ -871,7 +873,7 @@ export default class HerdrChat extends View {
       changed = true;
       if (k.startsWith("code:")) this.setCodeProps(k.slice(5), null, cx);
     }
-    if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
+    if (this.toasts?.tick(Date.now())) changed = true;
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
     if (this.store.state.dialog?.timeoutAt) changed = true;
     if (changed) { this.debug.mark(); cx.notify(); }
@@ -1710,7 +1712,7 @@ export default class HerdrChat extends View {
     this.publishGroupContext();
     if (Date.now() - (this.groupGitAt ?? 0) > 5000) this.refreshGroupBranch(cx);
     if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
-    if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
+    if (this.toasts?.tick(Date.now())) changed = true;
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
     if (changed) { this.debug.mark(); cx.notify(); }
   }
@@ -2014,7 +2016,7 @@ export default class HerdrChat extends View {
       empty: this.isEmpty(), menu: menu ? { kind: menu.kind, query: menu.query, count: menu.items.length } : null,
       composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id })), message: this.composer.message(), chips: this.composer.chips.map((c) => c.path), context: this.composer.context() },
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, ...(r.kind === "delegation-prompt" || r.kind === "delegation-reply" ? { label: r.run.label, status: r.run.status, latest: r.latest } : {}) })),
-      footerChips: this.footerChips ?? null, membersOpen: Boolean(this.membersOpen), flash: this.flashText?.text ?? null,
+      footerChips: this.footerChips ?? null, membersOpen: Boolean(this.membersOpen), flash: this.toasts?.newestText() ?? null,
       storeError: this.groupPersist?.error?.() ?? null, renderError: this.renderError ?? null,
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH,
     };
@@ -6352,7 +6354,7 @@ export default class HerdrChat extends View {
       place: this.place, zoomed: me?.zoomed ?? null, zoomedPane: panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? null, paneTitle: me?.title ?? null, name: this.displayName(),
       tabName: spaces().flatMap((sp) => sp.tabs).find((x) => x.id === me?.tab)?.name ?? null, host: host ? { address: host.address, status: host.status } : null,
       hostPane: this.hostPane()?.pane ?? null, focusedPane: focused()?.pane ?? null,
-      flash: this.flashText?.text ?? null, lastAnswer: this.lastAnswer ?? null, copied: this.copied ?? null,
+      flash: this.toasts?.newestText() ?? null, lastAnswer: this.lastAnswer ?? null, copied: this.copied ?? null,
       ops: this.ops.slice(-20).map((o) => ({ op: o.op, ok: o.ok, error: o.error, data: o.op === "send" || o.op === "abort" || o.op === "handoff" ? o.data : undefined })),
       log: this.logLines.slice(-30),
       // v2 view state
@@ -6766,10 +6768,10 @@ export default class HerdrChat extends View {
     const queueHasPending = queue.hasPending && !pausedForStop;
     const queueHasWork = queueBusy || queueHasPending;
     const enterAction = queueHasWork ? "queues" : "sends";
-    const groupHint = this.flashText?.text ?? (this.composer.focused && !this.composer.value
+    const groupHint = this.composer.focused && !this.composer.value
       ? [sendKey && `${sendKey} sends to the @member`, "⌥↩ after this turn", "@ a Group Member", "/ commands in Peek", "Esc closes"].filter(Boolean).join(" · ")
-      : this.composer.delegationTarget() ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} follows up`, "Esc closes the menu"].filter(Boolean).join(" · ") : "Enter opens @Group Members");
-    const hintText = this.groupMode ? groupHint : this.flashText?.text ?? (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
+      : this.composer.delegationTarget() ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} follows up`, "Esc closes the menu"].filter(Boolean).join(" · ") : "Enter opens @Group Members";
+    const hintText = this.groupMode ? groupHint : (s.dialog ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : "Answer above · Esc cancels") : working
       ? [sendKey && `${sendKey} ${enterAction}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
       : this.composer.focused && !this.composer.value ? [sendKey && `${sendKey} ${enterAction}`, "Shift+Enter new line", "/ commands", "@ tasks / files", this.peekMode && "Esc closes"].filter(Boolean).join(" · ") : null);
     const canSendNow = queue.busy && !queue.waiting && !queue.paused && queue.canSteer
@@ -6799,7 +6801,7 @@ export default class HerdrChat extends View {
       .children([widgetTray(this, below, t)].filter(Boolean))
       // The hint line, and the branch at its right end.
       .child(h_flex().h(16).px(6).gap(10).items_center()
-        .child(div().flex_1().min_w(0).text_size(11).truncate().text_color(this.flashText ? t.blocked : t.dim).child(hintText ?? ""))
+        .child(div().flex_1().min_w(0).text_size(11).truncate().text_color(t.dim).child(hintText ?? ""))
         .children([branchChip(this, t, { width: this.colW() })].filter(Boolean)));
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).relative().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((sz, cx) => { if (Math.abs(sz.width - this.widthPt) > 0.5) { this.widthPt = sz.width; this.sized(this.width); cx.notify(); } })
@@ -6825,7 +6827,11 @@ export default class HerdrChat extends View {
       const emptyBody = v_flex().gap(18).child(groupHead).child(bottom)
         .when(notes.length > 0, (e) => e.child(notices));
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
-      let emptyRoot = root.child(emptyView).children(this.columnWidthHandles(t));
+      const overlay = this.toastOverlay(t, cx);
+      const content = div().relative().flex_1().min_h(0).flex().flex_col()
+        .child(emptyView)
+        .when(Boolean(overlay), (e) => e.child(overlay));
+      let emptyRoot = root.child(content).children(this.columnWidthHandles(t));
       if (findBar) emptyRoot = emptyRoot.child(findBar);
       return this.hud(emptyRoot);
     }
@@ -6865,11 +6871,25 @@ export default class HerdrChat extends View {
       .child(icon("arrow-up", 12)).child(jumpLabel(jump)) : null;
     const bottomFrame = div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
       .when(!this.timeline.sticky, (e) => e.child(latestOverlay));
-    let chatRoot = root.child(timelineFrame)
+    const overlay = this.toastOverlay(t, cx);
+    const content = div().relative().flex_1().min_h(0).flex().flex_col()
+      .child(timelineFrame)
       .when(Boolean(jumpPill), (e) => e.child(h_flex().id("chat-jump-bar").w_full().pb(6).flex().justify_center().child(jumpPill)))
-      .child(bottomFrame).children(this.columnWidthHandles(t));
+      .child(bottomFrame)
+      .when(Boolean(overlay), (e) => e.child(overlay));
+    let chatRoot = root.child(content).children(this.columnWidthHandles(t));
     if (findBar) chatRoot = chatRoot.child(findBar);
     return this.hud(chatRoot);
+  }
+
+  // The in-pane floating toast stack (toast.js), anchored inside the relative
+  // content wrapper below the Peek header bar and any top banner.
+  toastOverlay(t, cx) {
+    return toastStack(this.toasts, t, {
+      width: this.width,
+      findOpen: Boolean(this.chatFind?.open),
+      cx,
+    });
   }
 
   // The FPS HUD (debug/fps): on top of the chat, last child of the root.

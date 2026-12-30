@@ -1474,7 +1474,7 @@ export default class HerdrChat extends View {
     if (!["copy", "transcript", "resume", "fork"].includes(localCommand)
       && !this.guardRewindPending("send a message", cx)) return false;
     if (this.rewindBlocked) {
-      this.flash(`The ${this.providerName()} history needs to be reloaded before sending`, cx);
+      this.flash(`The ${this.providerName()} history needs to be reloaded before sending`, cx, { level: "warning" });
       return false;
     }
     if (this.groupMode) return this.sendMember(cx, mode, options);
@@ -4105,11 +4105,11 @@ export default class HerdrChat extends View {
 
   guardRewindPending(action, cx) {
     if (this.rewindBlocked) {
-      this.flash(`The ${this.providerName()} history is blocked. Use /rewind to retry history verification before you ${action}.`, cx);
+      this.flash(`The ${this.providerName()} history is blocked. Use /rewind to retry history verification before you ${action}.`, cx, { level: "warning" });
       return false;
     }
     if (!this.rewindPending) return true;
-    this.flash(`Wait until the ${this.providerName()} rewind finishes before you ${action}`, cx);
+    this.flash(`Wait until the ${this.providerName()} rewind finishes before you ${action}`, cx, { level: "warning" });
     return false;
   }
 
@@ -5625,6 +5625,7 @@ export default class HerdrChat extends View {
       case "handoff:cancel": this.confirmClose = null; break;
       case "conflict:go": return this.goToConflict(cx);
       case "conflict:take": return this.fire("take_over", {}, cx);
+      case "rewind:retry": return this.retryBlockedRewind(cx);
       case "statuses": return this.setStatusesOpen(!this.statusesOpen, cx);
       case "chat-action:resume": this.setChatActionsOpen(false, cx); return this.openSessionsPicker(cx);
       case "chat-action:fork": this.setChatActionsOpen(false, cx); return this.openForkPicker(cx);
@@ -6412,6 +6413,11 @@ export default class HerdrChat extends View {
         [["conflict-again", "Check again", "restart"]]);
       return row(t.blocked, icon("alert", 13), `This session is open in ${where}. Two writers would corrupt it.`,
         [["conflict-go", "Go to that chat", "conflict:go"], ["conflict-take", "Take over", "conflict:take"]]);
+    }
+    if (this.rewindBlocked) {
+      return row(t.ansi1, icon("alert", 13),
+        `${this.providerName()} history could not be verified. Sending is paused until history verification succeeds.`,
+        [["banner-rewind-retry", this.rewindBlocked.checking ? "Verifying…" : "Retry /rewind", "rewind:retry"]]);
     }
     const u = this.updater.bar(c.welcome, this.providerName());
     if (u) return row(t.muted, icon("rotate", 13), u.text, u.button ? [["update-restart", "Restart", "update:restart"]] : []);

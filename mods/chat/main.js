@@ -4169,12 +4169,12 @@ export default class HerdrChat extends View {
             this.sendQueue.restorePause(this.primaryQueueRecipientId, blocked.pending.previousPause);
           }
           this.cancelRewindPending(blocked.pending);
-          this.flash(`${this.providerName()} history and draft were restored.`, cx);
+          this.flash(`${this.providerName()} history and draft were restored.`, cx, { level: "success", key: "rewind-recovery" });
           return;
         }
-        this.flash(`${this.providerName()} history is still blocked because neither the original nor selected cut could be verified.`, cx);
+        this.flash(`${this.providerName()} history is still blocked because neither the original nor selected cut could be verified.`, cx, { level: "error", key: "rewind-recovery" });
       } catch (error) {
-        this.flash(`${this.providerName()} history is still blocked. Use /rewind to retry history verification. ${message(error)}`, cx);
+        this.flash(`${this.providerName()} history is still blocked. Use /rewind to retry history verification. ${message(error)}`, cx, { level: "error", key: "rewind-recovery" });
       } finally {
         blocked.checking = false;
       }
@@ -4332,7 +4332,7 @@ export default class HerdrChat extends View {
         this.restoreRewindDraft(nextKey, token, cx);
       } catch (error) {
         if (token === this.rewindDraftScopeToken) this.rewindDraftRequestedSessionFile = null;
-        this.flash(`rewind draft: ${message(error)}`, cx);
+        this.flash(`rewind draft: ${message(error)}`, cx, { level: "error" });
         cx.notify();
       }
     });
@@ -4392,7 +4392,7 @@ export default class HerdrChat extends View {
       this.rewindRequiresAttachments = saved.requiresAttachments === true;
       this.composer.restoreDraft(saved);
       this.rewindDraftLastSnapshot = this.rewindDraftSnapshot();
-      if (this.rewindRequiresAttachments) this.flash("One or more original attachments still need to be added. The available files stay on the draft.", cx);
+      if (this.rewindRequiresAttachments) this.flash("One or more original attachments still need to be added. The available files stay on the draft.", cx, { level: "warning" });
     }
     if (saved.rewindBlocked?.sessionFile && saved.rewindBlocked.provider === this.rewindProviderId()) {
       const record = saved.rewindBlocked;
@@ -4425,7 +4425,7 @@ export default class HerdrChat extends View {
         checking: false,
         pending,
       };
-      this.flash(`The previous rewind is unverified. Use /rewind to reload and verify history before sending.`, cx);
+      this.flash(`The previous rewind is unverified. Use /rewind to reload and verify history before sending.`, cx, { level: "warning" });
     }
     for (const draft of saved.recoveries ?? []) {
       if (this.composer.recoveries.some((entry) => entry.rewindRecoveryId === draft.id)) continue;
@@ -4451,7 +4451,7 @@ export default class HerdrChat extends View {
         if (command) return;
         this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.saveBlockedRewindDraft(this.rewindBlocked.pending, draft)).catch((error) => {
           this.log(`blocked rewind draft save failed: ${message(error)}`);
-          this.flash(`Could not save the blocked rewind draft: ${message(error)}`, cx);
+          this.flash(`Could not save the blocked rewind draft: ${message(error)}`, cx, { level: "error" });
           cx.notify();
         });
         return;
@@ -4461,7 +4461,7 @@ export default class HerdrChat extends View {
         if (last) {
           this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(scopeKey, last)).catch((error) => {
             this.log(`rewind draft save failed: ${message(error)}`);
-            this.flash(`Could not save the rewind draft: ${message(error)}`, cx);
+            this.flash(`Could not save the rewind draft: ${message(error)}`, cx, { level: "error" });
             cx.notify();
           });
         }
@@ -4470,7 +4470,7 @@ export default class HerdrChat extends View {
       this.rewindDraftLastSnapshot = draft;
       this.rewindDraftSaving = this.rewindDraftSaving.then(() => this.rewindAliases.saveDraft(scopeKey, draft)).catch((error) => {
         this.log(`rewind draft save failed: ${message(error)}`);
-        this.flash(`Could not save the rewind draft: ${message(error)}`, cx);
+        this.flash(`Could not save the rewind draft: ${message(error)}`, cx, { level: "error" });
         cx.notify();
       });
     });
@@ -4519,10 +4519,10 @@ export default class HerdrChat extends View {
 
   openRewindPicker(cx, draft = this.composer.draft(), sourceItem = null) {
     if (this.rewindBlocked) return this.retryBlockedRewind(cx);
-    if (this.rewindPending) return this.flash(`A ${this.providerName()} rewind is already in progress`, cx);
+    if (this.rewindPending) return this.flash(`A ${this.providerName()} rewind is already in progress`, cx, { level: "warning" });
     if (sourceItem && !this.canRewindItem(sourceItem)) return false;
     const reason = this.rewindUnavailableReason();
-    if (reason) return this.flash(reason, cx);
+    if (reason) return this.flash(reason, cx, { level: "warning" });
     const provider = this.rewindProviderId();
     const queue = this.sendQueue.stateFor(this.primaryQueueRecipientId);
     const pending = {
@@ -4544,7 +4544,7 @@ export default class HerdrChat extends View {
     };
     if (queue.items.length && !queue.paused) {
       pending.pauseAdded = this.sendQueue.pause(this.primaryQueueRecipientId, "rewind", "Rewind is in progress");
-      if (!pending.pauseAdded) return this.flash("The queued messages changed. Try /rewind again.", cx);
+      if (!pending.pauseAdded) return this.flash("The queued messages changed. Try /rewind again.", cx, { level: "warning" });
     }
     this.rewindPending = pending;
     const picker = new Picker("rewind", `Loading ${this.providerName()} turns…`, [], () => {}, { loading: true, empty: `No ${this.providerName()} turns to rewind` });
@@ -4584,10 +4584,10 @@ export default class HerdrChat extends View {
               })
             : null;
           if (contextMode && contextPrefix.some((turn) => !turn.id)) {
-            return this.flash(`That ${this.providerName()} context has no stable turn IDs. Load the list again.`, cx);
+            return this.flash(`That ${this.providerName()} context has no stable turn IDs. Load the list again.`, cx, { level: "warning" });
           }
           let preview = rewindPreview(row, pending.provider, contextPrefix);
-          if (!preview) return this.flash("That rewind choice is invalid. Load the list again.", cx);
+          if (!preview) return this.flash("That rewind choice is invalid. Load the list again.", cx, { level: "warning" });
           const visibleText = stripClientEnvelopes(preview.text);
           const parsed = visibleText.includes(QUOTE_HEADER) ? parseQuotedMessage(visibleText) : null;
           preview = {
@@ -4599,7 +4599,7 @@ export default class HerdrChat extends View {
           const beforeTurnId = codexRewindTurnId(row.value);
           const expectedTurnIds = rows.slice(selectedIndex + 1).map((candidate) => codexRewindTurnId(candidate.value));
           if (selectedIndex < 0 || !beforeTurnId || expectedTurnIds.length !== preview.keep || expectedTurnIds.some((id) => !id)) {
-            return this.flash(`That rewind choice no longer has a stable ${this.providerName()} turn ID. Load the list again.`, cx);
+            return this.flash(`That rewind choice no longer has a stable ${this.providerName()} turn ID. Load the list again.`, cx, { level: "warning" });
           }
           pending.row = row;
           pending.preview = preview;
@@ -4730,7 +4730,7 @@ export default class HerdrChat extends View {
         if (this.rewindPending === pending) {
           this.cancelRewindPending(pending);
           this.picker = null;
-          this.flash(`rewind: ${message(error)}`, cx);
+          this.flash(`rewind: ${message(error)}`, cx, { level: "error" });
           this.debug.mark();
           cx.notify();
         }
@@ -4873,13 +4873,13 @@ export default class HerdrChat extends View {
     pending.status = "done";
     this.rewindPending = null;
     if (attachments.missing && attachments.images.length) {
-      this.flash("Some original attachments are unavailable. The available files stay on the editable draft.", cx);
+      this.flash("Some original attachments are unavailable. The available files stay on the editable draft.", cx, { level: "warning", key: "rewind" });
     } else if (attachments.missing) {
-      this.flash("The original attachments are unavailable. The text draft stays editable.", cx);
+      this.flash("The original attachments are unavailable. The text draft stays editable.", cx, { level: "warning", key: "rewind" });
     } else if (attachments.images.length) {
-      this.flash("Rewind complete. The selected attachments are ready in the editable draft.", cx);
+      this.flash("Rewind complete. The selected attachments are ready in the editable draft.", cx, { level: "success", key: "rewind" });
     } else {
-      this.flash("Rewind complete. Edit the restored message and send it when ready.", cx);
+      this.flash("Rewind complete. Edit the restored message and send it when ready.", cx, { level: "success", key: "rewind" });
     }
     this.debug.mark();
     cx.notify();
@@ -4891,7 +4891,7 @@ export default class HerdrChat extends View {
     if (reason || (this.store.state.sessionFile ?? null) !== pending.oldSessionFile) {
       this.cancelRewindPending(pending);
       this.picker = null;
-      this.flash(reason ?? `The ${this.providerName()} session changed. Load the rewind list again.`, cx);
+      this.flash(reason ?? `The ${this.providerName()} session changed. Load the rewind list again.`, cx, { level: "warning" });
       cx.notify();
       return;
     }
@@ -4917,7 +4917,7 @@ export default class HerdrChat extends View {
           pending.status = "confirming";
           this.cancelRewindPending(pending);
           this.picker = null;
-          this.flash(`rewind: ${message(error)}`, cx);
+          this.flash(`rewind: ${message(error)}`, cx, { level: "error" });
           this.debug.mark();
           cx.notify();
         }
@@ -4945,7 +4945,7 @@ export default class HerdrChat extends View {
           const afterIds = await this.loadRewindTurnIds(cx, pending.provider);
           if (this.sameRewindTurnIds(afterIds, pending.expectedTurnIds)) {
             await this.finishRewind(pending, this.store.state.sessionFile ?? pending.newSessionFile ?? pending.oldSessionFile, cx);
-            this.flash(`Rewind recovered after reload · ${detail}`, cx);
+            this.flash(`Rewind recovered after reload · ${detail}`, cx, { level: "success", key: "rewind" });
             return;
           }
           const stillOriginal = this.sameRewindTurnIds(afterIds, pending.snapshotTurnIds)
@@ -4959,11 +4959,11 @@ export default class HerdrChat extends View {
             this.picker = null;
             if (pending.provider === "agy" && pending.rewindMode === "exact"
               && (this.store.state.sessionFile ?? null) === pending.oldSessionFile) {
-              this.flash("Agy exact rewind was not applied. Review a text-only rebuild.", cx);
+              this.flash("Agy exact rewind was not applied. Review a text-only rebuild.", cx, { level: "error" });
               this.openRewindPicker(cx, pending.draft, pending.sourceItem);
               return;
             }
-            this.flash(`Rewind was not applied · ${detail}`, cx);
+            this.flash(`Rewind was not applied · ${detail}`, cx, { level: "error" });
             this.debug.mark();
             cx.notify();
             return;
@@ -4983,7 +4983,7 @@ export default class HerdrChat extends View {
           checkpointError = message(saveError);
         }
         pending.status = "blocked";
-        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked; use /rewind to retry history verification. ${detail}${checkpointError ? ` The blocked draft checkpoint could not be saved: ${checkpointError}` : ""}`, cx);
+        this.flash(`${this.providerName()} rewind could not be verified. Sending is blocked; use /rewind to retry history verification. ${detail}${checkpointError ? ` The blocked draft checkpoint could not be saved: ${checkpointError}` : ""}`, cx, { level: "error" });
         this.debug.mark();
         cx.notify();
       }
@@ -5196,7 +5196,7 @@ export default class HerdrChat extends View {
   copySelection(text, cx) {
     cx.write_to_clipboard(text);
     this.lastCopy = { id: "code-selection", len: text.length, text: text.slice(0, 500) };
-    this.flash(`Copied ${text.length} character${text.length === 1 ? "" : "s"}`, cx);
+    this.flash(`Copied ${text.length} character${text.length === 1 ? "" : "s"}`, cx, { level: "success", key: "copy" });
   }
 
   copy(id, text, cx) {
@@ -5215,7 +5215,7 @@ export default class HerdrChat extends View {
       try {
         await this.delegation.stop(id);
       } catch (e) {
-        this.flash(`Stop new task: ${message(e)}`, cx);
+        this.flash(`Stop new task: ${message(e)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -5230,7 +5230,7 @@ export default class HerdrChat extends View {
       try {
         await this.delegation.closeSession(sessionId);
       } catch (e) {
-        this.flash(`Close session: ${message(e)}`, cx);
+        this.flash(`Close session: ${message(e)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -5244,10 +5244,10 @@ export default class HerdrChat extends View {
     if (!sessionId || !this.guardRewindPending("reopen a Delegated Session", cx)) return;
     try {
       if (!this.delegation?.reopenSession(sessionId)) {
-        this.flash("That Delegated Session has no saved conversation to reopen", cx);
+        this.flash("That Delegated Session has no saved conversation to reopen", cx, { level: "warning" });
       }
     } catch (e) {
-      this.flash(`Reopen Delegated Session: ${message(e)}`, cx);
+      this.flash(`Reopen Delegated Session: ${message(e)}`, cx, { level: "error" });
     }
     this.debug.mark();
     cx.notify();
@@ -5261,7 +5261,7 @@ export default class HerdrChat extends View {
       try {
         await this.delegation.answer(sessionId, { choice });
       } catch (e) {
-        this.flash(`Answer approval: ${message(e)}`, cx);
+        this.flash(`Answer approval: ${message(e)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -5316,29 +5316,33 @@ export default class HerdrChat extends View {
             return;
           }
           // Both the tab and its host are gone: relaunch the saved conversation.
-          this.flash("Reopening Delegated Session…", cx);
+          this.flash("Reopening Delegated Session…", cx, { level: "info", key: "delegation-reopen", loading: true });
           const opened = await this.delegation.reopenPromoted(sessionId);
           if (!opened.ok) {
-            this.flash(this.delegationOpenError(opened.reason), cx);
+            this.flash(this.delegationOpenError(opened.reason), cx, { level: this.delegationOpenLevel(opened.reason), key: "delegation-reopen" });
             return;
           }
           await this.openDelegationTab(opened);
           this.lastPeek = opened;
+          if (this.toasts?.dismissKey?.("delegation-reopen")) {
+            this.debug.mark();
+            cx.notify();
+          }
           return;
         }
         // A closed card is a snapshot, not a door: the person's Close stays
         // closed until they press Reopen (spec #34 story 17). A click on the
         // speaker header must never bring a session back by itself.
         if (state?.reopenable) {
-          this.flash("This Delegated Session is closed · use Reopen to bring it back", cx);
+          this.flash("This Delegated Session is closed · use Reopen to bring it back", cx, { level: "warning" });
           return;
         }
         // Relaunching a cold session takes a moment: say so before the wait.
-        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
+        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx, { level: "info", key: "delegation-reopen", loading: true });
         const target = await this.delegation?.peek(sessionId);
         if (!target?.terminal) {
           this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
-            : "That Delegated Session isn't running yet", cx);
+            : "That Delegated Session isn't running yet", cx, { level: "warning", key: "delegation-reopen" });
           return;
         }
         const cwd = this.cwd ?? this.store.state.cwd;
@@ -5352,8 +5356,12 @@ export default class HerdrChat extends View {
           ...(cwd ? { cwd } : {}),
         } });
         this.lastPeek = target;
+        if (this.toasts?.dismissKey?.("delegation-reopen")) {
+          this.debug.mark();
+          cx.notify();
+        }
       } catch (e) {
-        this.flash(`Peek: ${message(e)}`, cx);
+        this.flash(`Peek: ${message(e)}`, cx, { level: "error", key: "delegation-reopen" });
       }
       this.debug.mark();
       cx.notify();
@@ -5367,6 +5375,10 @@ export default class HerdrChat extends View {
           : "That Delegated Session can't open as a tab";
   }
 
+  delegationOpenLevel(reason) {
+    return reason === "starting" || reason === "unresumable" || reason === "promoted" ? "warning" : "error";
+  }
+
   // Open as Tab from a Delegation Run card. DelegationController.promote marks
   // the session promoted first, so the parent Chat's close never ends it. A
   // restored cold session is relaunched on its saved session file first.
@@ -5375,16 +5387,23 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => {
       try {
         const state = this.delegation?.sessionState(sessionId);
-        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx);
+        if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx, { level: "info", key: "delegation-reopen", loading: true });
         const opened = await this.delegation.promote(sessionId);
         if (!opened.ok) {
           this.flash(opened.reason === "starting" ? "That Delegated Session is still starting"
             : opened.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
               : opened.reason === "promoted" ? "That Delegated Session already lives in its own tab"
-                : "That Delegated Session can't open as a tab", cx);
+                : "That Delegated Session can't open as a tab", cx, { level: this.delegationOpenLevel(opened.reason), key: "delegation-reopen" });
+          this.debug.mark();
+          cx.notify();
+          return;
+        }
+        if (this.toasts?.dismissKey?.("delegation-reopen")) {
+          this.debug.mark();
+          cx.notify();
         }
       } catch (e) {
-        this.flash(`Open as tab: ${message(e)}`, cx);
+        this.flash(`Open as tab: ${message(e)}`, cx, { level: "error", key: "delegation-reopen" });
       }
       this.debug.mark();
       cx.notify();
@@ -5417,7 +5436,7 @@ export default class HerdrChat extends View {
     if (!quote?.text) return false;
     this.composer.addQuote(quote);
     this.composer.focus();
-    this.flash(`Quote attached · ${quote.source} ${quote.label}`, cx);
+    this.flash(`Quote attached · ${quote.source} ${quote.label}`, cx, { level: "success", key: "quote" });
     this.debug.mark();
     cx.notify();
     return true;
@@ -5455,7 +5474,7 @@ export default class HerdrChat extends View {
     this.composer.ta?.set_selected_range?.({ start: 1, end: 1 });
     this.composer.history.text = this.composer.value;
     this.updateMenu(cx);
-    this.flash(`@${entry.label ?? entry.memberId} can't take this prompt · @ a member to resend`, cx);
+    this.flash(`@${entry.label ?? entry.memberId} can't take this prompt · @ a member to resend`, cx, { level: "warning" });
   }
 
   // Edit and resend: the message's instruction back in the composer, with its
@@ -5503,7 +5522,7 @@ export default class HerdrChat extends View {
       this.composer.ta?.set_selected_range?.({ start: 1, end: 1 });
       this.updateMenu(cx);
       const what = run.label ?? run.provider ?? (this.groupMode ? "That Group Member" : "That Delegated Session");
-      this.flash(`${what} can't take this prompt · @ the member to resend`, cx);
+      this.flash(`${what} can't take this prompt · @ the member to resend`, cx, { level: "warning" });
     }
     this.composer.focus();
     this.debug.mark();
@@ -5513,7 +5532,7 @@ export default class HerdrChat extends View {
   // An image or diagram, big, in a dialog over the window.
   enlarge(path, size, cx) {
     const rel = homeRel(path, appHome());
-    if (!rel) return this.flash("Can't show a file outside the app's folder", cx);
+    if (!rel) return this.flash("Can't show a file outside the app's folder", cx, { level: "warning" });
     const w = Math.min(1400, Math.max(320, (size?.w ?? 900) + 48));
     const h = Math.min(1000, Math.max(240, (size?.h ?? 600) + 80));
     this.enlarged = path;
@@ -5585,7 +5604,7 @@ export default class HerdrChat extends View {
         }
       } catch (e) {
         this.lastOpen.how = "failed";
-        this.flash(`open ${path}: ${message(e)}`, cx);
+        this.flash(`open ${path}: ${message(e)}`, cx, { level: "error" });
       }
       this.debug.mark();
       cx.notify();
@@ -5648,7 +5667,7 @@ export default class HerdrChat extends View {
         cx.write_to_clipboard(what);
         this.copied = what.length;
         this.lastCopy = { id: "branch", len: what.length, text: what };
-        return this.flash(`Copied ${what}`, cx);
+        return this.flash(`Copied ${what}`, cx, { level: "success", key: "copy" });
       }
       case "status:toggle-hidden": this.showHidden = !this.showHidden; break;
       case "plan": this.planOpen = !this.planOpen; break;
@@ -5821,14 +5840,14 @@ export default class HerdrChat extends View {
       if (on) {
         const result = await this.autonomous.enable();
         if (!result.ok) {
-          this.flash(result.message || "Could not enable autonomous delegation", cx);
+          this.flash(result.message || "Could not enable autonomous delegation", cx, { level: "error" });
           return;
         }
         this.runAutonomousWatch(cx);
-        this.flash("Autonomous delegation on · active for later turns", cx);
+        this.flash("Autonomous delegation on · active for later turns", cx, { level: "info", key: "auto-delegate" });
       } else {
         await this.autonomous.disable();
-        this.flash("Autonomous delegation off", cx);
+        this.flash("Autonomous delegation off", cx, { level: "info", key: "auto-delegate" });
       }
       this.debug.mark();
       cx.notify();
@@ -6028,7 +6047,7 @@ export default class HerdrChat extends View {
   showTranscript(cx) {
     // The host's pane is hidden (a zoom can't show it): a peek over the tab.
     const term = this.conn.hostTerminal();
-    if (!term) return this.flash("The chat's host isn't running", cx);
+    if (!term) return this.flash("The chat's host isn't running", cx, { level: "warning" });
     run("terminal.peek", { terminal: term.address });
     this.transcript = "peek";
     this.debug.mark();
@@ -6043,8 +6062,8 @@ export default class HerdrChat extends View {
   // terminal once the agent is idle ("/login"), so the person lands on that screen.
   startHandoff(mode, name, cx, utilityArgv, input) {
     if (!this.guardRewindPending(`open /${name}`, cx)) return;
-    if (this.sub) return this.flash(`/${name} isn't available in a sub-agent's chat: its parent drives this session (/transcript shows the host's terminal)`, cx);
-    if (this.handoff) return this.flash(`${this.providerName()}'s terminal is already open`, cx);
+    if (this.sub) return this.flash(`/${name} isn't available in a sub-agent's chat: its parent drives this session (/transcript shows the host's terminal)`, cx, { level: "warning" });
+    if (this.handoff) return this.flash(`${this.providerName()}'s terminal is already open`, cx, { level: "warning" });
     this.handoff = { mode, name, terminal: null, at: Date.now(), overlay: null };
     this.debug.mark();
     cx.spawn(async (cx) => {
@@ -6072,7 +6091,7 @@ export default class HerdrChat extends View {
           .then(() => { this.handoff && (this.handoff.reported = true); }, () => {});
         if (input) this.typeWhenIdle(this.handoff.terminal, input);
       } catch (e) {
-        this.flash(`/${name}: ${message(e)}`, cx);
+        this.flash(`/${name}: ${message(e)}`, cx, { level: "error" });
         const wasSession = this.handoff?.mode === "session"; // (a utility never stopped the agent)
         this.handoff = null;
         if (wasSession && this.store.state.phase === "handoff") this.fire("resume", {}, cx);
@@ -6174,7 +6193,7 @@ export default class HerdrChat extends View {
         run("tab.select", { id: other.tab });
         run("pane.focus", { pane: other.pane });
       } else if (c.terminal) run("agent.focus", { terminal: c.terminal });
-      else this.flash("The other chat isn't open in this window", cx);
+      else this.flash("The other chat isn't open in this window", cx, { level: "warning" });
       this.debug.mark();
       cx.notify();
     });
@@ -6930,7 +6949,7 @@ export default class HerdrChat extends View {
         this.timeline.prepended();
         this.store.prepend(older, d?.hasOlder);
       } catch (e) {
-        this.flash(`history: ${message(e)}`, cx);
+        this.flash(`history: ${message(e)}`, cx, { level: "error" });
       } finally {
         this.loadingOlder = false;
         this.debug.mark();

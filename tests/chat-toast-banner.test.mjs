@@ -127,6 +127,7 @@ function makeView({ rewindBlocked = null, updater = null, conn = {}, phase = "id
     rewindBlocked,
     rewindPending: null,
     debug: { marks: 0, mark() { this.marks++; } },
+    logLines: [],
     toasts: toasts ?? new Toasts({ now: () => 1000 }),
     updater: { bar: () => updater },
     conn: { status: "connected", error: null, welcome: {}, ...conn },
@@ -251,9 +252,13 @@ test("clicking Retry /rewind verifies history, shows Verifying… while checking
   const initial = view.banner(theme);
   const retry = byId(initial, "banner-rewind-retry");
   assert.ok(retry.clickHandler, "the Retry /rewind button is wired to a control");
+  const notifiesBefore = cx.notifies;
+  const marksBefore = view.debug.marks;
   retry.clickHandler({}, cx);
 
   assert.equal(blocked.checking, true, "clicking the button marks verification as checking");
+  assert.ok(cx.notifies > notifiesBefore, "clicking Retry /rewind repaints immediately before verification settles");
+  assert.ok(view.debug.marks > marksBefore, "clicking Retry /rewind marks the debug view dirty immediately");
   const checking = view.banner(theme);
   assert.match(textIn(checking), /Sending is paused/, "the banner stays visible while checking");
   const checkingButton = byId(checking, "banner-rewind-retry");

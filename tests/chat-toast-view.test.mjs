@@ -142,7 +142,10 @@ function loadChatClass() {
     groupEmptyStateText: () => "Group Chat · /work",
     SHORTCUTS: {},
     actionName: (action) => action,
-    Date: { now: () => currentNow },
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [currentNow])); }
+      static now() { return currentNow; }
+    },
     panes: () => [],
     focused: () => null,
     terminals: () => [],
@@ -369,7 +372,7 @@ test("flash remains backward-compatible, defaults to warning, accepts semantic o
   assert.equal(view.toasts.items[0].text, "Saved the draft");
   assert.equal(view.toasts.items[0].level, "warning", "unmigrated callers default to warning");
   assert.equal(cx.notifies, 1);
-  assert.equal(view.debug.marks, 1);
+  assert.ok(view.debug.marks > 0, "flash marks the debug view dirty");
 
   view.flash("Copied the last answer", cx, { level: "success", key: "copy" });
   assert.equal(view.toasts.items.length, 2);
@@ -381,6 +384,21 @@ test("flash remains backward-compatible, defaults to warning, accepts semantic o
   view.flash("", cx);
   assert.equal(view.toasts.items.length, 0, "an empty flash clears the stack as before");
   assert.equal(cx.notifies, 3);
+});
+
+test("dismissing a rendered toast marks the view dirty through onChange", () => {
+  currentNow = 1000;
+  const view = makeView({ empty: false });
+  view.flash("Dismiss me", null, { level: "info" });
+  const before = view.debug.marks;
+  const root = view.renderChat(cxStub());
+  const item = view.toasts.items[0];
+  const close = byId(root, `chat-toast-close-${item.id}`);
+  assert.ok(close, "the rendered close button exists");
+
+  close.clickHandler({}, cxStub());
+  assert.equal(view.toasts.items.length, 0, "clicking close dismisses the rendered toast");
+  assert.ok(view.debug.marks > before, "closing a toast marks the debug view dirty via onChange");
 });
 
 test("both Primary Chat tick and Group Chat groupTick advance toast expiry and copy-check resets", () => {

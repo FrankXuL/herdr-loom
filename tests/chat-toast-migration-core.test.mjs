@@ -123,6 +123,21 @@ function makeView({ caps = {}, phase = "idle", updater = null, toasts = null } =
     rewindBlocked: null,
     cloningSession: false,
     switchingControl: null,
+    primaryQueueSessionFile: null,
+    primaryQueueBindingInitialized: false,
+    primaryQueueRecipientId: null,
+    toastSessionBound: false,
+    toastSessionFile: null,
+    dialog: { sync() {} },
+    sendQueue: {
+      bindPrimarySession: () => "primary:c-migrate-test",
+      stateFor: () => ({}),
+      restoreInterruptedEdit() {},
+      cancelEdit() {},
+    },
+    syncRewindDraftScope() {},
+    observePrimaryQueue() {},
+    publishContext() {},
     updater: updater ?? { canRestart: () => false, label: () => "herdr-chat", want() {} },
     conn: { welcome: {}, hostTerminal: () => null },
     store: {
@@ -328,7 +343,14 @@ test("session cloning morphs a keyed loading toast into success and clears it on
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const h = makeView();
+  h.state.sessionFile = "/sessions/original.jsonl";
+  h.view.afterState(h.cx);
   h.view.awaitSessionClone = async () => {
+    h.state.sessionFile = "/sessions/cloned.jsonl";
+    h.view.afterState(h.cx);
+    const surviving = h.view.toasts.items.find((item) => item.key === "clone-session");
+    assert.ok(surviving, "the clone-session loading toast survives the cloned sessionFile transition");
+    assert.equal(surviving.loading, true, "the surviving toast is still the loading state");
     await gate;
     return null;
   };
@@ -345,7 +367,7 @@ test("session cloning morphs a keyed loading toast into success and clears it on
   release();
   await h.settle();
   const done = h.view.toasts.items[0];
-  assert.equal(done.id, loading.id);
+  assert.equal(done.id, loading.id, "the cloned sessionFile arriving during the clone never resets the toast identity");
   assert.equal(done.level, "success");
   assert.equal(done.key, "clone-session");
   assert.equal(done.text, "Cloned the whole session: the original stays in /resume");

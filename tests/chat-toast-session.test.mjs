@@ -105,14 +105,37 @@ test("runtime toast records route into the in-pane stack at matching levels whil
   ];
   for (const [index, entry] of cases.entries()) {
     const text = `Runtime notice ${index}`;
+    const before = view.logLines.length;
     view.onRecord({ t: "toast", level: entry.level, text }, cx);
     const newest = view.toasts.items[0];
     assert.equal(newest?.text, text, `runtime ${entry.level} toast renders in-pane`);
     assert.equal(newest?.level, entry.expected, `runtime ${entry.level} maps to ${entry.expected}`);
-    assert.ok(view.logLines.some((line) => line.endsWith(`toast ${entry.level}: ${text}`)), "the Chat log still records the runtime toast");
+    const added = view.logLines.slice(before);
+    assert.equal(added.length, 1, "a runtime toast logs exactly one Chat log entry");
+    assert.ok(added[0].endsWith(`toast ${entry.expected}: ${text}`), "the Chat log records the normalized runtime toast level");
   }
   assert.deepEqual(notifications, [], "runtime toasts never escape to app-wide notifications");
   assert.equal(cx.notifies, cases.length, "each runtime toast refreshes the view");
+});
+
+test("flash logs every emitted notification including cards evicted by the stack cap", () => {
+  const view = makeView();
+  const cx = cxStub();
+  const before = view.logLines.length;
+  const texts = ["first warning", "second warning", "third warning", "fourth warning"];
+  for (const text of texts) view.flash(text, cx, { level: "warning" });
+
+  assert.equal(view.toasts.items.length, 3, "the stack caps at three cards");
+  assert.equal(view.toasts.items.some((item) => item.text === texts[0]), false, "the oldest warning was evicted");
+  const added = view.logLines.slice(before);
+  assert.equal(added.length, texts.length, "every emitted toast logs once even when evicted");
+  for (const text of texts) {
+    assert.ok(added.some((line) => line.endsWith(`toast warning: ${text}`)), `the Chat log records ${text}`);
+  }
+
+  const beforeClear = view.logLines.length;
+  view.flash("", cx);
+  assert.equal(view.logLines.length, beforeClear, "an empty flash clears the stack without logging a toast");
 });
 
 test("the window-level hidden-pane fallback notification remains on app-wide notifications", () => {
@@ -156,6 +179,30 @@ test("initial binding preserves active toasts and genuine session switches clear
   view.store.state.sessionFile = "/sessions/third.jsonl";
   view.afterState(cx);
   assert.equal(view.toasts.items.length, 1, "binding the new conversation's first session file keeps its toasts");
+});
+
+test("sub views preserve toasts on initial binding and clear them on genuine session switches through the real syncPrimaryQueueScope", () => {
+  const view = makeView();
+  view.sub = { id: "s-1" };
+  delete view.syncPrimaryQueueScope; // use the real HerdrChat implementation
+  const cx = cxStub();
+  view.flash("Reopening Delegated Session…", cx, { level: "info", key: "delegation-reopen", loading: true });
+  assert.equal(view.toasts.items.length, 1);
+
+  view.store.state.sessionFile = "/sessions/delegated-a.jsonl";
+  view.afterState(cx);
+  assert.equal(view.toasts.items.length, 1, "initial binding in a sub view preserves active toasts");
+  assert.equal(view.primaryQueueBindingInitialized, false, "the primary queue scope stays untouched in a sub view");
+
+  view.flash("Stale sub-view warning", cx, { level: "warning" });
+  view.store.state.sessionFile = "/sessions/delegated-b.jsonl";
+  view.afterState(cx);
+  assert.equal(view.toasts.items.length, 0, "a genuine session switch in a sub view clears stale toasts");
+
+  view.flash("Sub-view fresh conversation notice", cx, { level: "info" });
+  view.store.state.sessionFile = null;
+  view.afterState(cx);
+  assert.equal(view.toasts.items.length, 0, "/new clearing the session file clears stale toasts in a sub view");
 });
 
 test("rewind scope moves preserve active toasts so rewind completion feedback survives", () => {

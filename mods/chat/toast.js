@@ -176,7 +176,7 @@ export class Toasts {
   }
 }
 
-function toastCard(item, t, { maxWidth, toasts, cx }) {
+function toastCard(item, t, { maxWidth, toasts, onChange }) {
   const color = toastColor(item.level, t);
   const lead = item.loading
     ? spinner(14, color)
@@ -193,6 +193,7 @@ function toastCard(item, t, { maxWidth, toasts, cx }) {
       .on_click((_event, eventCx) => {
         eventCx?.write_to_clipboard?.(item.text);
         toasts?.markCopied?.(item.id);
+        onChange?.();
         eventCx?.notify?.();
       })
       .child(copyIcon));
@@ -202,6 +203,7 @@ function toastCard(item, t, { maxWidth, toasts, cx }) {
     .tooltip("Dismiss")
     .on_click((_event, eventCx) => {
       toasts?.dismiss?.(item.id);
+      onChange?.();
       eventCx?.notify?.();
     })
     .child(icon("x", 12)));
@@ -217,12 +219,12 @@ function toastCard(item, t, { maxWidth, toasts, cx }) {
     .child(h_flex().flex_none().gap(2).items_center().children(actions));
 }
 
-export function toastStack(toasts, t, { width, findOpen = false, cx = null } = {}) {
+export function toastStack(toasts, t, { width, findOpen = false, onChange = null } = {}) {
   const list = Array.isArray(toasts) ? toasts : toasts?.items ?? [];
   if (!list.length) return null;
   const maxWidth = toastMaxWidth(width);
   return v_flex().id("chat-toasts").absolute()
     .top(findOpen ? TOAST_FIND_BAR_TOP : TOAST_TOP).right(TOAST_EDGE_INSET)
     .items_end().gap(8)
-    .children(list.map((item) => toastCard(item, t, { maxWidth, toasts, cx })));
+    .children(list.map((item) => toastCard(item, t, { maxWidth, toasts, onChange })));
 }

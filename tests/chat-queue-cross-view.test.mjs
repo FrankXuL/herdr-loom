@@ -77,6 +77,10 @@ function queueFixture() {
         dispatch: async (args) => { view.dispatched.push(args); return { status: "running" }; },
       },
       dispatched: [],
+      flash() {},
+      dismissToast() {},
+      delegationOpenError: () => "",
+      delegationOpenLevel: () => "error",
       latestPrimaryItemId() { return "primary-turn-1"; },
     });
     return view;

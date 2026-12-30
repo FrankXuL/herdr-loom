@@ -608,9 +608,21 @@ export default class HerdrChat extends View {
 
   flash(text, cx, opts = {}) {
     if (!text) this.toasts?.clear();
-    else this.toasts?.push({ ...opts, text: String(text) });
+    else {
+      const value = String(text);
+      const item = this.toasts?.push({ ...opts, text: value });
+      const level = item?.level ?? opts.level ?? "warning";
+      this.log?.(`toast ${level}: ${value}`);
+    }
     this.debug?.mark();
     cx?.notify();
+  }
+
+  dismissToast(key, cx) {
+    if (this.toasts?.dismissKey?.(key)) {
+      this.debug?.mark();
+      cx?.notify();
+    }
   }
 
   // ---- where this chat lives ---------------------------------------------------
@@ -1306,7 +1318,6 @@ export default class HerdrChat extends View {
     } else if (rec.t === "toast") {
       const toastLevel = rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info";
       this.flash(rec.text, cx, { level: toastLevel });
-      this.log(`toast ${rec.level}: ${rec.text}`);
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
       // Closed on purpose: another chat took the session over (not our own replaceHost).
@@ -1326,7 +1337,22 @@ export default class HerdrChat extends View {
     this.syncPrimaryQueueScope(file);
     const rewindScopeMove = this.rewindPending && this.rewindPending.oldSessionFile === previousFile && previousFile !== file;
     const scopeChanged = wasBound && previousFile !== null && previousFile !== file && !rewindScopeMove;
-    if (scopeChanged) this.toasts?.clear();
+    // Toast session binding is tracked independently from the primary queue
+    // scope: syncPrimaryQueueScope() returns early in sub views (Peek and
+    // promoted Delegated Session tabs), which must also clear stale toasts on
+    // a genuine session switch while preserving them on initial binding and
+    // during a rewind scope move.
+    if (!this.groupMode) {
+      const toastWasBound = this.toastSessionBound === true;
+      const previousToastFile = this.toastSessionFile ?? null;
+      const toastRewindMove = this.rewindPending && this.rewindPending.oldSessionFile === previousToastFile && previousToastFile !== file;
+      const toastScopeChanged = toastWasBound && previousToastFile !== null && previousToastFile !== file && !toastRewindMove;
+      // /clone-session moves this Chat to the cloned session file while the
+      // loading toast must survive to morph in place into success/error.
+      if (toastScopeChanged && !this.cloningSession) this.toasts?.clear();
+      this.toastSessionFile = file;
+      this.toastSessionBound = true;
+    }
     this.observePrimaryQueue(cx, { snapshot, scopeChanged });
     // The Primary Agent's native session file scopes its delegations: `/new`
     // and a `/resume` pick move the timeline to the arriving scope and save the
@@ -3776,10 +3802,7 @@ export default class HerdrChat extends View {
       onDone?.(!failure, cx, failure?.message ?? null);
       if (!failure) this.flash(`${title}: ${target.label}`, cx, { level: "success", key });
       else if (!failure.visible) this.flash(`${title} switch failed: ${failure.message}`, cx, { level: "error", key });
-      else if (this.toasts?.dismissKey?.(key)) {
-        this.debug.mark();
-        cx.notify();
-      }
+      else this.dismissToast(key, cx);
     });
   }
 
@@ -3928,10 +3951,7 @@ export default class HerdrChat extends View {
       }
       if (!failure) this.flash("Cloned the whole session: the original stays in /resume", cx, { level: "success", key: "clone-session" });
       else if (!failure.visible) this.flash(`Cloning the session failed: ${failure.message}`, cx, { level: "error", key: "clone-session" });
-      else if (this.toasts?.dismissKey?.("clone-session")) {
-        this.debug.mark();
-        cx.notify();
-      }
+      else this.dismissToast("clone-session", cx);
     });
   }
 
@@ -4128,6 +4148,8 @@ export default class HerdrChat extends View {
     const blocked = this.rewindBlocked;
     if (!blocked || blocked.checking) return false;
     blocked.checking = true;
+    this.debug?.mark();
+    cx?.notify();
     cx.spawn(async (cx) => {
       try {
         await this.req("switch_session", { path: blocked.sessionFile }, cx, { timeout: 90_000 });
@@ -5324,10 +5346,7 @@ export default class HerdrChat extends View {
           }
           await this.openDelegationTab(opened);
           this.lastPeek = opened;
-          if (this.toasts?.dismissKey?.("delegation-reopen")) {
-            this.debug.mark();
-            cx.notify();
-          }
+          this.dismissToast("delegation-reopen", cx);
           return;
         }
         // A closed card is a snapshot, not a door: the person's Close stays
@@ -5341,8 +5360,11 @@ export default class HerdrChat extends View {
         if (state && !state.terminal && state.resumable) this.flash("Reopening Delegated Session…", cx, { level: "info", key: "delegation-reopen", loading: true });
         const target = await this.delegation?.peek(sessionId);
         if (!target?.terminal) {
-          this.flash(target?.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
-            : "That Delegated Session isn't running yet", cx, { level: "warning", key: "delegation-reopen" });
+          const reason = target?.reason;
+          this.flash(reason === "failed" ? this.delegationOpenError(reason)
+            : reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
+              : "That Delegated Session isn't running yet",
+            cx, { level: this.delegationOpenLevel(reason), key: "delegation-reopen" });
           return;
         }
         const cwd = this.cwd ?? this.store.state.cwd;
@@ -5356,10 +5378,7 @@ export default class HerdrChat extends View {
           ...(cwd ? { cwd } : {}),
         } });
         this.lastPeek = target;
-        if (this.toasts?.dismissKey?.("delegation-reopen")) {
-          this.debug.mark();
-          cx.notify();
-        }
+        this.dismissToast("delegation-reopen", cx);
       } catch (e) {
         this.flash(`Peek: ${message(e)}`, cx, { level: "error", key: "delegation-reopen" });
       }
@@ -5394,14 +5413,9 @@ export default class HerdrChat extends View {
             : opened.reason === "unresumable" ? "That Delegated Session has no saved conversation to resume yet"
               : opened.reason === "promoted" ? "That Delegated Session already lives in its own tab"
                 : "That Delegated Session can't open as a tab", cx, { level: this.delegationOpenLevel(opened.reason), key: "delegation-reopen" });
-          this.debug.mark();
-          cx.notify();
           return;
         }
-        if (this.toasts?.dismissKey?.("delegation-reopen")) {
-          this.debug.mark();
-          cx.notify();
-        }
+        this.dismissToast("delegation-reopen", cx);
       } catch (e) {
         this.flash(`Open as tab: ${message(e)}`, cx, { level: "error", key: "delegation-reopen" });
       }
@@ -6863,7 +6877,7 @@ export default class HerdrChat extends View {
       const emptyBody = v_flex().gap(18).child(groupHead).child(bottom)
         .when(notes.length > 0, (e) => e.child(notices));
       const emptyView = v_flex().flex_1().min_h(0).justify_center().pb(40).child(this.column(emptyBody));
-      const overlay = this.toastOverlay(t, cx);
+      const overlay = this.toastOverlay(t);
       const content = div().relative().flex_1().min_h(0).flex().flex_col()
         .child(emptyView)
         .when(Boolean(overlay), (e) => e.child(overlay));
@@ -6907,7 +6921,7 @@ export default class HerdrChat extends View {
       .child(icon("arrow-up", 12)).child(jumpLabel(jump)) : null;
     const bottomFrame = div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
       .when(!this.timeline.sticky, (e) => e.child(latestOverlay));
-    const overlay = this.toastOverlay(t, cx);
+    const overlay = this.toastOverlay(t);
     const content = div().relative().flex_1().min_h(0).flex().flex_col()
       .child(timelineFrame)
       .when(Boolean(jumpPill), (e) => e.child(h_flex().id("chat-jump-bar").w_full().pb(6).flex().justify_center().child(jumpPill)))
@@ -6920,11 +6934,11 @@ export default class HerdrChat extends View {
 
   // The in-pane floating toast stack (toast.js), anchored inside the relative
   // content wrapper below the Peek header bar and any top banner.
-  toastOverlay(t, cx) {
+  toastOverlay(t) {
     return toastStack(this.toasts, t, {
       width: this.width,
       findOpen: Boolean(this.chatFind?.open),
-      cx,
+      onChange: () => this.debug?.mark(),
     });
   }
 

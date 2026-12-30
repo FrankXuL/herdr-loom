@@ -267,7 +267,8 @@ test("every card has a working close button and no toast element binds Esc", () 
   const toasts = new Toasts({ now: () => 1000 });
   const item = toasts.push({ text: "Dismiss me", level: "info" });
   const cx = cxStub();
-  const stack = toastStack(toasts, theme, { width: 900, cx });
+  let changes = 0;
+  const stack = toastStack(toasts, theme, { width: 900, onChange: () => { changes += 1; } });
   const close = byId(stack, `chat-toast-close-${item.id}`);
   assert.ok(close, "the close button exists");
   assert.equal(iconOf(close)?.iconName, "x");
@@ -281,6 +282,7 @@ test("every card has a working close button and no toast element binds Esc", () 
   close.clickHandler({}, cx);
   assert.equal(toasts.items.length, 0, "clicking close dismisses the toast");
   assert.ok(cx.notifies > 0);
+  assert.equal(changes, 1, "dismissing a toast invokes onChange");
 });
 
 test("the error copy button copies the full message and flips to a green check for 1.5 seconds without a new toast", () => {
@@ -290,8 +292,9 @@ test("the error copy button copies the full message and flips to a green check f
   const error = toasts.push({ text: errorText, level: "error" });
   const warning = toasts.push({ text: "Another active toast", level: "warning" });
   const cx = cxStub();
+  let changes = 0;
 
-  const before = toastStack(toasts, theme, { width: 900, cx });
+  const before = toastStack(toasts, theme, { width: 900, onChange: () => { changes += 1; } });
   const copyButton = byId(before, `chat-toast-copy-${error.id}`);
   assert.equal(iconOf(copyButton).iconName, "copy");
 
@@ -301,6 +304,7 @@ test("the error copy button copies the full message and flips to a green check f
   assert.equal(toasts.newestText(), warning.text, "the stack order is unchanged");
   assert.equal(toasts.items.find((entry) => entry.id === error.id).copiedAt, 1000);
   assert.ok(cx.notifies > 0);
+  assert.equal(changes, 1, "marking a copied error invokes onChange");
 
   const copied = toastStack(toasts, theme, { width: 900, cx });
   const copiedIcon = iconOf(byId(copied, `chat-toast-copy-${error.id}`));

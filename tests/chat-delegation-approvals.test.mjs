@@ -633,9 +633,11 @@ test("Open tab focuses the live tab, then reuses a paneless host, and only then 
       store: { state: { cwd: "/work" } },
       guardRewindPending: () => true,
       flash: (text) => calls.flashes.push(text),
+      dismissToast: () => {},
       openDelegationTab: async (target) => calls.opened.push(target),
       debug: { mark() {} },
       delegationOpenError: () => "can't open",
+      delegationOpenLevel: () => "error",
     };
     const method = peekDelegation(
       () => (tab ? [tab] : []),

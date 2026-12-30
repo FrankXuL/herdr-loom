@@ -276,6 +276,24 @@ test("reopening a cold Delegated Session shows a keyed loading toast that clears
   assert.equal(error.text, "Peek: host failed");
 });
 
+test("cold Peek Delegated Session host-start failure emits a persistent error toast", async () => {
+  const h = makeView({
+    delegations: {
+      sessionState: () => ({ terminal: null, resumable: true }),
+      peek: async () => ({ terminal: null, reason: "failed" }),
+    },
+  });
+  h.view.peekDelegation("s-4", h.cx);
+  await h.settle();
+  const error = h.view.toasts.items[0];
+  assert.ok(error, "the failed Peek surfaces a toast");
+  assert.equal(error.level, "error");
+  assert.equal(error.key, "delegation-reopen");
+  assert.equal(error.loading, false);
+  assert.equal(error.durationMs, null, "error toasts persist until dismissed");
+  assert.equal(error.text, "That Delegated Session's host didn't start");
+});
+
 test("promoting a cold Delegated Session replaces loading with a warning guardrail when unresumable", async () => {
   const gate = deferred();
   const h = makeView({

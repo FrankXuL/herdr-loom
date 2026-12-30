@@ -46,7 +46,7 @@ export const CONFIG_SWITCH_TIMEOUT_MS = { contextWindow: 15000, providerRuntime:
 const CONTEXT_WINDOW_COMMAND = "context-window";
 const RUNTIME_COMMAND = "runtime";
 const CLONE_COMMAND = "clone-session";
-const BACKEND_LABELS = { myflicker: "MyFlicker", codex: "Codex", claude: "Claude Code" };
+const BACKEND_LABELS = { myflicker: "MyFlicker", codex: "Codex", claude: "Claude Code", dsh: "DeepSeek Harness" };
 
 const states = new WeakMap();
 
@@ -294,16 +294,17 @@ function formatWindow(value) {
 function backendLabel(value) {
   const id = text(value);
   if (!id) return null;
-  return BACKEND_LABELS[id.toLowerCase()] ?? id;
+  return BACKEND_LABELS[id.toLowerCase()] ?? null;
 }
 
 /** The `backend` option MyFlicker 2.x publishes as its Provider Runtime. */
 function providerRuntimeCapability(adapter) {
   const option = adapter.configOption?.("backend");
   if (!option) return null;
+  const optionLabel = (item) => backendLabel(item.value) ?? text(item.name) ?? item.value;
   const options = optionValues(option).map((item) => ({
     value: item.value,
-    label: text(item.name) ?? backendLabel(item.value) ?? item.value,
+    label: optionLabel(item),
   }));
   const current = text(option.currentValue) ?? options[0]?.value ?? null;
   if (!current && !options.length) return null;
@@ -334,10 +335,13 @@ function contextWindowCapability(adapter) {
 function optionValueFor(option, value) {
   const wanted = String(value ?? "").trim().toLowerCase();
   if (!wanted) return null;
+  const compact = (input) => String(input ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
   return optionValues(option).find((item) => (
     String(item.value).toLowerCase() === wanted
     || (text(item.name) ?? "").toLowerCase() === wanted
     || (text(item.name) ?? "").replace(/\s+/g, "-").toLowerCase() === wanted
+    || (compact(item.value) && compact(item.value) === compact(value))
+    || (compact(item.name) && compact(item.name) === compact(value))
   )) ?? null;
 }
 
@@ -893,7 +897,7 @@ export const myflickerAcpExtension = {
       value: target.value,
       timeoutMs: switchTimeout(adapter, "providerRuntime"),
       title,
-      label: text(target.name) ?? backendLabel(target.value) ?? target.value,
+      label: backendLabel(target.value) ?? text(target.name) ?? target.value,
     });
     return { disposition: "handled" };
   },

@@ -4,7 +4,7 @@ The chat binds these keys in its own key context only: they work while the
 chat pane has the keyboard, never in a terminal pane, and none of them is one
 of Herdr's keys or a key in the shipped `keys.json`. The same actions work for
 every agent. An action the agent can't do (permission modes for Pi, effort for
-a model without levels) says so in the hint line under the composer.
+a model without levels) says so in an in-pane toast notification.
 
 The defaults below are macOS's (`keys.default.json`).
 
@@ -36,7 +36,7 @@ Konsole's Ctrl+Alt+T).
 | `followUp` | ⌥↩ (`alt-enter`) | Adds the message to that recipient's FIFO while it is busy. It waits for the current turn to finish. |
 | `model` | ⇧⌘M (`cmd-shift-m`) | Opens the model picker. Press it again to close the picker. |
 | `effort` | ⇧⌘T (`cmd-shift-t`) | Opens the thinking-level (effort) picker. |
-| `cycleEffort` | none | Switches to the next thinking level the model allows, wrapping around, and says it in the hint line ("Thinking: high"). It works only in the composer, and not while a menu is open. |
+| `cycleEffort` | none | Switches to the next thinking level the model allows, wrapping around, and says it in an in-pane toast notification ("Thinking: high"). It works only in the composer, and not while a menu is open. |
 | `mode` | ⇧⌘A (`cmd-shift-a`) | Opens the permission-mode picker (Claude Code, Codex, Antigravity). |
 | `cycleMode` | ⇧⇥ (`shift-tab`) | Switches to the next permission mode. For an agent with no permission modes (Pi), it switches to the next thinking level. It works only in the composer, and not while a menu is open. |
 | `stop` | ⌃C (`ctrl-c`) | Stops the agent's run. Esc stops it too. |

@@ -301,7 +301,7 @@ function groupView({ resolveRecipient } = {}) {
   let sharedQueue = { version: 1, recipients: {} };
   const sendQueue = new SendQueueCoordinator({ read: () => sharedQueue, write: (next) => { sharedQueue = next; } });
   const view = {
-    composer, groupMode: true, groupId: "room-1", editingQueued: null, flashText: null,
+    composer, groupMode: true, groupId: "room-1", editingQueued: null,
     queueOwnerChatId: "owner-room-1", sendQueue,
     flashed: [], menuQueries: [], aborted: 0,
     timeline: { toBottom() {} }, debug: { mark() {} },

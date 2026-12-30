@@ -1304,8 +1304,8 @@ export default class HerdrChat extends View {
       if (rec.upsert?.some((it) => it.kind === "assistant" && it.blocks)) this.syncCode(cx);
       this.syncAgentScrolls();
     } else if (rec.t === "toast") {
-      const level = rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info";
-      this.flash(rec.text, cx, { level });
+      const toastLevel = rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info";
+      this.flash(rec.text, cx, { level: toastLevel });
       this.log(`toast ${rec.level}: ${rec.text}`);
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
@@ -1408,7 +1408,7 @@ export default class HerdrChat extends View {
     });
   }
 
-  // Run an op from an event: errors go to the flash line.
+  // Run an op from an event: errors go to the in-pane toast stack.
   fire(op, args, cx, then, onFailure) {
     cx.spawn(async (cx) => {
       try {
@@ -1699,7 +1699,7 @@ export default class HerdrChat extends View {
   }
 
   // The Group Chat's 400 ms path: nothing to heal, nothing to hide. Its place,
-  // its published state, its members' context bars and the flash line.
+  // its published state, its members' context bars and the toast stack.
   groupTick(cx) {
     let changed = false;
     if (this.clockTick()) changed = true;
@@ -3722,7 +3722,7 @@ export default class HerdrChat extends View {
 
   // The command goes to the host and the adapter answers `handled`, so the
   // optimistic composer entry is rolled back and the timeline stays clean.
-  // Pending shows on the chip and in the flash line; a failed switch keeps the
+  // Pending shows on the chip and in the toast stack; a failed switch keeps the
   // previous option and reports the agent's visible error notice.
   switchControl(kind, target, cx, { role = null, onDone = null } = {}) {
     const isPair = kind === "orchestrator" && role === "pair";
@@ -4079,7 +4079,7 @@ export default class HerdrChat extends View {
   // that message (the agent's own fork; this one stays as it was) and puts the
   // message back in the composer, to edit and send.
   openForkPicker(cx) {
-    if (this.sub) return this.flash("/fork isn't available in a sub-agent's chat: its parent drives this session", cx, { level: "warning" });
+    if (this.sub) return this.flash("/fork isn't available in a Delegated Session's chat: its parent drives this session", cx, { level: "warning" });
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("fork_points", {}, cx);
@@ -6062,7 +6062,7 @@ export default class HerdrChat extends View {
   // terminal once the agent is idle ("/login"), so the person lands on that screen.
   startHandoff(mode, name, cx, utilityArgv, input) {
     if (!this.guardRewindPending(`open /${name}`, cx)) return;
-    if (this.sub) return this.flash(`/${name} isn't available in a sub-agent's chat: its parent drives this session (/transcript shows the host's terminal)`, cx, { level: "warning" });
+    if (this.sub) return this.flash(`/${name} isn't available in a Delegated Session's chat: its parent drives this session (/transcript shows the host's terminal)`, cx, { level: "warning" });
     if (this.handoff) return this.flash(`${this.providerName()}'s terminal is already open`, cx, { level: "warning" });
     this.handoff = { mode, name, terminal: null, at: Date.now(), overlay: null };
     this.debug.mark();

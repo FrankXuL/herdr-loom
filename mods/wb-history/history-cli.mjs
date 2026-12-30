@@ -1543,9 +1543,13 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
   if (!Number.isSafeInteger(max) || max < 1) throw new Error("--limit must be a positive integer");
   const aliases = await readRewindAliases(appHome);
   const context = registryContext ?? await providerContext(appHome);
-  const records = historyProviders(context.providers);
+  const historyRecords = historyProviders(context.providers);
+  const records = historyRecords.filter((record) => record.installed !== false);
   const selected = kind === GROUP_PROVIDER ? [] : kind === "all" ? records : records.filter((record) => record.id === kind);
-  if (!selected.length && kind !== GROUP_PROVIDER) throw new Error(`unsupported provider: ${provider}`);
+  if (!selected.length && kind !== GROUP_PROVIDER) {
+    if (kind !== "all" && historyRecords.some((record) => record.id === kind)) return [];
+    throw new Error(`unsupported provider: ${provider}`);
+  }
   const [groupData, results] = await Promise.all([
     readGroupSnapshots(appHome),
     Promise.all(selected.map(async (record) => {
@@ -1598,12 +1602,14 @@ export async function listSessions({ cwd, provider = "all", limit = 50, query = 
 }
 
 export function historyProviderChoices(providers) {
-  return historyProviders(providers).map((provider) => ({
-    id: provider.id,
-    label: provider.label || provider.id,
-    icon: typeof provider.icon === "string" && provider.icon.trim() ? provider.icon : null,
-    tint: provider.tint !== false,
-  }));
+  return historyProviders(providers)
+    .filter((provider) => provider.installed !== false)
+    .map((provider) => ({
+      id: provider.id,
+      label: provider.label || provider.id,
+      icon: typeof provider.icon === "string" && provider.icon.trim() ? provider.icon : null,
+      tint: provider.tint !== false,
+    }));
 }
 
 async function agyPreviewPath(ref, home, env, configuredRoot = null, preferDatabase = false) {

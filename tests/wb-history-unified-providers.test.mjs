@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as nodeExecFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -220,7 +220,12 @@ test("a MyFlicker root override does not scan default or alternate roots", async
       tuiResumeArgs: ["-r", "{id}"],
     }] }));
 
-    const env = { ...process.env, HOME: home };
+    const bin = join(home, "bin");
+    await mkdir(bin, { recursive: true });
+    const customAgent = join(bin, "custom-agent");
+    await writeFile(customAgent, "#!/bin/sh\nexit 0\n");
+    await chmod(customAgent, 0o755);
+    const env = { ...process.env, HOME: home, PATH: bin };
     delete env.TAKUMI_CONFIG_HOME;
     const result = await execFile(process.execPath, [
       new URL("../mods/wb-history/history-cli.mjs", import.meta.url).pathname,
@@ -415,23 +420,47 @@ test("CLI can include Registry-driven history filters without changing its legac
       tint: true,
       history: { driver: "pi-jsonl", rootDir: customRoot, envRoot: "" },
       tuiResumeArgs: ["--session", "{ref}"],
+    }, {
+      id: "uninstalled-history",
+      label: "Uninstalled History",
+      command: "missing-agent",
+      transport: "acp",
+      acpArgs: [],
+      history: { driver: "pi-jsonl", rootDir: customRoot, envRoot: "" },
     }] }));
+    const bin = join(home, "bin");
+    await mkdir(bin, { recursive: true });
+    for (const name of ["pi", "claude", "codex", "agy", "custom-agent"]) {
+      const file = join(bin, name);
+      await writeFile(file, "#!/bin/sh\nexit 0\n");
+      await chmod(file, 0o755);
+    }
+    const myflickerBin = join(home, ".myflicker", "bin");
+    await mkdir(myflickerBin, { recursive: true });
+    const myflicker = join(myflickerBin, "myflicker");
+    await writeFile(myflicker, "#!/bin/sh\nexit 0\n");
+    await chmod(myflicker, 0o755);
 
     const script = new URL("../mods/wb-history/history-cli.mjs", import.meta.url).pathname;
     const result = await execFile(process.execPath, [
       script, "list", "--cwd", cwd, "--app-home", appHome, "--include-providers",
-    ], { env: { ...process.env, HOME: home } });
+    ], { env: { ...process.env, HOME: home, PATH: bin } });
     const payload = JSON.parse(result.stdout);
     assert.ok(Array.isArray(payload.sessions));
     assert.ok(Array.isArray(payload.providers));
     assert.deepEqual(payload.providers.map((item) => item.id), ["pi", "claude", "codex", "agy", "myflicker", "custom-history"]);
     assert.deepEqual(payload.sessions.filter((item) => item.provider === "custom-history").map((item) => item.sessionRef), [customRef]);
+    assert.equal(payload.sessions.some((item) => item.provider === "uninstalled-history"), false, "an uninstalled provider's sessions stay hidden");
     assert.deepEqual(payload.providers.at(-1), {
       id: "custom-history",
       label: "Custom History",
       icon: null,
       tint: true,
     });
+    const filtered = await execFile(process.execPath, [
+      script, "list", "--cwd", cwd, "--app-home", appHome, "--provider", "uninstalled-history",
+    ], { env: { ...process.env, HOME: home, PATH: bin } });
+    assert.deepEqual(JSON.parse(filtered.stdout), [], "asking for an uninstalled provider returns no sessions");
   } finally {
     await rm(home, { recursive: true, force: true });
   }

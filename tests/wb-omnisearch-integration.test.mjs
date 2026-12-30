@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { withoutProviderEnv } from "./helpers/provider-env.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const cliPath = fileURLToPath(new URL("../mods/wb-search/omnisearch-cli.mjs", import.meta.url));
@@ -14,7 +15,7 @@ function runCli(args, { home, appHome, env = {} }) {
   return spawnSync(process.execPath, [cliPath, ...args], {
     cwd: repoRoot,
     encoding: "utf8",
-    env: { ...process.env, HOME: home, HERDR_APP_HOME: appHome, ...env },
+    env: { ...withoutProviderEnv(), HOME: home, HERDR_APP_HOME: appHome, ...env },
     maxBuffer: 1024 * 1024,
   });
 }

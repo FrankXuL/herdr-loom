@@ -7,6 +7,9 @@ import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from "node:fs/promise
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { isolateProviderEnv } from "./helpers/provider-env.mjs";
+
+isolateProviderEnv();
 
 import {
   buildHistoryCommand,

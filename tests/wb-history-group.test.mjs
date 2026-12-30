@@ -5,6 +5,9 @@ import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { isolateProviderEnv } from "./helpers/provider-env.mjs";
+
+isolateProviderEnv();
 
 import {
   listSessions,

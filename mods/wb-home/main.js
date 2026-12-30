@@ -1,7 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, props, shared, setShared, run, theme, home, checking, nextCommand } from "herdr";
+import { appHome, spaces, props, shared, setShared, run, theme, home, readTextFile, checking, nextCommand } from "herdr";
 import { resolveWelcomeModel } from "./welcome.js";
+import { fileIconPath, loadFileIcons } from "./file-icons.js";
 
 const ROOTS = "ide.roots";
 const SCM = "ide.scm";
@@ -26,7 +27,12 @@ const paper = (t) => (isGlass(t) ? t.surface : t.background);
 export default class Welcome extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.icons = null;
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      const icons = await loadFileIcons(readTextFile, appHome);
+      if (icons) { this.icons = icons; cx.notify(); }
+    });
     cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
@@ -137,8 +143,9 @@ export default class Welcome extends View {
                 .gap(4)
                 .child(div().px(8).text_size(10.5).font_semibold().text_color(t.dim).child("RECENT FILES"))
                 .children(
-                  model.recentFiles.map((file, i) =>
-                    h_flex()
+                  model.recentFiles.map((file, i) => {
+                    const fileIcon = fileIconPath(this.icons, file.rel ?? file.path ?? file.name, { dark: t.is_dark !== false });
+                    return h_flex()
                       .id(`wb-home-recent-${i}`)
                       .h(28)
                       .px(8)
@@ -161,12 +168,13 @@ export default class Welcome extends View {
                           at: `${Date.now()}-${Math.random()}`,
                         }),
                       )
-                      .child(div().size(8).flex_none().rounded(2).bg(fileTint(file.name, t)))
+                      .when(Boolean(fileIcon), (r) => r.child(image(fileIcon).w(14).h(14).flex_none()))
+                      .when(!fileIcon, (r) => r.child(div().size(8).flex_none().rounded(2).bg(fileTint(file.name, t))))
                       .child(div().flex_none().font_medium().text_color(t.foreground).child(file.name))
                       .when(Boolean(file.dir), (r) =>
                         r.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(file.dir)),
-                      ),
-                  ),
+                      );
+                  }),
                 ),
             ),
           ),

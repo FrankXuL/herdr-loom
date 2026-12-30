@@ -6,7 +6,8 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout, setShared } from "herdr";
+import { panes, props, run, theme, home, layout, shared, setShared } from "herdr";
+import { tellingTitle } from "./titles.js";
 
 const HOME_MODS = ["wb-home", "ide-home"];
 const CLOSE_REQUEST = "wb.close.request";
@@ -65,7 +66,8 @@ export default class Pane extends View {
     const p = this.me();
     if (!p) return div();
     const isHome = HOME_MODS.includes(p.mod);
-    const name = isHome ? "Welcome" : (p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell");
+    const live = tellingTitle(p, shared("wb.titles") ?? {});
+    const name = isHome ? "Welcome" : (p.name || live || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell");
     const pic = isHome ? svg("mods/ide-explorer/icons/home.svg").size(13).flex_none().text_color(t.dim) : icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;

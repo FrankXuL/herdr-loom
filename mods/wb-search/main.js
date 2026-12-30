@@ -2,12 +2,13 @@
 // matches file names — empty shows the project's recent files — and content mode greps
 // the project with ripgrep. Both read the space's fixed project folder, so another
 // space's results never leak in; stale searches are dropped by run tokens.
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { props, closeOverlay, theme, run, shared, setShared, exec, checking, readTextFile, writeTextFile, notify } from "herdr";
+import { appHome, props, closeOverlay, theme, run, shared, setShared, exec, checking, readTextFile, writeTextFile, notify } from "herdr";
 import { project, activeSpace, openInEditor, fileTint, RECENT, ACTIVE, GOTO, DIRTY, FILETABS } from "./common.js";
 import { makeEntry, search } from "./score.js";
 import { SessionsController } from "./sessions.js";
+import { fileIconPath, loadFileIcons } from "./file-icons.js";
 
 const SEARCH = "wb.search.request";
 const LIMIT = 200, MAX_FILES = 300, MAX_MATCHES = 2000;
@@ -31,6 +32,11 @@ export default class Search extends View {
     this.scroll = ScrollHandle.new();
     this.query = typeof req.query === "string" ? req.query : this.line ? ":" : "";
     this.sessions = new SessionsController();
+    this.icons = null;
+    if (!checking()) cx.spawn(async (cx) => {
+      const icons = await loadFileIcons(readTextFile, appHome);
+      if (icons) { this.icons = icons; cx.notify(); }
+    });
     this.include = InputState.new({ placeholder: "files to include, e.g. src/**/*.ts" });
     this.replaceInput = InputState.new({ placeholder: "Replace (in every matching file)" });
     this.createInput(this.query);
@@ -467,10 +473,11 @@ export default class Search extends View {
 
   fileRow(entry, index, t) {
     const dir = entry.path.slice(0, entry.path.length - entry.name.length).replace(/\/$/, "");
+    const icon = fileIconPath(this.icons, entry.path, { dark: t.is_dark !== false });
     return h_flex().id(`wb-f-${entry.path}`).h(30).flex_none().px(10).gap(9).items_center().rounded(10).cursor_pointer()
       .when(index === this.at, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { this.at = index; this.open(entry, cx); })
-      .child(svg("mods/files/file.svg").size(14).flex_none().text_color(t.muted))
+      .child(icon ? image(icon).w(14).h(14).flex_none() : svg("mods/files/file.svg").size(14).flex_none().text_color(t.muted))
       .child(div().flex_none().max_w(300).truncate().child(entry.name))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir));
   }
@@ -506,6 +513,7 @@ export default class Search extends View {
       .when(this.mode === "content", (e) => e
         .children(this.groups.flatMap((g) => {
           const name = g.file.split("/").pop(), dir = g.file.slice(0, -name.length).replace(/\/$/, ""), folded = this.folded.has(g.file);
+          const headIcon = fileIconPath(this.icons, g.file, { dark: t.is_dark !== false });
           const head = h_flex().id(`wb-g-${g.file}`).h(24).flex_none().px(8).gap(5).items_center().rounded(9).cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_event, cx) => {
               folded ? this.folded.delete(g.file) : this.folded.add(g.file);
@@ -514,7 +522,8 @@ export default class Search extends View {
               cx.notify();
             })
             .child(svg(`mods/files/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
-            .child(div().size(7).flex_none().rounded(2).bg(fileTint(name, t)))
+            .when(Boolean(headIcon), (x) => x.child(image(headIcon).w(14).h(14).flex_none()))
+            .when(!headIcon, (x) => x.child(div().size(7).flex_none().rounded(2).bg(fileTint(name, t))))
             .child(div().flex_none().max_w(220).truncate().child(name))
             .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir))
             .child(div().px(5).rounded(10).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(g.matches.length)));

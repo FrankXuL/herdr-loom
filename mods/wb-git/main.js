@@ -2,10 +2,11 @@
 // branch + worktree pickers, fetch/pull/push, commit, staged and unstaged changes,
 // and recent history. Comparing branches, whole commits and the full history open as
 // editor tabs (ide-changes), never inside this panel. Every diff opens as a tab.
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, watchFolder, theme, shared, setShared, openOverlay, notify, checking, nextCommand } from "herdr";
+import { appHome, exec, readTextFile, watchFolder, theme, shared, setShared, openOverlay, notify, checking, nextCommand } from "herdr";
 import { SCM, TURNS, activeSpace, project, ensureProject, openInEditor, fileTint, sh } from "./common.js";
+import { fileIconPath, loadFileIcons } from "./file-icons.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const BASES = "ide.git.base"; // { [repo toplevel]: branch }
@@ -31,7 +32,12 @@ export default class Git extends View {
     this.input = InputState.new({ placeholder: "Commit message (⏎ to commit)" });
     this.input.on("change", (_e, cx) => { const had = Boolean(this.message.trim()); this.message = this.input.value(); if (had !== Boolean(this.message.trim())) cx.notify(); });
     this.input.on("submit", (_e, cx) => this.commit(cx, false));
+    this.icons = null;
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      const icons = await loadFileIcons(readTextFile, appHome);
+      if (icons) { this.icons = icons; cx.notify(); }
+    });
     cx.timer.every(300, (cx) => this.tick(cx));
     cx.timer.every(8000, (cx) => this.refresh(cx));
     cx.timer.every(300000, (cx) => this.backgroundFetch(cx));
@@ -283,10 +289,12 @@ export default class Git extends View {
     const name = f.path.split("/").pop(), dir = f.path.slice(0, -name.length).replace(/\/$/, "");
     const color = f.mark === "U" || f.mark === "A" ? t.ansi2 : f.mark === "D" || f.mark === "!" ? t.ansi1 : f.mark === "R" ? t.ansi4 : t.blocked;
     const hovered = this.hover === id;
+    const icon = fileIconPath(this.icons, f.path, { dark: t.is_dark !== false });
     return h_flex().id(id).h(24).flex_none().pl(22 + depth * 14).pr(6).gap(6).items_center().rounded(9).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_hover((h, cx) => { const next = h ? id : this.hover === id ? null : this.hover; if (next !== this.hover) { this.hover = next; cx.notify(); } })
       .on_click((e, cx) => onClick(e, cx))
-      .child(div().size(7).flex_none().rounded(2).bg(fileTint(name, t)))
+      .when(Boolean(icon), (e) => e.child(image(icon).w(14).h(14).flex_none()))
+      .when(!icon, (e) => e.child(div().size(7).flex_none().rounded(2).bg(fileTint(name, t))))
       .child(div().flex_none().max_w(170).truncate().text_color(f.mark === "D" ? t.dim : t.foreground).when(f.mark === "D", (e) => e.line_through()).child(name))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir))
       .when(hovered, (e) => e.children(buttons))

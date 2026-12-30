@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextTerminals, supportedProviderForTerminal } from "./context.js";
 import { getProviderModelMetadata, parseClaudeContextOutput, parseTranscriptLine } from "./context-transcript.mjs";
+import { createTaskState, applyTaskLine, tasksFromState, tasksFromClaudeFiles } from "./tasks.js";
 
 export { getProviderModelMetadata, parseClaudeContextOutput, parseTranscriptLine };
 
@@ -119,8 +120,67 @@ function parseSkip(value) {
   return new Set(values.flatMap((part) => String(part ?? "").split(",")).map((item) => item.trim()).filter(Boolean));
 }
 
+function rawTerminals(data) {
+  return Array.isArray(data) ? data : Array.isArray(data?.terminals) ? data.terminals : [];
+}
+
 function localLiveTerminals(data, providerRecords) {
-  return contextTerminals(Array.isArray(data) ? data : data?.terminals ?? [], providerRecords);
+  return contextTerminals(rawTerminals(data), providerRecords);
+}
+
+// Native Chat hosts also carry the chat runtime's provider label; they are read for tasks only.
+function chatTaskTerminals(data, providerRecords) {
+  const seen = new Set();
+  const out = [];
+  for (const terminal of rawTerminals(data)) {
+    if (terminal?.state !== "live" || typeof terminal.address !== "string" || !terminal.address || terminal.address.includes("/")) continue;
+    const provider = terminal.labels?.["herdr-chat.provider"];
+    if (!provider || seen.has(terminal.address)) continue;
+    const supported = supportedProviderForTerminal({ ...terminal, provider }, providerRecords);
+    if (!supported) continue;
+    seen.add(terminal.address);
+    out.push({ ...terminal, provider: supported });
+  }
+  return out;
+}
+
+function claudeSessionId(file) {
+  return path.basename(String(file ?? "")).replace(/\.jsonl$/i, "");
+}
+
+// Claude Code's own task files (`<claude root>/tasks/<session id>/<n>.json`) are the live
+// list while they exist; Claude deletes them once all tasks are done, so the transcript replay
+// is the fallback.
+async function claudeTaskFiles(profileRoot, sessionId) {
+  if (!profileRoot || !sessionId) return null;
+  const dir = safePath(profileRoot, "tasks", sessionId);
+  if (!dir) return null;
+  let names;
+  try { names = await fs.readdir(dir); } catch { return null; }
+  const files = names.filter((name) => /\.json$/i.test(name)).sort((a, b) => Number(a) - Number(b));
+  if (!files.length) return null;
+  try {
+    const out = [];
+    for (const name of files) out.push(JSON.parse(await fs.readFile(path.join(dir, name), "utf8")));
+    return tasksFromClaudeFiles(out);
+  } catch { return null; }
+}
+
+function antigravityConversationId(file) {
+  const match = /[\\/]brain[\\/]([0-9a-f-]{16,})[\\/]/i.exec(String(file ?? ""));
+  return match ? match[1] : null;
+}
+
+// Antigravity keeps generated conversation titles in conversation_summaries.db beside its brain.
+async function antigravityTitle(file, runner) {
+  const id = antigravityConversationId(file);
+  if (!id) return null;
+  const root = String(file).split(/[\\/]brain[\\/]/i)[0];
+  const db = path.join(root, "conversation_summaries.db");
+  const result = await command(runner, "sqlite3", [db, `SELECT title FROM conversation_summaries WHERE conversation_id='${id}' LIMIT 1;`]);
+  if (result.code !== 0) return null;
+  const title = String(result.stdout ?? "").split(/\r?\n/)[0].trim();
+  return title || null;
 }
 
 function pidsFrom(info) {
@@ -715,27 +775,30 @@ function parseContextTranscriptLine(provider, line, options) {
   return parseTranscriptLine(provider, line, options);
 }
 
-/** Stream complete JSONL records. The cache offset stays before any partial last line. */
-export async function readTranscriptIncrementally(file, provider, files, parserOptions = {}) {
+/** Stream complete JSONL records. The cache offset stays before any partial last line.
+ *  Returns `{ reading, tasks }`: the context reading and the agent's latest task list. */
+export async function readTranscriptWithTasks(file, provider, files, parserOptions = {}) {
   const key = path.resolve(file);
   const cached = files[key];
   let handle;
   try {
     handle = await fs.open(file, "r");
     const stat = await handle.stat();
-    if (!stat.isFile()) return null;
+    if (!stat.isFile()) return { reading: null, tasks: null };
     const sameIdentity = cached && cached.dev === stat.dev && cached.ino === stat.ino && Number.isSafeInteger(cached.offset);
     const touchedInPlace = sameIdentity && cached.offset === stat.size && cached.mtimeMs !== stat.mtimeMs;
     const sameFile = sameIdentity && !touchedInPlace && cached.offset <= stat.size;
     const state = sameFile && cached.reading
       ? { ...cached.reading, ...(cached.contextWindowExplicit ? { contextWindowExplicit: true } : {}) }
       : null;
+    let tasksState = sameFile && cached.tasksState !== undefined ? cached.tasksState : createTaskState(provider);
     let offset = sameFile ? cached.offset : 0;
-    if (sameFile && offset === stat.size) return state ?? null;
+    if (sameFile && offset === stat.size) return { reading: state ?? null, tasks: tasksFromState(provider, tasksState) };
     const startOffset = offset;
     let committed = offset;
     let lineChunks = [];
     const applyLine = (line) => {
+      tasksState = applyTaskLine(provider, tasksState, line);
       let row;
       try { row = parseContextTranscriptLine(provider, line, parserOptions); } catch { return; }
       if (!row) return;
@@ -770,14 +833,18 @@ export async function readTranscriptIncrementally(file, provider, files, parserO
       const storedReading = reading ? { ...reading } : null;
       const contextWindowExplicit = storedReading?.contextWindowExplicit === true;
       if (storedReading) delete storedReading.contextWindowExplicit;
-      files[key] = { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, offset: committed, reading: storedReading, contextWindowExplicit, readAt: Date.now() };
+      files[key] = { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, offset: committed, reading: storedReading, contextWindowExplicit, tasksState, readAt: Date.now() };
     }
-    return reading ?? null;
+    return { reading: reading ?? null, tasks: tasksFromState(provider, tasksState) };
   } catch {
-    return null;
+    return { reading: null, tasks: null };
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+export async function readTranscriptIncrementally(file, provider, files, parserOptions = {}) {
+  return (await readTranscriptWithTasks(file, provider, files, parserOptions)).reading;
 }
 
 export async function loadTuiContextState(statePath) {
@@ -888,13 +955,15 @@ async function parserOptions(provider, transcript, home, env = {}) {
 /** Find the live TUI transcript for each unskipped local agent and return only usage readings. */
 export async function collectTuiReadings({
   skip = [],
+  tasks: includeTasks = false,
   home = os.homedir(),
   statePath = path.join(home, ".cache", "herdr-quartz", "tui-context-state.json"),
   env = process.env,
   runCommand: runner = defaultRunCommand,
 } = {}) {
+  const empty = () => (includeTasks ? { readings: {}, tasks: {}, titles: {} } : { readings: {} });
   const list = await command(runner, "hc", ["ls", "--json"]);
-  if (list.code !== 0) return { readings: {} };
+  if (list.code !== 0) return empty();
   const skipped = parseSkip(skip);
   const historyContext = await providerHistoryContext(path.resolve(home), env);
   const providers = historyContext.providers.flatMap((record) => {
@@ -904,9 +973,12 @@ export async function collectTuiReadings({
     const profileRoot = provider && root ? providerProfileRoot(record, options) : null;
     return provider && root && profileRoot ? [{ provider, record, root, profileRoot }] : [];
   });
-  const allTerminals = localLiveTerminals(json(list.stdout), historyContext.providers);
+  const tuiTerminals = localLiveTerminals(json(list.stdout), historyContext.providers);
+  const allTerminals = includeTasks
+    ? [...tuiTerminals, ...chatTaskTerminals(json(list.stdout), historyContext.providers).filter((t) => !tuiTerminals.some((x) => x.address === t.address))]
+    : tuiTerminals;
   const terminals = allTerminals.filter((terminal) => !skipped.has(terminal.address));
-  if (!terminals.length) return { readings: {} };
+  if (!terminals.length) return empty();
 
   const homePath = path.resolve(home);
   const contexts = [];
@@ -917,7 +989,9 @@ export async function collectTuiReadings({
     const { provider, record, root, profileRoot } = providerConfig;
     const result = await command(runner, "hc", ["get", terminal.address, "--json"]);
     const info = result.code === 0 ? json(result.stdout) : null;
-    if (!info) continue;
+    const chatSession = terminal.labels?.["herdr-chat.session"];
+    const hasChatSession = includeTasks && typeof chatSession === "string" && path.isAbsolute(chatSession);
+    if (!info && !hasChatSession) continue;
     contexts.push({
       terminal,
       provider,
@@ -957,7 +1031,12 @@ export async function collectTuiReadings({
   for (const context of contexts) {
     const { terminal, provider, root, profileRoot, info, pids, cwd } = context;
     let transcript = null;
-    if (provider === "claude") {
+    const chatSession = terminal.labels?.["herdr-chat.session"];
+    if (includeTasks && typeof chatSession === "string" && path.isAbsolute(chatSession)
+        && ["claude", "codex", "pi", "antigravity"].includes(provider)) {
+      // A native Chat host records its own native session file on the terminal label.
+      transcript = { file: chatSession, profileRoot };
+    } else if (provider === "claude") {
       transcript = await findClaudeTranscript(info, pids, root, profileRoot);
     } else if (provider === "pi") {
       transcript = await findPiTranscript(terminal, info, pids, root, cwd, runner,
@@ -993,28 +1072,43 @@ export async function collectTuiReadings({
   const statePathResolved = path.resolve(statePath);
   const state = await loadTuiContextState(statePathResolved);
   const readings = {};
+  const taskReadings = {};
+  const titles = {};
   let changed = false;
   for (const context of contexts) {
     if (!context.transcript) continue;
     const options = await parserOptions(context.provider, context.transcript, homePath, env);
     const file = path.resolve(context.transcript.file);
     const before = state.files[file];
-    const parsed = await readTranscriptIncrementally(context.transcript.file, context.provider, state.files, options);
+    const parsed = await readTranscriptWithTasks(context.transcript.file, context.provider, state.files, options);
     if (state.files[file] !== before) changed = true;
-    const reading = contextReading(parsed);
+    const reading = contextReading(parsed.reading);
     if (reading) readings[context.terminal.address] = reading;
+    if (!includeTasks) continue;
+    const address = context.terminal.address;
+    let tasks = parsed.tasks;
+    if (context.provider === "claude") {
+      const fromFiles = await claudeTaskFiles(context.profileRoot, claudeSessionId(context.transcript.file));
+      if (fromFiles && fromFiles.length) tasks = fromFiles;
+    }
+    if (Array.isArray(tasks) && tasks.length) taskReadings[address] = tasks;
+    if (context.provider === "antigravity") {
+      const title = await antigravityTitle(context.transcript.file, runner);
+      if (title) titles[address] = title;
+    }
   }
   if (changed) {
     try { await writeTuiContextState(statePathResolved, state); } catch {}
   }
-  return { readings };
+  return includeTasks ? { readings, tasks: taskReadings, titles } : { readings };
 }
 
 export function parseCliArgs(argv = process.argv.slice(2)) {
-  const options = { skip: [] };
+  const options = { skip: [], tasks: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--skip") options.skip.push(argv[++i] ?? "");
+    if (arg === "--tasks") options.tasks = true;
+    else if (arg === "--skip") options.skip.push(argv[++i] ?? "");
     else if (arg.startsWith("--skip=")) options.skip.push(arg.slice(7));
     else if (arg === "--state-path") options.statePath = argv[++i];
     else if (arg.startsWith("--state-path=")) options.statePath = arg.slice(13);

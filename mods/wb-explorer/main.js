@@ -1,10 +1,11 @@
 // The IDE's Explorer: the space's PROJECT FOLDER as a tree. It never follows `cd`.
 // Single click opens a preview tab, double click keeps it; right click for file actions.
 // Drag a file onto a terminal (Claude) to paste its path.
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { exec, watchFolder, theme, shared, setShared, openOverlay, pickFolder, checking, run, notify, nextCommand } from "herdr";
+import { appHome, exec, readTextFile, watchFolder, theme, shared, setShared, openOverlay, pickFolder, checking, run, notify, nextCommand } from "herdr";
 import { ACTIVE, activeSpace, project, ensureProject, setRoot, openInEditor, fileTint, relTo } from "./common.js";
+import { fileIconPath, loadFileIcons } from "./file-icons.js";
 
 const PER_FOLDER = 1000, TOTAL = 8000;
 const HIDDEN = new Set([".git", ".DS_Store"]);
@@ -34,7 +35,12 @@ export default class Explorer extends View {
     this.afterAt = shared("ide.files.after")?.at;
     this.revealAt = shared("ide.reveal")?.at;
     this.activeKey = null;
+    this.icons = null;
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      const icons = await loadFileIcons(readTextFile, appHome);
+      if (icons) { this.icons = icons; cx.notify(); }
+    });
     cx.timer.every(250, (cx) => this.tick(cx));
     cx.timer.every(15000, (cx) => this.refresh(cx));
     // ⌘⇧E and pane.go hand the keyboard to the tree.
@@ -265,14 +271,16 @@ export default class Explorer extends View {
   row(item, t) {
     const color = item.ignored ? t.dim : item.mark === "U" || item.mark === "A" ? t.ansi2 : item.mark === "D" || item.mark === "!" ? t.ansi1 : item.mark ? t.blocked : null;
     const selected = !item.dir && item.abs === this.activeKey, cursor = this.keyboard && item.path === this.cursor;
+    const icon = fileIconPath(this.icons, item.path, { dir: item.dir, open: item.open, dark: t.is_dark !== false });
     return h_flex().id(`f-${item.path}`).h(24).w_full().flex_none().pl(6 + item.depth * 14).pr(8).gap(5).items_center().cursor_pointer().rounded(9)
       .when(selected, (e) => e.bg(t.selected)).when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
       .when(cursor, (e) => e.border_1().border_color(t.accent))
       .drag_paths([item.abs], { on: this.on })
       .child(item.dir ? svg(`mods/files/chevron-${item.open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-      .child(item.dir
+      .when(Boolean(icon), (e) => e.child(image(icon).w(14).h(14).flex_none().when(item.ignored, (x) => x.opacity(0.5))))
+      .when(!icon, (e) => e.child(item.dir
         ? svg("mods/files/folder.svg").size(14).flex_none().text_color(color ?? t.muted)
-        : div().w(14).flex_none().flex().justify_center().child(div().size(7).rounded(2).bg(item.ignored ? t.dim : fileTint(item.name, t))))
+        : div().w(14).flex_none().flex().justify_center().child(div().size(7).rounded(2).bg(item.ignored ? t.dim : fileTint(item.name, t)))))
       .child(div().flex_1().min_w(0).truncate().text_color(color ?? t.foreground).child(item.name))
       .when(item.loading, (e) => e.child(svg("mods/workspace-chrome/spinner.svg").size(10).spin(900).text_color(t.dim)))
       .when(Boolean(item.mark) && !item.dir, (e) => e.child(div().w(12).flex_none().text_size(10.5).text_color(color).child(item.mark)))

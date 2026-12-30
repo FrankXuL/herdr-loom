@@ -77,3 +77,31 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Optional themes
+
+`themes/gruvbox.json`, `themes/gruvbox-medium.json`, `themes/gruvbox-soft.json`,
+`themes/gruvbox-light.json`, `themes/gruvbox-light-medium.json`, and
+`themes/gruvbox-light-soft.json` are copied from
+[`Codesmith28/gruvbox-herdr-app`](https://github.com/Codesmith28/gruvbox-herdr-app/tree/main/themes),
+derived from `gruvbox_v2.nvim`. They are licensed under Apache-2.0.
+
+`themes/herdr-catppuccin.json` and `themes/herdr-catppuccin-latte.json` are copied from
+[`MarcozVD/herdr-layout-catppuccin`](https://github.com/MarcozVD/herdr-layout-catppuccin/tree/main/themes).
+The [Catppuccin](https://catppuccin.com) palette is MIT licensed (Copyright (c) 2021 Catppuccin Org).
+
+## File icons
+
+`mods/wb-icons/icons/` and `mods/wb-icons/icons.json` are generated from
+[Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) 5.40.0
+(MIT License, Copyright (c) 2025 Material Extensions). The lookup rules follow VS Code's
+Material Icon Theme matching. The license text is included at
+`mods/wb-icons/LICENSE-material-icon-theme.txt`.
+
+## Agents sidebar adaptations
+
+The task-list parsing in `mods/wb-agents/tasks.js` is adapted from
+[Herdr Power Tools](https://github.com/stefanoginella/herdr-powertools) `packages/mark-agents-unread`
+(Apache-2.0, stefanoginella). The shared title rules in `mods/wb-*/titles.js` follow
+[jenthous/herdr-app-auto-tab-titles](https://github.com/jenthous/herdr-app-auto-tab-titles) (MIT)
+and Herdr Power Tools' title priority.

@@ -1,11 +1,13 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, exec, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
+import { appHome, spaces, panes, agents, terminals, focused, run, openOverlay, theme, window, layout, settings, exec, readTextFile, hc, notify, shared, setShared, setWindowTitle, setBadge, checking, nextCommand, pickFolder } from "herdr";
 import { SHORTCUTS, SAVED, USAGE, ACCOUNT_LABEL } from "./config.js";
 import { blockedCount } from "./blocked.js";
 import { GROUP_ICON, groupTabPanes, isGroupTab, groupTabStatus, groupTabTitle, liveGroups, noteGroups } from "./groups.js";
 import { project, activeSpace, relTo, languageName, fileTint, editorCommand, sh, setRoot, OPEN, ACTIVE, FILETABS, DIRTY, GOTO, RECENT, TURNS, CURSOR } from "./common.js";
 import { createCloseController, isHomeTab } from "./close-controller.js";
+import { fileIconPath, loadFileIcons } from "./file-icons.js";
+import { tabTitle } from "./titles.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -61,6 +63,11 @@ export default class Tabs extends View {
     cx.timer.every(400, (cx) => this.takeRequest(cx));
     this.usage = {};
     this.loadUsage(cx);
+    this.icons = null;
+    if (!checking()) cx.spawn(async (cx) => {
+      const icons = await loadFileIcons(readTextFile, appHome);
+      if (icons) { this.icons = icons; cx.notify(); }
+    });
     cx.timer.every(60000, (cx) => this.loadUsage(cx));
     // File editors open as Herdr tabs next to terminals and agents.
     this.lastOpen = shared(OPEN)?.at;
@@ -413,6 +420,7 @@ export default class Tabs extends View {
     };
     const fileItem = (c, i, [uid, e]) => {
       const name = e.path.split("/").pop(), isDirty = Boolean(dirty[uid]), hovered = this.hoverTab === c.id;
+      const fileIcon = fileIconPath(this.icons, e.path, { dark: t.is_dark !== false });
       return h_flex().id(`tab-${c.id}`).pl(10).pr(5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
         .when(c.active, lit)
         .when(!c.active, el => el.text_color(t.muted).hover(s => s.bg(t.hover)))
@@ -427,8 +435,9 @@ export default class Tabs extends View {
         .on_mouse_down("middle", (_e, cx) => requestCloseTab(c.id, cx))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "wb-tab-menu", kind: "popup", width: 240, height: e.kind === "changes" ? 170 : isDirty ? 440 : 384, props: { mode: "file", uid, tab: c.id, space: space.id, path: e.path, on: e.on, kind: e.kind, rel: e.rel ?? relTo(project()?.path, e.path), root: e.root ?? project()?.path ?? null, dirty: isDirty } }); })
         .child(e.kind === "changes" ? svg(pageIcon(e.ref)).size(12).flex_none().text_color(t.accent)
-          : e.kind === "diff" ? svg("mods/workspace-chrome/git-compare.svg").size(12).flex_none().text_color(t.blocked) : div().size(8).flex_none().rounded(2).bg(fileTint(name, t)))
-        .child(div().max_w(200).truncate().when(Boolean(e.preview), el => el.italic()).child(c.name))
+          : e.kind === "diff" ? svg("mods/workspace-chrome/git-compare.svg").size(12).flex_none().text_color(t.blocked)
+            : (fileIcon ? image(fileIcon).w(13).h(13).flex_none() : div().size(8).flex_none().rounded(2).bg(fileTint(name, t))))
+        .child(div().max_w(260).truncate().when(Boolean(e.preview), el => el.italic()).child(c.name))
         .child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))
           .on_mouse_down("left", stop).on_click((_e, cx) => requestCloseTab(c.id, cx))
           .child(isDirty && !hovered ? div().size(7).rounded(7).bg(c.active ? t.foreground : t.muted) : (c.active || hovered) ? svg("mods/pane/close.svg").size(10).text_color(t.dim) : div()));
@@ -436,15 +445,15 @@ export default class Tabs extends View {
     // A Group Chat's panes carry no program: its tab, title and status come from the published
     // catalog. A group split beside an agent is a mixed tab and keeps that agent's icon.
     const groups = liveGroups(shared("quartz.chat.groups"), allPanes);
+    const knownTitles = shared("wb.titles") ?? {};
     const item = (c, i) => {
       const file = fileOf(c.id);
       if (file) return fileItem(c, i, file);
-      const isHome = isHomeTab(c.id, allPanes);
       const groupPanes = groupTabPanes(groups, c.id);
       const group = isGroupTab(c.id, groups, allPanes);
-      const program = isHome ? null : (allPanes.find(p => p.tab === c.id && p.program?.agent)?.program ?? allPanes.find(p => p.tab === c.id)?.program);
-      const name = isHome ? "Welcome" : group ? groupTabTitle(c.name, groupPanes[0])
-        : (/^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name);
+      const isHome = isHomeTab(c.id, allPanes);
+      const program = isHome ? null : (allPanes.find(p => p.tab === c.id && p.program?.agent)?.program || allPanes.find(p => p.tab === c.id)?.program);
+      const name = isHome ? "Welcome" : group ? groupTabTitle(c.name, groupPanes[0]) : tabTitle(c, allPanes, knownTitles);
       const status = groupPanes.length ? groupTabStatus([{ status: c.status }, ...groupPanes], this.unseenDone) : c.status;
       return h_flex().id(`tab-${c.id}`).pl(10).pr(isHome ? 10 : 5).gap(6).items_center().flex_none().text_size(12.3).map(shape)
         .on_hover((h, cx) => { const next = h ? c.id : this.hoverTab === c.id ? null : this.hoverTab; if (next !== this.hoverTab) { this.hoverTab = next; cx.notify(); } })
@@ -466,7 +475,7 @@ export default class Tabs extends View {
         .when(isHome, el => el.child(svg("mods/ide-explorer/icons/home.svg").size(12).text_color(t.muted)))
         .when(group, el => el.child(svg(GROUP_ICON).size(13).flex_none().text_color(t.muted)))
         .when(!isHome && !group && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(t.muted) : image(program.icon).size(13)))
-        .child(div().max_w(160).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().max_w(280).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
         .when(status === "blocked" || status === "done", el => el.child(div().size(6).rounded(3).bg(t[status])))
         .when(!isHome, el => el.child(div().id(`close-${c.id}`).size(16).flex_none().flex().items_center().justify_center().rounded(7).hover(s => s.bg(t.raised))

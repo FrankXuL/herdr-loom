@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { moveSpace, ORDER_KEY, orderedSpaces } from "../mods/wb-projects/order.js";
+import { spaceTitle } from "../mods/wb-projects/titles.js";
 
 const space = (id, name = id) => ({ id, name, index: 1 });
 
@@ -88,6 +89,7 @@ async function projectHarness(spaces, initialShared = {}, zoom = 1) {
     openOverlay: (options) => overlayCalls.push(JSON.parse(JSON.stringify(options))),
     ROOTS: "ide.roots",
     spaceDotStatus: () => null,
+    spaceTitle,
   };
   vm.runInNewContext(`${source}\nglobalThis.__Projects = Projects;`, context, { filename: "mods/wb-projects/main.js" });
   const view = new context.__Projects();

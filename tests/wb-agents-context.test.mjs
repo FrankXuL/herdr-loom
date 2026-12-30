@@ -34,6 +34,10 @@ import {
   parseTranscriptLine as parseTuiTranscriptLine,
   readTranscriptIncrementally,
 } from "../mods/wb-agents/context-tui.mjs";
+import { paneTitle } from "../mods/wb-agents/titles.js";
+import { summarizeTasks, windowedTasks, earlierTasks, drawnTaskStatus, currentTask } from "../mods/wb-agents/tasks.js";
+import { UNREAD_SHARED, unreadMarks, markUnread, unmark, settleUnread as settleUnreadMarks, attentionList, nextAttention, otherSpaceAttention } from "../mods/wb-agents/unread.js";
+import { normalizeScope, queryTerms, matchesTerms, scopeAgents, agentSearchText } from "../mods/wb-agents/filter.js";
 
 const summary = (reading) => reading && ({ tokens: reading.tokens, model: reading.model, contextWindow: reading.contextWindow });
 
@@ -57,6 +61,29 @@ async function loadAgentsClass(ports = {}) {
     groupMembers,
     groupParents,
     providerIconPath,
+    paneTitle,
+    summarizeTasks,
+    windowedTasks,
+    earlierTasks,
+    drawnTaskStatus,
+    currentTask,
+    UNREAD_SHARED,
+    unreadMarks,
+    markUnread,
+    unmark,
+    settleUnreadMarks,
+    attentionList,
+    nextAttention,
+    otherSpaceAttention,
+    normalizeScope,
+    queryTerms,
+    matchesTerms,
+    scopeAgents,
+    agentSearchText,
+    InputState: { new: () => ({ on() {}, value: () => "", set_value() {}, focus() {} }) },
+    Input: () => ({}),
+    nextCommand: () => new Promise(() => {}),
+    notify() {},
     localStorage: { getItem: () => null, removeItem() {}, setItem() {} },
     ...ports,
   };
@@ -367,12 +394,12 @@ test("Agents starts an immediate context poll only outside checking mode", async
   };
 
   new Agents().init({}, cx);
-  assert.equal(pending.length, 1, "init starts the first context read immediately");
+  assert.equal(pending.length, 2, "init starts the first context read and the command listener");
   assert.ok(intervals.includes(10_000), "later context reads use the existing polling interval");
 
   checking = true;
   new Agents().init({}, cx);
-  assert.equal(pending.length, 1, "checking mode does not start a context read");
+  assert.equal(pending.length, 2, "checking mode starts neither a context read nor the command listener");
   assert.equal(intervals.filter((ms) => ms === 10_000).length, 1);
 });
 

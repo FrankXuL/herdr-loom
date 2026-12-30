@@ -1,11 +1,15 @@
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, Popover } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking } from "herdr";
+import { v_flex, h_flex, Popover, InputState, Input } from "gpui-base";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, appHome, exec, checking, nextCommand, notify } from "herdr";
 import { routeSubagentClick } from "./chat-routing.js";
 import { GROUP_ICON, agentOrder, groupMembers, groupParents, memberProviderIcon, orderBySpace } from "./groups.js";
 import { contextFor, contextPercent, contextPresentation, contextTerminals, supportedProviderForTerminal } from "./context.js";
+import { paneTitle } from "./titles.js";
+import { summarizeTasks, windowedTasks, earlierTasks, drawnTaskStatus, currentTask } from "./tasks.js";
+import { UNREAD_SHARED, unreadMarks, markUnread, unmark, settleUnread as settleUnreadMarks, attentionList, nextAttention, otherSpaceAttention } from "./unread.js";
+import { normalizeScope, queryTerms, matchesTerms, scopeAgents, agentSearchText } from "./filter.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -28,12 +32,6 @@ function toggleSidebar() {
   run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
 }
 
-// Drops what an agent puts before its title: a status glyph or spinner and the separator
-// after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
-// Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it,
-// and at an emoji ("🔴 login", "❤️ deploy"), except for known status marks.
-const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
-
 function leadPanes(all) {
   const leads = new Map();
   for (const p of all) {
@@ -45,14 +43,6 @@ function leadPanes(all) {
   return leads;
 }
 
-function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
-}
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
@@ -100,11 +90,99 @@ export default class Agents extends View {
     this.migratingPins = new Set();
     this.contextReadings = {};
     this.contextPolling = false;
+    this.taskReadings = {};
+    this.taskPolling = false;
+    this.taskOpen = {};
+    this.taskAll = {};
+    this.titlesPublished = {};
+    this.unreadState = { focus: null };
+    this.attentionCycle = {};
+    this.query = "";
+    this.scope = normalizeScope(localStorage.getItem("agents.scope"));
+    this.search = InputState.new({ placeholder: "Filter agents…" });
+    this.search.on("change", (_e, cx) => { this.query = this.search.value(); cx.notify(); });
     cx.timer.every(30000, (cx) => cx.notify());
     if (!checking()) {
       this.pollContext(cx);
       cx.timer.every(10000, (cx) => this.pollContext(cx));
+      cx.timer.every(4000, (cx) => this.pollTasks(cx));
+      cx.timer.every(500, (cx) => this.settleUnread(cx));
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const command = await nextCommand();
+          this.command(command, cx);
+          cx.notify();
+        }
+      });
     }
+  }
+
+  command(command, cx) {
+    if (command === "next-attention") {
+      const list = attentionList(agents(), unreadMarks(shared(UNREAD_SHARED)));
+      const target = nextAttention(list, focused()?.agent ?? focused()?.terminal, this.attentionCycle);
+      if (target) run("agent.focus", { terminal: target.address });
+      else notify({ title: "No agents need your attention" });
+      cx?.notify?.();
+      return;
+    }
+    if (command === "toggle") {
+      const address = focused()?.agent ?? focused()?.terminal;
+      const a = agents().find((item) => item.focused) ?? agents().find((item) => item.address === address);
+      if (a) this.toggleUnread(a.address, cx);
+    }
+  }
+
+  toggleUnread(address, cx) {
+    const marks = unreadMarks(shared(UNREAD_SHARED));
+    if (marks[address]) {
+      setShared(UNREAD_SHARED, unmark(marks, address));
+    } else {
+      const a = agents().find((item) => item.address === address);
+      if (a && a.status !== "idle") return;
+      const focus = focused();
+      const focusedHere = Boolean(a?.focused || (focus?.agent ?? focus?.terminal) === address);
+      setShared(UNREAD_SHARED, markUnread(marks, address, { focused: focusedHere }));
+    }
+    cx?.notify?.();
+  }
+
+  settleUnread(cx) {
+    if (checking()) return;
+    const current = unreadMarks(shared(UNREAD_SHARED));
+    const next = settleUnreadMarks(this.unreadState, { marks: current, agents: agents(), terminals: terminals(), focus: focused() });
+    if (next !== current) {
+      setShared(UNREAD_SHARED, next);
+      cx?.notify?.();
+    }
+  }
+
+  setScope(scope, cx) {
+    this.scope = normalizeScope(scope);
+    try { localStorage.setItem("agents.scope", this.scope); } catch {}
+    cx?.notify?.();
+  }
+
+  scopeButton(t, scope, icon, tip, cx) {
+    const on = this.scope === scope;
+    return div().id(`ag-scope-${scope}`).size(22).flex_none().flex().items_center().justify_center().rounded(7).cursor_pointer()
+      .text_color(on ? t.foreground : t.dim)
+      .when(on, (el) => el.bg(t.selected))
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(tip)
+      .on_click((_e, e) => { e.stop_propagation(); this.setScope(scope, e); })
+      .child(svg(icon).size(13));
+  }
+
+  statusButton(t, a, compact, cx) {
+    if (a.status !== "idle" && !a.unread) return this.status(t, a, compact);
+    const marked = Boolean(a.unread);
+    return div().id(`unread-${a.address}`).flex_none().flex().items_center().justify_center().p(2).rounded(6).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(marked ? "Unread · click to mark read" : "Mark as unread")
+      .on_mouse_down("left", (_e, e) => e.stop_propagation())
+      .on_click((_e, e) => { e.stop_propagation(); this.toggleUnread(a.address, e); })
+      .child(this.status(t, a, compact));
   }
 
   // Read local supported TUI terminals not already covered by the shared chat store.
@@ -148,6 +226,34 @@ export default class Agents extends View {
         // Context is optional; a failed read leaves the last successful snapshot in place.
       } finally {
         this.contextPolling = false;
+      }
+    });
+  }
+
+  // Task lists and reported session titles, read every few seconds for local agents (TUI and
+  // native Chat hosts). Separate from context so covered terminals still get their tasks.
+  pollTasks(cx) {
+    if (checking() || this.taskPolling) return;
+    const args = [`${appHome()}/mods/wb-agents/context-tui.mjs`, "--tasks"];
+    this.taskPolling = true;
+    cx.spawn(async (asyncCx) => {
+      try {
+        const result = await exec("node", args);
+        if (result?.code !== 0) return;
+        const parsed = JSON.parse(result.stdout ?? "{}");
+        const tasks = parsed?.tasks && typeof parsed.tasks === "object" && !Array.isArray(parsed.tasks) ? parsed.tasks : {};
+        const titles = parsed?.titles && typeof parsed.titles === "object" && !Array.isArray(parsed.titles) ? parsed.titles : {};
+        let changed = false;
+        if (JSON.stringify(tasks) !== JSON.stringify(this.taskReadings)) { this.taskReadings = tasks; changed = true; }
+        if (JSON.stringify(titles) !== JSON.stringify(this.titlesPublished)) {
+          this.titlesPublished = titles;
+          setShared("wb.titles", titles);
+        }
+        if (changed) asyncCx.notify();
+      } catch {
+        // Task lists are optional; a failed read keeps the last snapshot.
+      } finally {
+        this.taskPolling = false;
       }
     });
   }
@@ -381,6 +487,87 @@ export default class Agents extends View {
     return row;
   }
 
+  isTasksOpen(a, tasks) {
+    return Boolean(tasks?.length) && Boolean(this.taskOpen[a.address] ?? (a.focused || a.status === "blocked"));
+  }
+
+  taskChip(t, a, tasks, cx) {
+    if (!tasks?.length) return null;
+    const sum = summarizeTasks(tasks);
+    const open = this.isTasksOpen(a, tasks);
+    return h_flex().id(`tasks-chip-${a.address}`).h(18).px(3).gap(2).rounded(4).flex_none().items_center()
+      .text_size(11).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(`${sum.done} of ${sum.total} tasks done. Click to ${open ? "fold" : "show"} them.`)
+      .on_mouse_down("left", (_e, e) => e.stop_propagation())
+      .on_click((_e, e) => {
+        e.stop_propagation();
+        this.taskOpen[a.address] = !open;
+        e.notify();
+      })
+      .when(sum.allDone, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(10).flex_none().text_color(t.ansi2)))
+      .child(`${sum.done}/${sum.total}`)
+      .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none());
+  }
+
+  taskGlyph(t, status) {
+    const slot = h_flex().w(12).flex_none().items_center().justify_center();
+    if (status === "done") return slot.child(svg("mods/workspace-chrome/check.svg").size(10).flex_none().text_color(t.ansi2));
+    if (status === "active") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900));
+    if (status === "blocked") return slot.child(div().size(7).flex_none().rounded(2).bg(t.blocked));
+    if (status === "stopped") return slot.child(svg("mods/wb-explorer/icons/x.svg").size(10).flex_none().text_color(t.muted));
+    return slot.child(div().size(8).flex_none().rounded(2).border_1().border_color(t.dim));
+  }
+
+  // The task rows under an agent row: the whole list for the agent in view and one that
+  // blocks, one line for what another working agent is on, and a count-only chip otherwise.
+  taskRows(t, a, tasks, indent, cx) {
+    if (!tasks?.length) return { nodes: [], height: 0 };
+    const open = this.isTasksOpen(a, tasks);
+    const line = (x) => {
+      const st = drawnTaskStatus(x.status, a.status);
+      return h_flex().h(22).gap(7).pr(8).flex_none().items_center().text_size(12)
+        .child(this.taskGlyph(t, st))
+        .child(div().flex_1().min_w(0).truncate()
+          .text_color(st === "done" ? t.dim : st === "pending" || st === "stopped" ? t.muted : t.foreground)
+          .when(st === "done", (el) => el.line_through())
+          .child(x.text));
+    };
+    const more = (id, text, tip, toggleAll = false) => h_flex().id(`tasks-${id}-${a.address}`).h(22).gap(7).pr(8).flex_none().items_center()
+      .text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_mouse_down("left", (_e, e) => e.stop_propagation())
+      .on_click((_e, e) => {
+        e.stop_propagation();
+        if (toggleAll) this.taskAll[a.address] = !this.taskAll[a.address];
+        else this.taskOpen[a.address] = true;
+        e.notify();
+      })
+      .child(div().w(12).flex_none())
+      .child(text);
+    if (!open) {
+      const now = currentTask(tasks);
+      if (!now || a.status === "idle" || a.status === "done") return { nodes: [], height: 0 };
+      return {
+        height: 20,
+        nodes: [h_flex().id(`tasks-now-${a.address}`).h(20).flex_none().pl(indent).pr(8).gap(6).items_center().text_size(11.5).text_color(t.muted)
+          .child(this.taskGlyph(t, drawnTaskStatus(now.status, a.status)))
+          .child(div().flex_1().min_w(0).truncate().child(now.text))],
+      };
+    }
+    const view = windowedTasks(tasks, Boolean(this.taskAll[a.address]));
+    const folded = earlierTasks(tasks.slice(0, view.earlier));
+    const lines = [];
+    if (view.earlier > 0) lines.push(more("earlier", folded.text, folded.tip, true));
+    for (const task of view.shown) lines.push(line(task));
+    if (view.more > 0) lines.push(more("more", `${view.more} more`, null, true));
+    if (this.taskAll[a.address] && tasks.length > 8) lines.push(more("less", "Show less", null, true));
+    return {
+      height: lines.length * 22 + 4,
+      nodes: [v_flex().id(`tasks-${a.address}`).flex_none().pl(indent).pb(4).border_l(1).border_color(t.border).children(lines)],
+    };
+  }
+
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
@@ -397,7 +584,9 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
-    let list = agents();
+    const unread = unreadMarks(shared(UNREAD_SHARED));
+    const rawAgents = agents();
+    let list = rawAgents.map((a) => (a.status === "idle" && unread[a.address] ? { ...a, status: "done", unread: true } : a));
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     const allPanes = panes();
@@ -416,6 +605,41 @@ export default class Agents extends View {
     // Every open Group Chat is a parent row of its own (spec #34 2D-3): not an agent, always shown
     // while its pane lives, so a live group is never invisible, even with no member warm.
     list = [...list, ...groupParents(shared("quartz.chat.groups"), allPanes, spaces())];
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    list = scopeAgents(list, this.scope, activeSpace?.id ?? null);
+    const otherSpaces = this.scope === "space" ? otherSpaceAttention(rawAgents, unread, activeSpace?.id ?? null) : { need: 0, done: 0 };
+
+    // A row reads "task \u00b7 space" in Priority and "detail" under its space header: the detail is
+    // a tab someone named or the agent's own title, never an automatic tab number unless two rows
+    // would otherwise read the same.
+    const leads = leadPanes(allPanes);
+    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    const knownTitles = shared("wb.titles") ?? {};
+    const labels = new Map(list.map(a => {
+      const tab = tabs.get(a.tab);
+      const many = tabCounts.get(a.tab) > 1;
+      return [a.address, tab ? paneTitle(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab), knownTitles) : (a.title || a.program?.name || "")];
+    }));
+    const label = (a) => labels.get(a.address);
+    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
+    const seen = {};
+    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) {
+      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+    }
+    const machineOf = (a) => (a.address.includes("/") ? a.address.split("/")[0] : null);
+    const terms = queryTerms(this.query);
+    if (terms.length) {
+      const hit = (a, text) => matchesTerms(agentSearchText({ agent: a, label: text, machine: machineOf(a), status: a.status }), terms);
+      list = list.filter((a) => {
+        if (a.group) return matchesTerms(`${a.title ?? ""} ${a.space_name ?? ""}`, terms);
+        if (hit(a, label(a))) return true;
+        return this.tree(all, a.address).some((s) => hit(
+          s.t,
+          s.t.labels?.["herdr-chat.session-label"] || s.t.name || s.t.template || "",
+        ));
+      });
+    }
     const byPriority = sort.id === "priority";
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
@@ -530,25 +754,6 @@ export default class Agents extends View {
         .child(top);
     };
 
-    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
-    // agent's own title, never an automatic tab number unless two rows would
-    // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(allPanes);
-    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const labels = new Map(list.map(a => {
-      const tab = tabs.get(a.tab);
-      const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
-    }));
-    const label = (a) => labels.get(a.address);
-    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
-    const seen = {};
-    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
-    for (const a of list) {
-      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
-    }
-
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
@@ -568,7 +773,7 @@ export default class Agents extends View {
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
-          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.statusButton(t, a, true, cx)));
       }
       const when = this.since(a);
       const idle = a.status === "idle" && !a.focused;
@@ -593,9 +798,12 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const taskName = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = taskName;
       const context = this.contextForTerminal(terminalsByAddress.get(a.address) ?? a, contextStore);
       const meter = this.contextMeter(t, context, `context-${a.address}`, pic ? 25 : 0);
+      const tasks = this.taskReadings[a.address] ?? null;
+      const taskBlock = this.taskRows(t, a, tasks, pic ? 25 : 0, cx);
       const top = h_flex()
         .w_full()
         .h(30)
@@ -609,18 +817,19 @@ export default class Agents extends View {
             cx.notify();
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+          .child(div().min_w(0).max_w(full && Boolean(a.space_name) ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(full && Boolean(a.space_name), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${a.space_name}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-        .child(this.status(t, a, byPriority && !isPinned));
+        .when(Boolean(tasks?.length), el => el.child(this.taskChip(t, a, tasks, cx)))
+        .child(this.statusButton(t, a, byPriority && !isPinned, cx));
       return v_flex()
         .id(`ag-${a.address}`)
         .mx(4)
         .px(8)
-        .h(meter ? 38 : 30)
+        .h((meter ? 38 : 30) + taskBlock.height)
         .flex_none()
         .rounded(10)
         .items_center()
@@ -635,6 +844,7 @@ export default class Agents extends View {
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .child(top)
+        .when(taskBlock.nodes.length > 0, (el) => el.children(taskBlock.nodes))
         .when(Boolean(meter), el => el.child(meter));
     };
 
@@ -687,31 +897,40 @@ export default class Agents extends View {
       .bg(t.chrome)
       .text_size(13)
       .when(!collapsed, (el) =>
-        el.child(
-          h_flex()
-            .px(16)
-            .h(41)
-            .pt(14)
-            .pb(5)
-            .flex_none()
-            .items_center()
-            .justify_between()
+        el.child(v_flex().flex_none()
+          .child(h_flex().px(14).h(34).pt(12).pb(4).flex_none().items_center().justify_between()
             .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
-            .child(
-              div()
-                .id("ag-sort")
-                .text_size(11)
-                .text_color(t.dim)
-                .hover((s) => s.text_color(t.foreground))
+            .child(h_flex().gap(2).items_center()
+              .child(this.scopeButton(t, "all", "mods/workspace-chrome/layers.svg", "Agents in all spaces", cx))
+              .child(this.scopeButton(t, "space", "mods/wb-explorer/icons/folder-open.svg", "Agents in this space only", cx))
+              .child(div().id("ag-sort").size(22).flex_none().flex().items_center().justify_center().rounded(7).text_size(11)
+                .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click(() => openOverlay({ mod: "wb-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
                 .tooltip(`Sort agents: ${sort.label}`)
-                .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
-            ),
+                .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)))))
+          .child(h_flex().id("agents-search").mx(8).mb(6).h(26).px(8).gap(6).flex_none().items_center().rounded(8).bg(t.raised)
+            .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
+            .child(Input.new(this.search).flex_1().min_w(0).h_full().text_size(11.5).text_color(t.foreground))
+            .when(Boolean(this.query), (x) => x.child(div().id("agents-search-clear").size(16).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, e) => { e.stop_propagation(); this.search.set_value(""); this.query = ""; e.notify(); })
+              .child(svg("mods/pane/close.svg").size(10)))))
+          .when(otherSpaces.need > 0 || otherSpaces.done > 0, (x) => x.child(
+            h_flex().id("agents-other-spaces").mx(8).mb(6).h(22).px(8).gap(8).flex_none().items_center().rounded(7).bg(t.raised).cursor_pointer()
+              .hover((s) => s.bg(t.hover)).tooltip("Show agents in all spaces")
+              .on_click((_e, e) => { e.stop_propagation(); this.setScope("all", e); })
+              .when(otherSpaces.need > 0, (c) => c.child(div().text_size(10.5).text_color(t.blocked).child(`● ${otherSpaces.need} need you`)))
+              .when(otherSpaces.done > 0, (c) => c.child(div().text_size(10.5).text_color(t.done).child(`● ${otherSpaces.done} done`)))))
         ),
       )
-      .when(list.length === 0 && !collapsed, (el) =>
-        el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
-      )
+      .when(list.length === 0 && !collapsed, (el) => {
+        const message = this.query.trim()
+          ? "No agents match this filter."
+          : this.scope === "space"
+            ? "No agents in this space."
+            : "No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.";
+        return el.child(div().px(12).text_size(12).text_color(t.dim).child(message));
+      })
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))
       .when(collapsed, (el) =>
         el.child(

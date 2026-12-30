@@ -9,7 +9,7 @@ set -eu
 
 APP="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-home wb-tab-menu wb-search wb-commands wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links wb-file-preview usage-meter"
+NEW="wb-projects wb-tools wb-titlebar wb-tabs wb-home wb-tab-menu wb-search wb-commands wb-icons wb-explorer wb-git wb-history wb-agents wb-pane wb-session-restore wb-links wb-file-preview usage-meter"
 SHARED="ide-explorer ide-editor ide-editor-menu ide-changes ide-fileops ide-outline ide-branches ide-worktrees ide-spaces"
 
 usage() {
@@ -78,8 +78,9 @@ install_theme_if_missing() {
   fi
 }
 mkdir -p "$APP/themes"
-install_theme_if_missing "$REPO/themes/herdr-vscode-light-modern.json"
-install_theme_if_missing "$REPO/themes/herdr-vscode-dark-modern.json"
+for theme in "$REPO"/themes/*.json; do
+  install_theme_if_missing "$theme"
+done
 
 for m in $NEW; do herdr-app check "$APP/mods/$m" >/dev/null 2>&1 || { echo "installed check failed: $m" >&2; exit 1; }; done
 

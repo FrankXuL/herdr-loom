@@ -278,6 +278,14 @@ test("a fresh install enables built-in Chat, places usage-meter bottom-left, and
       );
     }
     assert.deepEqual((await readdir(join(fixture.app, "themes"))).sort(), [
+      "gruvbox-light-medium.json",
+      "gruvbox-light-soft.json",
+      "gruvbox-light.json",
+      "gruvbox-medium.json",
+      "gruvbox-soft.json",
+      "gruvbox.json",
+      "herdr-catppuccin-latte.json",
+      "herdr-catppuccin.json",
       "herdr-vscode-dark-modern.json",
       "herdr-vscode-light-modern.json",
       "other-theme.json",

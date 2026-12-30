@@ -99,10 +99,10 @@ function loadPanel(api) {
   const source = panelSource
     .replace(/^import [^\n]+\n/gm, "")
     .replace("export default class Search extends View", "class Search extends View");
-  const names = ["View", "div", "svg", "h_flex", "v_flex", "InputState", "Input", "ScrollHandle",
+  const names = ["View", "div", "svg", "image", "h_flex", "v_flex", "InputState", "Input", "ScrollHandle",
     "props", "closeOverlay", "theme", "run", "shared", "setShared", "exec", "checking", "readTextFile", "writeTextFile", "notify",
-    "project", "activeSpace", "openInEditor", "fileTint", "RECENT", "ACTIVE", "GOTO", "DIRTY", "FILETABS",
-    "makeEntry", "search", "SessionsController"];
+    "appHome", "project", "activeSpace", "openInEditor", "fileTint", "RECENT", "ACTIVE", "GOTO", "DIRTY", "FILETABS",
+    "makeEntry", "search", "SessionsController", "fileIconPath", "loadFileIcons"];
   return new Function(...names, source + "\nreturn Search;")(...names.map((name) => api[name]));
 }
 
@@ -132,6 +132,9 @@ function makeHarness({ mode = "live" } = {}) {
     View: class View {},
     div: () => makeBuilder(events),
     svg: () => makeBuilder(events),
+    image: () => makeBuilder(events),
+    fileIconPath: () => null,
+    loadFileIcons: async () => null,
     h_flex: () => makeBuilder(events),
     v_flex: () => makeBuilder(events),
     InputState: { new: (options = {}) => {

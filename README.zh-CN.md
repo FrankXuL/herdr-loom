@@ -81,6 +81,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 **对话快满、额度见底之前一眼知道。**
 
 - **内联上下文条：** 左侧会话列表每一行直接显示内置 Chat 与本地 TUI Agent 的当前上下文占比。
+- **Agent 任务与注意力：** Claude Code / Codex 的任务清单直接展开在 Agent 行下（其余显示当前任务与 `2/5` 进度）；idle 行可点圆环标未读并在 Priority 中移到 Done；标题自动跟随会话主题（Antigravity 取会话标题），支持在列表内搜索、切换「全部 Space / 当前 Space」。
 - **左下角额度卡：** 点击底栏 `usage-meter` 向上展开各 Provider 剩余额度，不挡主工作区。
 - **长输出好读：** 支持从 <kbd>⌘</kbd>+<kbd>I</kbd> 直接 **Split right** 分屏、长工具输出独立滚动槽、可拖拽正文栏宽，以及窗格内 <kbd>⌘</kbd>+<kbd>F</kbd> 查找。
 
@@ -122,13 +123,16 @@ Herdr Loom 使用 `herdr-loom` 布局 ID（`layouts/herdr-loom.json` / `layout:h
 | <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>P</kbd> | 命令面板 |
 | <kbd>⌘</kbd>+<kbd>N</kbd> | 从文件夹新建 Space |
 | <kbd>⌘</kbd>+<kbd>S</kbd> | 保存当前文件 |
+| <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>P</kbd> | 跳到下一个需要关注的 Agent |
+| <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>1</kbd>–<kbd>9</kbd> | 跳到 Agent 列表前九个 Agent |
+| <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>M</kbd> | 把当前 Agent 标为未读 / 已读 |
 | <kbd>⌘</kbd>+<kbd>W</kbd> / <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>W</kbd> | 关闭标签页 / 关闭窗格 |
 
 Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd> 排队追问、<kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>M</kbd> 切模型、<kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>T</kbd> 思考强度、<kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>A</kbd> 权限模式、<kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>R</kbd> 恢复会话）见 [`mods/chat/KEYS.md`](mods/chat/KEYS.md)。
 
 ## 自定义
 
-- **主题：** 使用 VS Code Light Modern / Dark Modern 配对，跟随 Herdr 当前亮暗外观。安装器只补充缺失的主题文件，并保留已有的自定义内容。
+- **主题：** 默认使用 VS Code Light Modern / Dark Modern 配对，跟随 Herdr 当前亮暗外观。安装器还会安装可选的 Gruvbox（dark/light、hard/medium/soft）与 Catppuccin（Mocha/Latte）主题，只补充缺失文件并保留已有自定义内容。要成对切换，可在 `~/.config/herdr-app/settings.json` 设置 `"theme": { "light": "herdr-catppuccin-latte", "dark": "herdr-catppuccin" }`（Gruvbox 用 `gruvbox-light` / `gruvbox`），或临时运行 `herdr-app do app.theme '{"name":"gruvbox-medium"}'`。
 - **快捷启动器：** 在 `mods/wb-tabs/config.js` 里固定常用标签启动按钮（`claude`、`codex`、shell 或项目入口）。
 - **栏宽与键位：** 在 `layouts/herdr-loom.json` 调整 `projects` / `sidebar-panel` / `center` 宽度，或在 `~/.config/herdr-app/keys.json` 覆盖任意快捷键。
 
@@ -146,7 +150,8 @@ Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd>
 | `wb-search`, `wb-commands` | OmniSearch 统一搜索弹窗与命令面板 |
 | `wb-explorer`, `wb-git` | 文件树与 Git 变更面板 |
 | `wb-history` | 跨 Provider 统一历史会话列表、预览与恢复 |
-| `wb-agents`, `wb-pane` | 含内联上下文条的会话列表与窗格标题栏 |
+| `wb-agents`, `wb-pane` | Agent 列表（上下文条、任务清单、未读标记、搜索 / 范围切换、自动标题）与窗格标题栏 |
+| `wb-icons` | Material Icon Theme 文件图标与查表，供文件树、标签页、Git 面板等复用 |
 | `wb-session-restore`, `wb-links` | 跨重启状态恢复与可点击文件路径跳转 |
 | `usage-meter` | 左下角 Provider 额度弹窗与实时状态 |
 | `chat`, `new-chat`, `chat-menu` | 原生 Chat、`@agent` 委托、Group Chat、启动器与终端菜单 |

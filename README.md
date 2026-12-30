@@ -81,6 +81,7 @@ For providers that support rebuilding in a new Chat, Loom shows a preview before
 **Know when a context window is filling up or a quota window is running low.**
 
 - **Inline context bars:** Every live Chat and local TUI session in the left rail shows live context usage directly on its row.
+- **Agent tasks and attention:** Claude Code / Codex task checklists unfold under the agent row (others show the current task and `2/5` progress); click the ring on an idle row to mark it unread and move it to Done; titles follow the session topic automatically (Antigravity reads its conversation title); the list has search and an all-spaces / current-space switch.
 - **Bottom-left Usage Meter:** Click the footer meter to open provider quota cards upward without covering your active panes.
 - **Built for long reads:** Native Chat supports **Split right** from <kbd>⌘</kbd>+<kbd>I</kbd>, bounded scroll wells for long tool output, draggable column widths, and in-pane <kbd>⌘</kbd>+<kbd>F</kbd> find.
 
@@ -122,13 +123,16 @@ Defined in [`keys.json`](keys.json) (`layout:herdr-loom`, `mod:ide-editor`, `mod
 | <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>P</kbd> | Command palette |
 | <kbd>⌘</kbd>+<kbd>N</kbd> | New space from folder |
 | <kbd>⌘</kbd>+<kbd>S</kbd> | Save active file |
+| <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>P</kbd> | Jump to the next agent needing attention |
+| <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>1</kbd>–<kbd>9</kbd> | Jump to the first nine agents in the list |
+| <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>M</kbd> | Mark the focused agent unread / read |
 | <kbd>⌘</kbd>+<kbd>W</kbd> / <kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>W</kbd> | Close tab / close pane |
 
 Chat-internal shortcuts (<kbd>Enter</kbd> steer, <kbd>⌥</kbd>+<kbd>Enter</kbd> follow-up, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>M</kbd> model, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>T</kbd> effort, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>A</kbd> mode, <kbd>⇧</kbd>+<kbd>⌘</kbd>+<kbd>R</kbd> resume) live in [`mods/chat/KEYS.md`](mods/chat/KEYS.md).
 
 ## Customization
 
-- **Themes:** Uses VS Code Light Modern and Dark Modern for Herdr's light and dark appearances. The installer adds missing theme files and preserves existing customizations.
+- **Themes:** Uses VS Code Light Modern and Dark Modern for Herdr's light and dark appearances. The installer also adds optional Gruvbox (dark/light, hard/medium/soft) and Catppuccin (Mocha/Latte) themes, adding only missing files and preserving existing customizations. To switch as a pair, set `"theme": { "light": "herdr-catppuccin-latte", "dark": "herdr-catppuccin" }` in `~/.config/herdr-app/settings.json` (Gruvbox: `gruvbox-light` / `gruvbox`), or run `herdr-app do app.theme '{"name":"gruvbox-medium"}'` for one theme.
 - **Tab launchers:** Pin custom quick-launch buttons (`claude`, `codex`, shell, project shortcuts) in `mods/wb-tabs/config.js`.
 - **Widths & keys:** Adjust `projects`, `sidebar-panel`, and `center` widths in `layouts/herdr-loom.json`, or override any chord in `~/.config/herdr-app/keys.json`.
 
@@ -146,7 +150,8 @@ Chat-internal shortcuts (<kbd>Enter</kbd> steer, <kbd>⌥</kbd>+<kbd>Enter</kbd>
 | `wb-search`, `wb-commands` | Unified OmniSearch popup and command palette |
 | `wb-explorer`, `wb-git` | File tree and Git changes panel |
 | `wb-history` | Unified cross-provider session history with preview and resume |
-| `wb-agents`, `wb-pane` | Sessions list with inline context bars and pane headers |
+| `wb-agents`, `wb-pane` | Agents list (context bars, task checklists, unread marks, search / scope, automatic titles) and pane headers |
+| `wb-icons` | Material Icon Theme file icons and lookup shared by the file tree, tabs, Git panel and search |
 | `wb-session-restore`, `wb-links` | Cross-restart recovery and clickable file-path routing |
 | `usage-meter` | Bottom-left provider quota popover and live activity |
 | `chat`, `new-chat`, `chat-menu` | Native Chat UI, `@agent` delegation, Group Chat, launcher, and terminal menu |

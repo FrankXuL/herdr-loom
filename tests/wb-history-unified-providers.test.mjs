@@ -624,6 +624,9 @@ test("History filters use provider choices returned by the registry CLI", async 
   const h = makeHarness();
   await h.load();
   h.view.render();
+  assert.ok(h.events.has("history-provider-select"), "the harness filter is a select box");
+  h.events.get("history-provider-select")(null, h.cx);
+  h.view.render();
 
   assert.ok(h.events.has("history-provider-pi"));
   assert.ok(h.events.has("history-provider-myflicker"));

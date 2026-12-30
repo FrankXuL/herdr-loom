@@ -17,7 +17,7 @@ The repository and brand name is **Herdr Loom** (`FrankXuL/herdr-loom`), and its
 - **GPUI-kit UI invariants**:
   - Never allocate a `ScrollHandle` inside `render()`.
   - Keep scroll wheel listeners outside `overflow_y_scrollbar` scroll wells.
-  - Keep narrow sidebar rows (such as `history-filter-row` in `mods/wb-history`) wrap-safe (`flex_wrap`) so multi-provider controls never clip.
+  - Keep narrow sidebar rows wrap-safe (`flex_wrap`) when they hold multi-provider controls, so they never clip.
 
 ## Directory map
 

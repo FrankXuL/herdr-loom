@@ -74,7 +74,7 @@ For providers that support rebuilding in a new Chat, Loom shows a preview before
 
 ![Git panel with branch status and agent turns](docs/images/git-panel.png)
 
-- **Unified History (<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>):** Browse, filter, preview, and resume past sessions across all supported providers for the current project; spaces and sessions restore across restarts with lazy relaunch.
+- **Unified History (<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>):** Browse past sessions across all supported providers for the current project; a filter box switches harnesses (All / Group Chats / each provider), with keyword search, preview, resume and delete behind a second confirming click; spaces and sessions restore across restarts with lazy relaunch.
 
 ### Context and quotas in plain sight
 
@@ -149,7 +149,7 @@ Chat-internal shortcuts (<kbd>Enter</kbd> steer, <kbd>⌥</kbd>+<kbd>Enter</kbd>
 | `wb-tabs`, `wb-home`, `wb-tab-menu` | Tab strip, launchers, dirty-file close prompts, and line/column readout |
 | `wb-search`, `wb-commands` | Unified OmniSearch popup and command palette |
 | `wb-explorer`, `wb-git` | File tree and Git changes panel |
-| `wb-history` | Unified cross-provider session history with preview and resume |
+| `wb-history` | Unified cross-provider session history with harness filter, preview, resume and delete |
 | `wb-agents`, `wb-pane` | Agents list (context bars, task checklists, unread marks, search / scope, automatic titles) and pane headers |
 | `wb-icons` | Material Icon Theme file icons and lookup shared by the file tree, tabs, Git panel and search |
 | `wb-session-restore`, `wb-links` | Cross-restart recovery and clickable file-path routing |

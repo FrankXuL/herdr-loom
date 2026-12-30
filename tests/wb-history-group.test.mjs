@@ -361,8 +361,12 @@ test("the history filter row adds a group chip after all and searches member lab
   h.view.query = "";
   h.events.clear();
   h.view.render();
+  assert.ok(h.events.has("history-provider-select"), "the harness filter is a select box");
+  assert.ok(!h.events.has("history-provider-all"), "the harness options stay closed until the box is opened");
+  h.events.get("history-provider-select")(null, h.cx);
+  h.view.render();
   for (const id of ["all", "groups", "claude", "codex"]) {
-    assert.ok(h.events.has(`history-provider-${id}`), `filter button history-provider-${id} exists`);
+    assert.ok(h.events.has(`history-provider-${id}`), `filter option history-provider-${id} exists`);
   }
 
   h.view.query = "codex #1";

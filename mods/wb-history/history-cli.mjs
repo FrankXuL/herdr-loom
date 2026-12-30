@@ -1685,6 +1685,192 @@ async function readAgyDatabase(file, retain, historyDisplay = null) {
   return collector;
 }
 
+async function pathInsideRoots(roots, file) {
+  const resolved = path.resolve(file);
+  const real = await fs.realpath(resolved).catch(() => resolved);
+  for (const root of roots) {
+    const rootPath = path.resolve(root);
+    const rootReal = await fs.realpath(rootPath).catch(() => rootPath);
+    for (const [base, target] of [[rootPath, resolved], [rootReal, real]]) {
+      if (target === base) continue;
+      const rel = path.relative(base, target);
+      if (rel && !rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel)) return true;
+    }
+  }
+  return false;
+}
+
+async function removeSessionAliases(appHome, provider, references) {
+  const file = path.join(appHome, "data", "herdr-chat", REWIND_SESSION_ALIASES_FILE);
+  let raw;
+  try { raw = json(await fs.readFile(file, "utf8")); } catch { return false; }
+  if (!object(raw) || raw.version !== 1) return false;
+  const candidates = new Set();
+  for (const reference of references) {
+    if (typeof reference !== "string" || !reference) continue;
+    candidates.add(reference);
+    if (path.isAbsolute(reference)) candidates.add(path.resolve(reference));
+  }
+  const aliases = object(raw.aliases) ? { ...raw.aliases } : raw.aliases;
+  let changed = false;
+  if (object(aliases?.[provider])) {
+    const original = aliases[provider];
+    const map = {};
+    for (const [source, target] of Object.entries(original)) {
+      let resolved = null;
+      try { resolved = resolveRewindSession(raw, provider, source); } catch {}
+      const drop = candidates.has(source) || (path.isAbsolute(source) && candidates.has(path.resolve(source)))
+        || (typeof target === "string" && candidates.has(target))
+        || (resolved && (candidates.has(resolved) || (path.isAbsolute(resolved) && candidates.has(path.resolve(resolved)))));
+      if (drop) { changed = true; continue; }
+      map[source] = target;
+    }
+    if (changed) {
+      if (Object.keys(map).length) aliases[provider] = map;
+      else delete aliases[provider];
+    }
+  }
+  const rewindHistory = object(raw.rewindHistory) ? { ...raw.rewindHistory } : raw.rewindHistory;
+  if (object(rewindHistory?.[provider])) {
+    const map = {};
+    let removed = false;
+    for (const [reference, metadata] of Object.entries(rewindHistory[provider])) {
+      const drop = candidates.has(reference) || (path.isAbsolute(reference) && candidates.has(path.resolve(reference)));
+      if (drop) { removed = true; changed = true; continue; }
+      map[reference] = metadata;
+    }
+    if (removed) {
+      if (Object.keys(map).length) rewindHistory[provider] = map;
+      else delete rewindHistory[provider];
+    }
+  }
+  if (!changed) return false;
+  const next = {
+    ...raw,
+    ...(aliases !== undefined ? { aliases } : {}),
+    ...(rewindHistory !== undefined ? { rewindHistory } : {}),
+  };
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(temporary, JSON.stringify(next), "utf8");
+  await fs.rename(temporary, file);
+  return true;
+}
+
+function validateNativeSessionRef(driver, refPath) {
+  const base = path.basename(refPath);
+  if (driver === "claude-jsonl") {
+    if (!base.endsWith(".jsonl") || base.startsWith("agent-")) throw new Error(`not a Claude session transcript: ${refPath}`);
+  } else if (driver === "codex-jsonl") {
+    if (!base.startsWith("rollout-") || !base.endsWith(".jsonl")) throw new Error(`not a Codex rollout transcript: ${refPath}`);
+  } else if (driver === "agy-jsonl") {
+    if (!base.endsWith(".db")) throw new Error(`not an Antigravity conversation database: ${refPath}`);
+  } else if (driver === "pi-jsonl" || driver === "myflicker-jsonl") {
+    if (!base.endsWith(".jsonl")) throw new Error(`not a session transcript: ${refPath}`);
+  }
+}
+
+async function removeNativeSession({ kind, record, ref, home, env, appHome, context }) {
+  const driver = record.history.driver;
+  const roots = historyRoots(record, { home, env, paths: context.paths });
+  const refPath = path.resolve(ref);
+  if (!await pathInsideRoots(roots, refPath)) throw new Error(`ref is outside the provider's history root: ${ref}`);
+  validateNativeSessionRef(driver, refPath);
+  if (driver === "agy-jsonl") {
+    const id = path.basename(refPath).replace(/\.db$/i, "");
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(id)) throw new Error(`invalid Antigravity session id: ${ref}`);
+    const profileRoot = path.dirname(path.dirname(refPath));
+    const hasDatabase = await fs.stat(refPath).then((stat) => stat.isFile(), () => false);
+    const hasBrain = await fs.stat(path.join(profileRoot, "brain", id)).then(() => true, () => false);
+    if (!hasDatabase && !hasBrain) throw new Error(`session not found: ${ref}`);
+    await fs.rm(refPath, { force: true });
+    await fs.rm(`${refPath}-wal`, { force: true });
+    await fs.rm(`${refPath}-shm`, { force: true });
+    await fs.rm(path.join(profileRoot, "brain", id), { recursive: true, force: true });
+    await removeSessionAliases(appHome, kind, [refPath]);
+    return { provider: kind, ref: refPath };
+  }
+  const stat = await fs.stat(refPath).catch(() => null);
+  if (!stat?.isFile()) throw new Error(`session file not found: ${ref}`);
+  await fs.unlink(refPath);
+  if (driver === "claude-jsonl") {
+    const profileRoot = path.dirname(path.resolve(roots[0]));
+    const sessionId = path.basename(refPath).replace(/\.jsonl$/i, "");
+    if (/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+      await fs.rm(path.join(profileRoot, "tasks", sessionId), { recursive: true, force: true });
+    }
+  } else if (driver === "myflicker-jsonl") {
+    const stem = path.basename(refPath).replace(/\.jsonl$/i, "");
+    await fs.rm(path.join(path.dirname(refPath), `${stem}.lock`), { force: true });
+    await fs.rm(`${refPath}.lock`, { force: true });
+  }
+  await removeSessionAliases(appHome, kind, [refPath]);
+  return { provider: kind, ref: refPath };
+}
+
+async function removeGroupSession({ ref, cwd, appHome, home, env, context }) {
+  if (typeof ref !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(ref)) throw new Error(`invalid group chat id: ${ref}`);
+  const directory = groupsDir(appHome);
+  const file = path.join(directory, groupFileName(ref));
+  const relative = path.relative(path.resolve(directory), path.resolve(file));
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`invalid group chat id: ${ref}`);
+  let raw;
+  try { raw = JSON.parse(await fs.readFile(file, "utf8")); } catch { throw new Error(`group chat snapshot not found: ${ref}`); }
+  const snapshot = normalizeGroupSnapshot(raw, { id: ref });
+  if (!snapshot) throw new Error(`group chat snapshot is not readable: ${ref}`);
+  if (cwd && snapshot.cwd && !await sameCwd(snapshot.cwd, cwd)) throw new Error("group chat does not belong to this project");
+  await fs.unlink(file);
+  const records = historyProviders(context.providers);
+  const removed = new Set();
+  for (const member of snapshot.members) {
+    if (member.promoted === true || !member.sessionFile || removed.has(member.sessionFile)) continue;
+    removed.add(member.sessionFile);
+    const record = records.find((item) => item.id === member.provider);
+    if (!record) continue;
+    try {
+      await removeNativeSession({
+        kind: member.provider,
+        record,
+        ref: member.sessionFile,
+        home,
+        env,
+        appHome,
+        context,
+      });
+    } catch {}
+  }
+  return { provider: GROUP_PROVIDER, ref };
+}
+
+export async function deleteSession({
+  provider,
+  ref,
+  cwd = null,
+  home = os.homedir(),
+  env = process.env,
+  appHome = defaultAppHome(),
+  registryContext = null,
+} = {}) {
+  const kind = normalizeProvider(provider);
+  if (typeof ref !== "string" || !ref) throw new Error("delete requires --ref REF");
+  const context = registryContext ?? await providerContext(appHome);
+  if (kind === GROUP_PROVIDER) {
+    return { deleted: true, ...await removeGroupSession({ ref, cwd, appHome, home, env, context }) };
+  }
+  if (kind === "all") throw new Error("delete requires a specific provider");
+  const record = historyProviders(context.providers).find((item) => item.id === kind);
+  if (!record) throw new Error(`delete requires a provider with a supported history driver: ${kind}`);
+  const roots = historyRoots(record, { home, env, paths: context.paths });
+  let refPath = path.resolve(ref);
+  if (!await pathInsideRoots(roots, refPath)) {
+    const aliases = await readRewindAliases(appHome);
+    const resolved = resolveRewindSession(aliases, kind, ref);
+    const target = resolved ? path.resolve(resolved) : null;
+    if (target && await pathInsideRoots(roots, target)) refPath = target;
+  }
+  const removed = await removeNativeSession({ kind, record, ref: refPath, home, env, appHome, context });
+  return { deleted: true, ...removed };
+}
+
 async function previewGroup({ ref, count, appHome }) {
   const file = path.join(groupsDir(appHome), groupFileName(ref));
   let raw = null;
@@ -1797,7 +1983,9 @@ function parseFlags(args) {
 
 async function main(argv) {
   const [command, ...rest] = argv;
-  if (command !== "list" && command !== "preview") throw new Error("usage: history-cli.mjs list --cwd DIR [--provider all|claude|codex|agy|pi|myflicker] [--limit 50] [--query WORD] [--include-providers] | preview --provider P --ref REF [--turns 8]");
+  if (command !== "list" && command !== "preview" && command !== "delete") {
+    throw new Error("usage: history-cli.mjs list --cwd DIR [--provider all|claude|codex|agy|pi|myflicker] [--limit 50] [--query WORD] [--include-providers] | preview --provider P --ref REF [--turns 8] | delete --provider P --ref REF [--cwd DIR] [--home DIR]");
+  }
   const flags = parseFlags(rest);
   let result;
   const appHome = flags.get("app-home") ?? defaultAppHome();
@@ -1814,6 +2002,16 @@ async function main(argv) {
     result = flags.has("include-providers")
       ? { sessions, providers: historyProviderChoices(registryContext.providers) }
       : sessions;
+  } else if (command === "delete") {
+    const registryContext = await providerContext(appHome);
+    result = await deleteSession({
+      provider: flags.get("provider"),
+      ref: flags.get("ref"),
+      cwd: flags.get("cwd") ?? null,
+      home: flags.get("home") ?? os.homedir(),
+      appHome,
+      registryContext,
+    });
   } else {
     result = await previewSession({
       provider: flags.get("provider"),

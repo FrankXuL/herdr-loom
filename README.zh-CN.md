@@ -74,7 +74,7 @@ Herdr Loom 把 [Herdr](https://herdr.dev) 变成一个多项目、多 Agent 工�
 
 ![Git 变更面板与分支状态](docs/images/git-panel.png)
 
-- **统一历史（<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>）：** 按当前项目汇总所有受支持 Provider 的历史会话，支持筛选、预览并一键恢复；重启 Herdr 后自动恢复工作区与会话，后台委托按需懒唤醒。
+- **统一历史（<kbd>⌘</kbd>+<kbd>⇧</kbd>+<kbd>H</kbd>）：** 按当前项目汇总所有受支持 Provider 的历史会话；通过筛选框下拉切换 harness（全部 / 群聊 / 各 Provider），支持关键词搜索、预览、恢复与二次确认删除；重启 Herdr 后自动恢复工作区与会话，后台委托按需懒唤醒。
 
 ### 上下文和订阅额度随时可见
 
@@ -149,7 +149,7 @@ Chat 内部快捷键（<kbd>Enter</kbd> 插话、<kbd>⌥</kbd>+<kbd>Enter</kbd>
 | `wb-tabs`, `wb-home`, `wb-tab-menu` | 标签栏、快捷启动器、未保存关闭提示与行列号显示 |
 | `wb-search`, `wb-commands` | OmniSearch 统一搜索弹窗与命令面板 |
 | `wb-explorer`, `wb-git` | 文件树与 Git 变更面板 |
-| `wb-history` | 跨 Provider 统一历史会话列表、预览与恢复 |
+| `wb-history` | 跨 Provider 统一历史会话列表（harness 下拉筛选）、预览、恢复与删除 |
 | `wb-agents`, `wb-pane` | Agent 列表（上下文条、任务清单、未读标记、搜索 / 范围切换、自动标题）与窗格标题栏 |
 | `wb-icons` | Material Icon Theme 文件图标与查表，供文件树、标签页、Git 面板等复用 |
 | `wb-session-restore`, `wb-links` | 跨重启状态恢复与可点击文件路径跳转 |

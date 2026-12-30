@@ -128,6 +128,12 @@ function makeHarness() {
         const ref = args[args.indexOf("--ref") + 1];
         return { code: 0, stdout: JSON.stringify({ provider: "claude", ref, turns: [{ role: "user", text: "Needle preview" }] }), stderr: "" };
       }
+      if (script.endsWith("/wb-history/history-cli.mjs") && args[1] === "delete") {
+        const ref = args[args.indexOf("--ref") + 1];
+        const at = sessions.findIndex((item) => item.sessionRef === ref || item.id === ref);
+        if (at >= 0) sessions.splice(at, 1);
+        return { code: 0, stdout: JSON.stringify({ deleted: true }), stderr: "" };
+      }
       if (script.endsWith("/wb-session-restore/state-cli.mjs") && args[1] === "command") {
         const stdout = execFileSync(process.execPath, [stateCliPath, ...args.slice(1)], { encoding: "utf8" });
         return { code: 0, stdout, stderr: "" };
@@ -242,8 +248,11 @@ test("history panel switches between its filtered list and full-height details, 
   assert.equal(h.view.selected, null, "back clears the selected session and returns to the list");
   h.events.clear();
   h.view.render();
-  assert.ok(h.events.has("history-provider-all"), "back returns to the searchable, filterable list");
+  assert.ok(h.events.has("history-provider-select"), "back returns to the searchable, filterable list");
   assert.ok(!h.events.has("history-back"));
+  h.events.get("history-provider-select")(null, h.cx);
+  h.view.render();
+  assert.ok(h.events.has("history-provider-all"), "opening the harness filter lists every option");
   h.view.render();
   h.events.get("history-load-more")(null, h.cx);
   await h.runNextTask();
@@ -368,10 +377,13 @@ test("history filter row renders all provider buttons and applies provider filte
   ];
   h.events.clear();
   h.view.render();
+  assert.ok(h.events.has("history-provider-select"), "the harness filter is a select box");
+  h.events.get("history-provider-select")(null, h.cx);
+  h.view.render();
 
   const expected = ["all", "pi", "claude", "codex", "agy", "myflicker"];
   for (const id of expected) {
-    assert.ok(h.events.has(`history-provider-${id}`), `filter button history-provider-${id} exists`);
+    assert.ok(h.events.has(`history-provider-${id}`), `filter option history-provider-${id} exists`);
   }
 
   assert.equal(h.view.filteredSessions().length, h.view.sessions.length);
@@ -379,4 +391,53 @@ test("history filter row renders all provider buttons and applies provider filte
   await h.runNextTask();
   const listCall = h.execCalls.filter((call) => call.args[0].endsWith("history-cli.mjs") && call.args[1] === "list").at(-1);
   assert.equal(listCall.args[listCall.args.indexOf("--provider") + 1], "codex");
+});
+
+test("history rows and details delete after a second confirming click and refresh the list", async () => {
+  const { first, sessions } = fixtureSessions();
+  const h = makeHarness();
+  h.view.init({}, h.cx);
+  const firstLoad = h.tasks.shift();
+  h.tasks.length = 0;
+  await firstLoad(h.cx);
+  assert.equal(h.view.sessions.length, 100);
+
+  h.events.clear();
+  h.view.render();
+  h.events.get("history-claude-session-quoted:hover")(true, h.cx);
+  h.view.render();
+  const key = `claude:${first.id}`;
+  const deleteId = `history-row-delete-${key}`;
+  assert.ok(h.events.has(deleteId), "a hovered row exposes the delete action");
+  h.events.get(deleteId)(null, h.cx);
+  assert.equal(h.view.confirmDelete, key, "one click only arms the confirmation");
+  assert.ok(!h.execCalls.some((call) => call.args[1] === "delete"), "nothing is deleted before the confirming click");
+
+  h.view.render();
+  h.events.get(deleteId)(null, h.cx);
+  await h.runNextTask();
+  await h.runNextTask();
+  const deleteCall = h.execCalls.find((call) => call.args[1] === "delete");
+  assert.ok(deleteCall, "the second click runs history-cli delete");
+  assert.equal(deleteCall.args[deleteCall.args.indexOf("--provider") + 1], "claude");
+  assert.equal(deleteCall.args[deleteCall.args.indexOf("--ref") + 1], first.sessionRef);
+  assert.equal(deleteCall.args[deleteCall.args.indexOf("--cwd") + 1], "/repo-root");
+  assert.equal(h.view.sessions.some((session) => session.sessionRef === first.sessionRef), false);
+  assert.equal(h.notifications.at(-1).title, "已删除历史会话");
+
+  const target = sessions[1];
+  h.view.select(target, h.cx);
+  await h.runNextTask();
+  h.events.clear();
+  h.view.render();
+  const detailDelete = "history-detail-delete";
+  assert.ok(h.events.has(detailDelete), "the detail view exposes delete");
+  h.events.get(detailDelete)(null, h.cx);
+  assert.equal(h.view.confirmDelete, `claude:${target.id}`);
+  h.view.render();
+  h.events.get(detailDelete)(null, h.cx);
+  await h.runNextTask();
+  await h.runNextTask();
+  assert.equal(h.view.selected, null, "deleting from details returns to the list");
+  assert.equal(h.view.sessions.some((session) => session.id === target.id), false);
 });

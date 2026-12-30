@@ -156,17 +156,13 @@ async function stateCommand(pane, options) {
   return action;
 }
 
-function button(id, label, selected, t, action, tip = null) {
-  return h_flex().id(id).h(22).px(8).flex_none().items_center().justify_center().rounded_full().cursor_pointer()
-    .text_size(11.5).when(selected, (e) => e.bg(t.selected).text_color(t.foreground))
-    .when(!selected, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-    .when(Boolean(tip), (e) => e.tooltip(tip))
-    .on_click(action).child(div().child(label));
-}
-
 export default class History extends View {
   init(_props, cx) {
     this.provider = "all";
+    this.menuOpen = false;
+    this.confirmDelete = null;
+    this.confirmDeleteAt = 0;
+    this.deleting = null;
     this.providers = [];
     this.registryProviderMetadata = false;
     this.query = "";
@@ -189,6 +185,7 @@ export default class History extends View {
     this.search = InputState.new({ placeholder: "筛选历史会话…" });
     this.search.on("change", (_e, cx) => {
       this.query = this.search.value();
+      this.confirmDelete = null;
       if (!this.filteredSessions().some((session) => sessionKey(session) === this.selected)) {
         this.selected = null;
         this.preview = null;
@@ -236,6 +233,9 @@ export default class History extends View {
     this.hovered = null;
     this.preview = null;
     this.previewStatus = null;
+    this.menuOpen = false;
+    this.confirmDelete = null;
+    this.confirmDeleteAt = 0;
     if (!folder) {
       this.sessions = [];
       this.status = "当前空间没有项目文件夹";
@@ -305,6 +305,7 @@ export default class History extends View {
   select(session, cx) {
     this.selected = sessionKey(session);
     this.hovered = null;
+    this.confirmDelete = null;
     this.preview = null;
     this.previewStatus = "正在读取预览…";
     this.previewScroll = ScrollHandle.new();
@@ -336,10 +337,65 @@ export default class History extends View {
   back(cx) {
     this.selected = null;
     this.hovered = null;
+    this.confirmDelete = null;
+    this.menuOpen = false;
     this.preview = null;
     this.previewStatus = null;
     this.previewToken++;
     cx.notify();
+  }
+
+  setProvider(providerId, cx) {
+    this.menuOpen = false;
+    this.confirmDelete = null;
+    if (this.provider === providerId) { cx?.notify?.(); return; }
+    this.provider = providerId;
+    this.limit = PAGE_SIZE;
+    this.scopeKey = JSON.stringify([activeSpace()?.id ?? null, workspaceFolder(activeSpace()), this.provider]);
+    this.requestLoad(cx);
+  }
+
+  filterIcon(item, size, t) {
+    if (item.id === "all") return svg("mods/workspace-chrome/layers.svg").size(size).flex_none().text_color(t.muted);
+    if (item.id === GROUP_FILTER) return svg(GROUP_ICON).size(size).flex_none().text_color(t.accent);
+    return providerIcon(item.id, size, t.muted, this.providers);
+  }
+
+  requestDelete(session, cx) {
+    if (!session || this.deleting) return;
+    const key = sessionKey(session);
+    const now = Date.now();
+    if (this.confirmDelete !== key || now - this.confirmDeleteAt > 5000) {
+      this.confirmDelete = key;
+      this.confirmDeleteAt = now;
+      cx.notify();
+      return;
+    }
+    this.confirmDelete = null;
+    this.confirmDeleteAt = 0;
+    this.deleting = key;
+    cx.notify();
+    const group = isGroup(session);
+    const provider = group ? GROUP_FILTER : session.provider;
+    const ref = group ? session.chat ?? session.id : session.sessionRef;
+    const cwd = session.cwd || workspaceFolder(activeSpace()) || "";
+    const title = oneLine(session.title || session.firstMessage || (group ? "Group Chat" : session.provider), 60);
+    cx.spawn(async (cx) => {
+      try {
+        const args = await historyCliArgs("delete", ["--provider", provider, "--ref", ref, ...(cwd ? ["--cwd", cwd] : []), "--app-home", appHome()]);
+        const result = await exec(args.command, args.args);
+        if (result.code !== 0) throw new Error((result.stderr || result.stdout || "Delete failed").trim());
+        this.sessions = this.sessions.filter((item) => sessionKey(item) !== key);
+        if (this.hovered === key) this.hovered = null;
+        this.deleting = null;
+        this.requestLoad(cx);
+        notify({ title: "已删除历史会话", body: title, level: "info" });
+      } catch (error) {
+        this.deleting = null;
+        notify({ title: "无法删除历史会话", body: String(error?.message ?? error), level: "error" });
+        cx.notify();
+      }
+    });
   }
 
   openChat(session) {
@@ -445,6 +501,7 @@ export default class History extends View {
     const activeSpaceId = activeSpace()?.id ?? "none";
     const filters = [{ id: "all", label: "全部" }, { id: GROUP_FILTER, label: "群聊" },
       ...this.providers.map((provider) => ({ ...provider, label: provider.label || provider.id }))];
+    const currentFilter = filters.find((item) => item.id === this.provider) ?? filters[0];
     const stop = (_e, cx) => cx.stop_propagation();
     const restoreAction = (id, session, icon, label, fn, primary = false) => h_flex().id(id).h(28).min_w(0).flex_1().px(8).gap(6).items_center().justify_center().rounded(9)
       .cursor_pointer().bg(primary ? t.selected : t.raised).text_size(11.5).text_color(t.foreground)
@@ -458,6 +515,7 @@ export default class History extends View {
       .child(svg(icon).size(12));
     const row = (session) => {
       const key = sessionKey(session), hovered = key === this.hovered;
+      const confirmingDelete = this.confirmDelete === key, deletingRow = this.deleting === key;
       const title = session.title || session.firstMessage || (isGroup(session) ? "群聊" : "未命名会话");
       const count = session.messageCount != null && Number.isFinite(Number(session.messageCount)) ? `${Number(session.messageCount)} 条` : "";
       return h_flex().id(`history-${session.id ?? key}`).w_full().flex_none().min_w(0).px(8).py(7).gap(8).items_center().rounded(10).cursor_pointer()
@@ -476,11 +534,20 @@ export default class History extends View {
         .when(hovered, (e) => e
           .child(quickRestore(`history-row-chat-${key}`, session, "mods/chat/icons/message.svg", "在聊天中继续", (item) => this.openChat(item)))
           .when(!isGroup(session), (e2) => e2
-            .child(quickRestore(`history-row-terminal-${key}`, session, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item)))));
+            .child(quickRestore(`history-row-terminal-${key}`, session, "mods/chat/icons/terminal.svg", "在终端恢复", (item) => this.openTerminal(item))))
+          .child(h_flex().id(`history-row-delete-${key}`).size(20).flex_none().items_center().justify_center().rounded(7).cursor_pointer()
+            .when(confirmingDelete, (x) => x.bg(t.ansi1 ?? t.blocked).text_color(t.background))
+            .when(!confirmingDelete, (x) => x.text_color(deletingRow ? t.dim : t.muted).hover((s) => s.bg(t.raised).text_color(t.ansi1 ?? t.blocked)))
+            .tooltip(deletingRow ? "正在删除…" : confirmingDelete ? "再次点击确认删除" : "删除历史会话")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); if (!deletingRow) this.requestDelete(session, cx); })
+            .child(svg("mods/wb-history/icons/trash.svg").size(12))));
     };
     const shell = v_flex().id(`wb-history-${activeSpaceId}`).size_full().min_w(0).min_h(0).p(8).gap(7).bg(t.chrome).text_color(t.foreground).text_size(12);
     if (selected) {
       const turns = this.preview?.turns ?? [];
+      const selectedKey = sessionKey(selected);
+      const confirmingDelete = this.confirmDelete === selectedKey, deletingSelected = this.deleting === selectedKey;
       return shell
         .child(h_flex().id("history-detail-top").h(24).flex_none().items_center().gap(7)
           .child(h_flex().id("history-back").h(24).flex_none().px(5).gap(4).items_center().rounded(8).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -489,7 +556,15 @@ export default class History extends View {
             .child(div().text_size(11.5).child("返回")))
           .child(div().flex_1())
           .child(sessionIcon(selected, 14, t, this.providers))
-          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(selected.updatedAt))))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(relativeTime(selected.updatedAt)))
+          .child(h_flex().id("history-detail-delete").h(24).flex_none().px(confirmingDelete ? 7 : 5).gap(4).items_center().justify_center().rounded(8).cursor_pointer()
+            .when(confirmingDelete, (x) => x.bg(t.ansi1 ?? t.blocked).text_color(t.background))
+            .when(!confirmingDelete, (x) => x.text_color(deletingSelected ? t.dim : t.muted).hover((s) => s.bg(t.hover).text_color(t.ansi1 ?? t.blocked)))
+            .tooltip(deletingSelected ? "正在删除…" : confirmingDelete ? "再次点击确认删除" : "删除历史会话（需确认）")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); if (!deletingSelected) this.requestDelete(selected, cx); })
+            .child(svg("mods/wb-history/icons/trash.svg").size(12).flex_none())
+            .when(confirmingDelete || deletingSelected, (x) => x.child(div().text_size(10.5).child(deletingSelected ? "删除中…" : "确认删除")))))
         .child(div().id("history-detail-title").w_full().min_w(0).whitespace_normal().font_semibold().text_size(15).text_color(t.foreground)
           .child(oneLine(selected.title || selected.firstMessage || (isGroup(selected) ? "群聊" : "未命名会话"), 160)))
         .child(h_flex().id("history-detail-actions").w_full().flex_none().gap(7)
@@ -515,15 +590,26 @@ export default class History extends View {
           .child(Input.new(this.search).flex_1().h_full().text_size(11.5).text_color(t.foreground)))
         .child(h_flex().id("history-refresh").size(24).flex_none().items_center().justify_center().rounded_full().cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("刷新历史").on_click((_e, cx) => this.requestLoad(cx)).child(svg("mods/wb-explorer/icons/refresh.svg").size(12))))
-      .child(h_flex().id("history-filter-row").flex_none().flex_wrap().gap(4).items_center()
-        .children(filters.map((item) => button(`history-provider-${item.id}`, item.label, this.provider === item.id, t, (_e, cx) => {
-          if (this.provider === item.id) return;
-          this.provider = item.id;
-          this.limit = PAGE_SIZE;
-          this.scopeKey = JSON.stringify([activeSpace()?.id ?? null, workspaceFolder(activeSpace()), this.provider]);
-          this.requestLoad(cx);
-        })))
+      .child(h_flex().id("history-filter-row").h(28).flex_none().gap(6).items_center()
+        .child(h_flex().id("history-provider-select").h(28).flex_1().min_w(0).px(8).gap(6).items_center().rounded(9).bg(t.raised).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip("筛选 Harness")
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { cx.stop_propagation(); this.menuOpen = !this.menuOpen; this.confirmDelete = null; cx.notify(); })
+          .child(this.filterIcon(currentFilter, 14, t))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(currentFilter.label))
+          .child(svg("mods/workspace-chrome/chevron-down.svg").size(11).flex_none().text_color(t.dim)))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${filtered.length} 个会话`)))
+      .when(this.menuOpen, (e) => e.child(v_flex().id("history-provider-menu").w_full().flex_none().rounded(10).border_1().border_color(t.border).bg(t.popover).p(4).gap(2).shadow_md()
+        .children(filters.map((item) => h_flex().id(`history-provider-${item.id}`).h(28).px(8).gap(8).items_center().rounded(8).cursor_pointer()
+          .when(this.provider === item.id, (x) => x.bg(t.selected))
+          .when(this.provider !== item.id, (x) => x.hover((s) => s.bg(t.hover)))
+          .text_size(11.5).text_color(this.provider === item.id ? t.foreground : t.muted)
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { cx.stop_propagation(); this.setProvider(item.id, cx); })
+          .child(this.filterIcon(item, 14, t))
+          .child(div().flex_1().min_w(0).truncate().child(item.label))
+          .when(this.provider === item.id, (x) => x.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.foreground)))))))
       .child(v_flex().id("history-list").flex_1().min_h(0).gap(3).overflow_y_scrollbar().track_scroll(this.listScroll)
         .children(filtered.map(row))
         .when(!filtered.length, (e) => e.child(div().p(8).text_size(11).text_color(this.error ? t.ansi1 : t.dim)

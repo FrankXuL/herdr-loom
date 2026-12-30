@@ -1304,7 +1304,8 @@ export default class HerdrChat extends View {
       if (rec.upsert?.some((it) => it.kind === "assistant" && it.blocks)) this.syncCode(cx);
       this.syncAgentScrolls();
     } else if (rec.t === "toast") {
-      notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
+      const level = rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info";
+      this.flash(rec.text, cx, { level });
       this.log(`toast ${rec.level}: ${rec.text}`);
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
@@ -1325,6 +1326,7 @@ export default class HerdrChat extends View {
     this.syncPrimaryQueueScope(file);
     const rewindScopeMove = this.rewindPending && this.rewindPending.oldSessionFile === previousFile && previousFile !== file;
     const scopeChanged = wasBound && previousFile !== null && previousFile !== file && !rewindScopeMove;
+    if (scopeChanged) this.toasts?.clear();
     this.observePrimaryQueue(cx, { snapshot, scopeChanged });
     // The Primary Agent's native session file scopes its delegations: `/new`
     // and a `/resume` pick move the timeline to the arriving scope and save the

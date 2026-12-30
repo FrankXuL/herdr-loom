@@ -6,7 +6,6 @@ import { theme, run, spaces, panes, shared, setShared, settings, home, openOverl
 import { ROOTS } from "./common.js";
 import { spaceDotStatus } from "./groups.js";
 import { moveSpace, ORDER_KEY, orderedSpaces } from "./order.js";
-import { spaceTitle } from "./titles.js";
 
 const DRAG_THRESHOLD_PX = 5;
 
@@ -118,11 +117,10 @@ export default class Projects extends View {
     cx.notify();
   }
 
-  row(s, t, shared_name, groups, allPanes, index, sourceIndex, knownTitles) {
+  row(s, t, shared_name, groups, allPanes, index, sourceIndex) {
     const root = shared(ROOTS)?.[s.id]?.path ?? s.folder ?? "";
     // Its agents' status, or its Group Chats' when that is more urgent (mods/wb-projects/groups.js).
     const status = spaceDotStatus(s, groups, allPanes);
-    const shownName = spaceTitle(s, allPanes, knownTitles);
     const tip = [s.name, root ? root.replace(home(), "~") : "no folder", `⌃${s.index}`, s.machine ?? "this Mac"].filter(Boolean).join("\n");
     const hovered = this.hoverSpace === s.id;
     const pointer = this.spacePointer;
@@ -145,7 +143,7 @@ export default class Projects extends View {
       .when(dropAfter, (e) => e.child(div().id(`wb-space-drop-after-${s.id}`).absolute().left(0).right(0).bottom(0).h(2).rounded(1).bg(t.accent)))
       .child(div().size(20).flex_none().flex().items_center().justify_center().rounded(8).bg(t[tintOf(s)])
         .child(svg(markOf(s)).size(12).text_color(t.background)))
-      .child(div().flex_1().min_w(0).truncate().text_size(12.3).when(s.active, (e) => e.font_semibold()).child(shownName))
+      .child(div().flex_1().min_w(0).truncate().text_size(12.3).when(s.active, (e) => e.font_semibold()).child(s.name))
       // Two spaces can share a folder, and so a name: the number tells them apart.
       .when(shared_name, (e) => e.child(div().flex_none().px(4).rounded(7).bg(t.raised).text_size(9.5).text_color(t.muted).child(`#${s.index}`)))
       .when(Boolean(status) && status !== "idle", (e) => e.child(div().size(6).flex_none().rounded(3).bg(t[status])))
@@ -161,9 +159,8 @@ export default class Projects extends View {
     const ordered = orderedSpaces(all, shared(ORDER_KEY));
     const sourceIndex = this.spacePointer ? ordered.findIndex((space) => space.id === this.spacePointer.spaceId) : -1;
     const groups = shared("quartz.chat.groups"), allPanes = panes();
-    const knownTitles = shared("wb.titles") ?? {};
     const names = new Map();
-    for (const s of all) { const name = spaceTitle(s, allPanes, knownTitles); names.set(name, (names.get(name) ?? 0) + 1); }
+    for (const s of all) names.set(s.name, (names.get(s.name) ?? 0) + 1);
     return v_flex().id("wb-projects").size_full().min_h(0).bg(t.chrome).text_color(t.foreground)
       .child(h_flex().h(34).flex_none().pl(12).pr(6).gap(2).items_center()
         .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child("PROJECTS"))
@@ -175,7 +172,7 @@ export default class Projects extends View {
         .on_window_mouse_move((event, cx) => this.windowMouseMove(event, cx))
         .on_window_mouse_up("left", (event, cx) => this.windowMouseUp(event, cx))
         .on_mouse_up("left", (_event, cx) => this.cancelSpacePointer(cx))
-        .children(ordered.map((s, index) => this.row(s, t, names.get(spaceTitle(s, allPanes, knownTitles)) > 1, groups, allPanes, index, sourceIndex, knownTitles))))
+        .children(ordered.map((s, index) => this.row(s, t, names.get(s.name) > 1, groups, allPanes, index, sourceIndex))))
       .when(!all.length, (e) => e.child(div().px(10).pb(10).text_size(11.5).text_color(t.dim).child("No space yet")));
   }
 }

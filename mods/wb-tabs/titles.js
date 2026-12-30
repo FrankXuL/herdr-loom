@@ -65,13 +65,3 @@ export function paneTitle(tab, lead, known = null) {
   if (lead?.cwd) return basename(lead.cwd);
   return tab.name;
 }
-
-// A space nobody renamed follows its active tab's automatic title; a number alone says nothing.
-export function spaceTitle(space, panes = [], known = null) {
-  if (!space) return "";
-  if (space.named) return space.name;
-  const active = (space.tabs ?? []).find((tab) => tab.active);
-  if (!active) return space.name;
-  const title = tabTitle(active, panes, known);
-  return !title || /^(?:\d+|tb\d+)$/.test(title) ? space.name : title;
-}

@@ -8,7 +8,6 @@ import {
   leadPane,
   leadTitle,
   paneTitle,
-  spaceTitle,
   tabTitle,
   tellingTitle,
 } from "../mods/wb-tabs/titles.js";
@@ -81,19 +80,8 @@ test("a reported session title stands in when the terminal title stays generic (
   assert.equal(paneTitle(tab({ named: true, name: "Mine" }), agy, { t4: "Reported" }), "Mine", "manual names stay above reported titles");
 });
 
-test("a pane's own title follows the lead rule; an unnamed space follows its active tab", () => {
+test("a pane's own title follows the lead rule", () => {
   assert.equal(leadTitle(pane({ title: "✳ Review branch" })), "Review branch");
   assert.equal(leadTitle(pane({ title: "", program: program({ key: "nvim", name: "Neovim", agent: false }) })), "Neovim");
   assert.equal(leadTitle(pane({ title: "", program: program({ key: "shell", name: "zsh", shell: true }), cwd: "/work/app" })), "app");
-
-  const tabs = [
-    { id: "tab-1", name: "2", named: false, active: true },
-    { id: "tab-2", name: "3", named: false, active: false },
-  ];
-  const space = { id: "s1", name: "herdr-loom", named: false, tabs };
-  const panes = [pane({ title: "Fix login redirect" })];
-  assert.equal(spaceTitle(space, panes), "Fix login redirect", "an unnamed space takes its active tab's automatic title");
-  assert.equal(spaceTitle({ ...space, named: true }, panes), "herdr-loom", "a space a person named keeps its name");
-  assert.equal(spaceTitle(space, [], {}), "herdr-loom", "a bare tab number does not replace the folder name");
-  assert.equal(spaceTitle(space, [pane({ title: "", program: program({ key: "shell", name: "zsh", shell: true }), cwd: "" })]), "herdr-loom");
 });
